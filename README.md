@@ -1,4 +1,4 @@
-# enaid
+# enaid (beta)
 
 `enaid` is a terminal code-sharing social app: a live feed of snippets and
 ASCII animations, user profiles, and a friend list, rendered in a single
