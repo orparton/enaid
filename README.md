@@ -28,7 +28,7 @@ python main.py
 
 That is the whole setup. With no `.env`, the client connects to the public
 relay at **https://enaid-relay.orparton.workers.dev**, so you land straight in
-the shared network: real posts, real operators, real friend requests.
+the shared network.
 
 The login modal asks for a handle and a passcode:
 
@@ -56,24 +56,6 @@ to point at your own relay.
 
 Posts, profiles and friend requests from other machines appear on their own:
 the client re-syncs every 5 seconds.
-
-## The `[OWNER]` role
-
-The official account is `@orparton`. Registering or logging in as that handle
-sets `is_owner = 1` on its row, and the client renders an amber `[OWNER]` badge
-beside the handle in the `[ PROFILE ]` header, the `[ USERS ]` list, and every
-`[ FEED ]` post header.
-
-An `[OWNER]` may delete **any** post. Everyone else may delete only their own.
-The role is granted by the server — never by a request body — so a client
-cannot claim it:
-
-- offline and direct-Turso modes set it from `ENAID_OWNER_HANDLE`,
-- the relay sets it from its own `ENAID_OWNER_HANDLE` var (default `orparton`),
-  and only for the account that just proved the passcode for that handle.
-
-Forks can move the role by setting `ENAID_OWNER_HANDLE` in `.env` (client) and
-in the Worker's vars (server). Both sides default to `orparton`.
 
 ## Backends
 
