@@ -1,0 +1,1013 @@
+"""Widgets for enaid: profile, peers, feed, and the two editor modals."""
+
+from __future__ import annotations
+
+import re
+from collections import OrderedDict
+from typing import Any
+
+from rich.style import Style
+from rich.syntax import Syntax
+from rich.text import Text
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.css.query import NoMatches
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import Input, Static, TextArea
+from textual.widgets.text_area import TextAreaTheme
+
+from ascii_anim import (
+    ANIMATION_FPS,
+    PRESET_PREFIX,
+    PRESETS,
+    AsciiAnimation,
+    frames_source,
+    normalize_spec,
+    parse_animation,
+    read_frames,
+    spec_error,
+)
+
+BG = "#0c0c0c"
+SURFACE = "#141414"
+TEXT = "#d4d4d4"
+MUTED = "#4a4a4a"
+AMBER = "#ffb000"
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+OWNER_BADGE = "[OWNER]"
+
+ENAID_EDITOR_THEME = TextAreaTheme(
+    name="enaid",
+    base_style=Style(color=TEXT, bgcolor=BG),
+    gutter_style=Style(color=MUTED, bgcolor=BG),
+    cursor_style=Style(color=BG, bgcolor=AMBER),
+    cursor_line_style=Style(bgcolor=SURFACE),
+    cursor_line_gutter_style=Style(color=TEXT, bgcolor=SURFACE),
+    selection_style=Style(color=BG, bgcolor=TEXT),
+    bracket_matching_style=Style(color=AMBER, underline=True),
+    syntax_styles={
+        "keyword": Style(color="#d7af5f"),
+        "string": Style(color="#87af87"),
+        "comment": Style(color=MUTED, italic=True),
+        "function": Style(color="#87afd7"),
+        "type": Style(color="#afaf87"),
+        "number": Style(color="#d78787"),
+        "operator": Style(color=TEXT),
+        "variable": Style(color=TEXT),
+    },
+)
+
+
+FRAMES_PLACEHOLDER = "./frames.js  //  enter to load window.frames"
+
+# Every animation tick needs the same downsampled frame again and again, so a
+# frame is parsed and scaled once per (spec, frame, viewport, accent) and the
+# finished Text is reused. The cache is bounded and evicts the oldest entry.
+FRAME_CACHE_MAX = 512
+_FRAME_CACHE: "OrderedDict[tuple[Any, ...], tuple[tuple[str, ...], Text]]" = OrderedDict()
+
+
+def clear_frame_cache() -> None:
+    """Drop every pre-rendered frame."""
+    _FRAME_CACHE.clear()
+
+
+# Accounts created before the placeholder was retired still carry this bio in
+# their row; it must never be shown as if the operator had written it.
+LEGACY_BIO = "new operator. press e to make this profile yours."
+
+# A directory row is one line wide, so a custom status gets a small budget and
+# the renderer elides whatever still does not fit.
+PEER_STATUS_MAX = 12
+
+
+def status_tag(status: str) -> str:
+    return "[*]" if status == "online" else "[ ]"
+
+
+def display_bio(bio: str | None) -> str:
+    """The bio as the UI shows it: the retired signup placeholder reads blank."""
+    text = (bio or "").strip()
+    return "" if text == LEGACY_BIO else text
+
+
+def short_status(status: str, limit: int = PEER_STATUS_MAX) -> str:
+    """Collapse a status to one line, elided if it exceeds the row budget."""
+    text = " ".join((status or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "\u2026"
+
+
+def owner_badge(user: dict[str, Any] | None) -> Text:
+    """The amber [OWNER] badge, or nothing at all for a normal operator."""
+    badge = Text()
+    if int((user or {}).get("is_owner") or 0) == 1:
+        badge.append(f" {OWNER_BADGE}", style=f"bold {AMBER}")
+    return badge
+
+
+# The two non-program post types are stored in `language`, so a post is one
+# column either way. `ascii-art` is the historical spelling of the ascii type:
+# rows written before the three-type picker still render as art.
+ASCII_LANGUAGES = ("ascii", "ascii-art")
+RANDOM_LANGUAGE = "random"
+
+
+def post_tag(post: dict[str, Any]) -> str:
+    """The bracketed tag in a feed header: [python], [ascii], or [random]."""
+    language = post["language"]
+    return "ascii" if language in ASCII_LANGUAGES else language
+
+
+def frames_from_file(raw: str) -> tuple[tuple[tuple[str, ...], ...], str]:
+    """Load frames from a typed path. Returns (frames, error message)."""
+    path = raw.strip().strip("\"'")
+    if not path:
+        return (), "enter a .js or .txt path first"
+    try:
+        frames = read_frames(path)
+    except OSError:
+        return (), f"cannot read {path}"
+    if not frames:
+        return (), f"no frames found in {path}"
+    return frames, ""
+
+
+def make_editor(text: str = "", *, widget_id: str, line_numbers: bool = True) -> TextArea:
+    """A TextArea using enaid's monochrome editor theme."""
+    area = TextArea(
+        text,
+        theme="css",
+        show_line_numbers=line_numbers,
+        tab_behavior="focus",
+        id=widget_id,
+    )
+    area.register_theme(ENAID_EDITOR_THEME)
+    area.theme = "enaid"
+    return area
+
+
+def code_syntax(code: str, language: str) -> Syntax:
+    """Highlight a snippet, falling back to plain text for unknown lexers."""
+    source = code.rstrip("\n")
+    try:
+        return Syntax(
+            source,
+            language or "text",
+            theme="ansi_dark",
+            line_numbers=True,
+            word_wrap=False,
+            background_color=BG,
+            padding=0,
+        )
+    except Exception:
+        return Syntax(
+            source,
+            "text",
+            theme="ansi_dark",
+            line_numbers=True,
+            word_wrap=False,
+            background_color=BG,
+            padding=0,
+        )
+
+
+class AnimatedArtView(Static):
+    """Draws one frame of an ASCII animation, sized to its content box."""
+
+    def __init__(
+        self,
+        animation: AsciiAnimation | None = None,
+        *,
+        rows: int = 14,
+        widget_id: str | None = None,
+        classes: str = "",
+        accent: str | None = None,
+    ) -> None:
+        super().__init__("", id=widget_id, classes=classes)
+        self.animation = animation
+        self.rows = rows
+        self.accent = accent
+        self._spec_hash = _spec_hash(animation)
+        self._frame = 0
+        self._phase = 0.0
+        self.last_frame: tuple[str, ...] = ()
+
+    def on_mount(self) -> None:
+        self._paint()
+
+    def on_resize(self) -> None:
+        self._paint()
+
+    def set_animation(
+        self,
+        animation: AsciiAnimation | None,
+        rows: int | None = None,
+        accent: str | None = None,
+    ) -> None:
+        self.animation = animation
+        self._spec_hash = _spec_hash(animation)
+        self._frame = 0
+        self._phase = 0.0
+        if accent is not None:
+            self.accent = accent
+        if rows is not None:
+            self.rows = rows
+        self.styles.height = self.rows
+        self._paint()
+
+    def set_rows(self, rows: int) -> None:
+        """Resize the viewport without restarting the animation."""
+        if rows == self.rows:
+            return
+        self.rows = rows
+        self.styles.height = rows
+        self._paint()
+
+    def advance(self) -> None:
+        animation = self.animation
+        if animation is None or not animation.animated:
+            return
+        self._phase += animation.speed
+        frame = int(self._phase) % animation.frame_count
+        if frame != self._frame:
+            self._frame = frame
+            self._paint()
+
+    def show_static(self) -> None:
+        """Freeze on frame 0: unselected posts show one crisp preview."""
+        if self._frame == 0 and self._phase == 0.0:
+            return
+        self._frame = 0
+        self._phase = 0.0
+        self._paint()
+
+    def _paint(self) -> None:
+        animation = self.animation
+        if animation is None:
+            self.last_frame = ()
+            self.update("")
+            return
+        width = self.content_size.width
+        if width <= 0:
+            return
+        height = min(self.rows, max(1, self.content_size.height or self.rows))
+        lines, text = cached_frame(
+            animation, self._spec_hash, self._frame, width, height, self.accent
+        )
+        self.last_frame = lines
+        self.update(text)
+
+
+def _spec_hash(animation: AsciiAnimation | None) -> int:
+    """Stable identity for one parsed spec; hashed once per animation bind."""
+    return 0 if animation is None else hash(animation)
+
+
+def cached_frame(
+    animation: AsciiAnimation,
+    spec_hash: int,
+    frame: int,
+    width: int,
+    height: int,
+    accent: str | None,
+) -> tuple[tuple[str, ...], Text]:
+    """Return (lines, rendered Text) for one frame, rendering it only once."""
+    key = (spec_hash, frame, width, height, accent)
+    hit = _FRAME_CACHE.get(key)
+    if hit is not None:
+        _FRAME_CACHE.move_to_end(key)
+        return hit
+    lines = tuple(animation.render(frame, width, height, accent))
+    entry = (lines, _render_rows(list(lines)))
+    _FRAME_CACHE[key] = entry
+    while len(_FRAME_CACHE) > FRAME_CACHE_MAX:
+        _FRAME_CACHE.popitem(last=False)
+    return entry
+
+
+def _render_rows(lines: list[str]) -> Text:
+    """Turn rendered rows into one Text, decoding ANSI SGR per row."""
+    out = Text(no_wrap=True, overflow="crop")
+    for index, line in enumerate(lines):
+        if index:
+            out.append("\n")
+        if "\x1b[" in line:
+            out.append_text(Text.from_ansi(line))
+        else:
+            out.append(line, style=TEXT)
+    return out
+
+
+class ChoiceRow(Static, can_focus=True):
+    """One-line ASCII picker: [x] program   [ ] ascii   [ ] random."""
+
+    BINDINGS = [
+        Binding("left", "shift(-1)", "previous", show=False),
+        Binding("right", "shift(1)", "next", show=False),
+        Binding("space", "shift(1)", "next", show=False),
+    ]
+
+    class Changed(Message):
+        def __init__(self, value: str) -> None:
+            super().__init__()
+            self.value = value
+
+    def __init__(
+        self,
+        options: list[tuple[str, str]],
+        value: str,
+        *,
+        widget_id: str,
+        classes: str = "choice-row",
+    ) -> None:
+        super().__init__("", id=widget_id, classes=classes)
+        self.options = list(options)
+        self.value = value
+        self._spans: list[tuple[int, int, str]] = []
+
+    def render(self) -> Text:
+        line = Text()
+        self._spans = []
+        for index, (label, value) in enumerate(self.options):
+            if index:
+                line.append("  ", style=MUTED)
+            active = value == self.value
+            start = len(line.plain)
+            line.append("[x]" if active else "[ ]", style=TEXT if active else MUTED)
+            line.append(" " + label, style=f"bold {TEXT}" if active else MUTED)
+            self._spans.append((start, len(line.plain), value))
+        return line
+
+    def set_value(self, value: str) -> None:
+        if value == self.value:
+            return
+        self.value = value
+        self.refresh()
+        self.post_message(self.Changed(value))
+
+    def action_shift(self, delta: int) -> None:
+        values = [value for _, value in self.options]
+        current = values.index(self.value) if self.value in values else 0
+        self.set_value(values[(current + delta) % len(values)])
+
+    def on_click(self, event: events.Click) -> None:
+        for start, end, value in self._spans:
+            if start <= event.x < end:
+                self.set_value(value)
+                break
+        else:
+            self.action_shift(1)
+        event.stop()
+
+
+class ProfilePanel(VerticalScroll):
+    """Large ASCII portrait + identity card for the inspected operator.
+
+    The portrait is sized to the visible box so the whole artwork stays inside
+    the border; a long bio still scrolls instead of being cropped.
+    """
+
+    # handle line, status line, bio line, and the gap above them
+    META_ROWS = 4
+
+    def __init__(self) -> None:
+        super().__init__(id="profile")
+        self._timer: Any = None
+        self._paused = False
+        self._animated = False
+        self._animation: AsciiAnimation | None = None
+
+    def compose(self) -> ComposeResult:
+        yield AnimatedArtView(widget_id="profile-art", classes="profile-art", rows=14)
+        yield Static("", id="profile-meta")
+
+    def on_mount(self) -> None:
+        self.border_title = Text("[ PROFILE ]")
+
+    def show(self, user: dict[str, Any], friend_count: int) -> None:
+        accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else MUTED
+        title = Text(f"[ PROFILE // @{user['username']} ]")
+        title.append_text(owner_badge(user))
+        self.border_title = title
+        self.styles.border = ("solid", accent)
+        self.styles.border_title_color = accent
+
+        art = self.query_one("#profile-art", AnimatedArtView)
+        animation = parse_animation(user["ascii_avatar"])
+        if animation is None:
+            # unknown placeholder: show the stored text untouched
+            rows = tuple(user["ascii_avatar"].splitlines())
+            animation = AsciiAnimation("flipbook", "static", frames=(rows,))
+        self._animation = animation
+        art.set_animation(animation, rows=self._art_rows(animation), accent=accent)
+        self._sync_timer(animation)
+
+        meta = Text()
+        meta.append(f"@{user['username']}", style=f"bold {accent}")
+        meta.append("\n")
+        online = user["status"] == "online"
+        meta.append(status_tag(user["status"]), style=TEXT if online else MUTED)
+        meta.append(f" {user['status']}", style=MUTED)
+        meta.append("   ")
+        meta.append("[=]", style=MUTED)
+        meta.append(f" {friend_count} friends", style=TEXT)
+        meta.append("\n")
+        meta.append(display_bio(user["bio"]), style=TEXT)
+        self.query_one("#profile-meta", Static).update(meta)
+        self.scroll_home(animate=False)
+
+    # ----------------------------------------------------------- animation
+
+    def _art_rows(self, animation: AsciiAnimation) -> int:
+        """Rows the portrait may use: the whole box, minus the identity card.
+
+        Keeping the viewport inside the card is what stops an oversized
+        portrait from being cut off at the bottom border.
+        """
+        natural = min(24, animation.rows)
+        content = self.content_size.height
+        if content <= 0:
+            return natural
+        meta = self.META_ROWS
+        try:
+            measured = self.query_one("#profile-meta", Static).outer_size.height
+        except NoMatches:
+            measured = 0
+        if measured > 0:
+            meta = measured
+        return max(6, min(natural, content - meta))
+
+    def on_resize(self) -> None:
+        animation = self._animation
+        if animation is None:
+            return
+        try:
+            art = self.query_one("#profile-art", AnimatedArtView)
+        except NoMatches:
+            return
+        art.set_rows(self._art_rows(animation))
+
+    def _sync_timer(self, animation: AsciiAnimation) -> None:
+        running = animation.animated
+        self._animated = running
+        if running and self._timer is None:
+            self._timer = self.set_interval(1 / ANIMATION_FPS, self._tick)
+            if self._paused:
+                self._timer.pause()
+        elif not running and self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def _tick(self) -> None:
+        if self._paused or not (self.display and self.visible):
+            return
+        try:
+            self.query_one("#profile-art", AnimatedArtView).advance()
+        except NoMatches:
+            pass
+
+    def pause_animation(self) -> None:
+        self._paused = True
+        if self._timer is not None:
+            self._timer.pause()
+
+    def resume_animation(self) -> None:
+        self._paused = False
+        if self._timer is not None:
+            self._timer.resume()
+
+
+class PeersPanel(VerticalScroll):
+    """Directory of registered users and friendship state."""
+
+    def __init__(self, widget_id: str = "peers") -> None:
+        super().__init__(id=widget_id)
+
+    def on_mount(self) -> None:
+        self.border_title = Text("[ USERS ]")
+
+    async def load(self, peers: list[dict[str, Any]]) -> None:
+        await self.remove_children()
+        if not peers:
+            await self.mount(
+                Static(Text("no other users registered", style=MUTED), classes="peer")
+            )
+            return
+
+        rows: list[Static] = []
+        for peer in peers:
+            online = peer["status"] == "online"
+            line = Text()
+            line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
+            line.append(f" @{peer['username']}", style=TEXT)
+            line.append_text(owner_badge(peer))
+            status_text = short_status(peer["status"])
+            if status_text:
+                line.append("  ")
+                line.append(status_text, style=MUTED)
+            line.append("  ")
+            line.append(peer["tag"], style=TEXT if peer["tag"] == "[=]" else MUTED)
+            rows.append(Static(line, classes="peer"))
+        await self.mount_all(rows)
+
+
+class PostCard(Vertical):
+    """One code post: author line, caption, highlighted snippet."""
+
+    def __init__(self, post: dict[str, Any], selected: bool = False) -> None:
+        super().__init__()
+        self.post = post
+        self.selected = selected
+        self.add_class("post")
+        self.set_class(selected, "selected")
+        self.animation = (
+            parse_animation(post["code_snippet"])
+            if post["language"] in ASCII_LANGUAGES
+            else None
+        )
+        self.plain = post["language"] == RANDOM_LANGUAGE
+        self._art_view: AnimatedArtView | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._header(), classes="post-head")
+        yield Static(Text("  " + self.post["caption"], style=TEXT), classes="post-caption")
+        if self.animation is not None:
+            yield AnimatedArtView(
+                self.animation,
+                rows=14,
+                classes="post-art",
+                accent=self.post["accent_color"],
+            )
+        elif self.plain:
+            # random: no lexer, no line numbers, no language tag
+            yield Static(
+                Text(self.post["code_snippet"], style=TEXT), classes="post-code"
+            )
+        else:
+            yield Static(self._code(), classes="post-code")
+
+    def on_mount(self) -> None:
+        if self.animation is None:
+            return
+        view = self.query_one(".post-art", AnimatedArtView)
+        view.border_title = Text(f"[ {self.animation.label.upper()} ]")
+        self._art_view = view
+
+    def tick_art(self) -> None:
+        """Only the selected post animates; everything else stays still."""
+        if not self.selected or self._art_view is None:
+            return
+        if self.animation is None or not self.animation.animated:
+            return
+        if not self.visible_in_feed():
+            return
+        self._art_view.advance()
+
+    def visible_in_feed(self) -> bool:
+        feed = self.parent
+        if not isinstance(feed, FeedPanel):
+            return False
+        viewport = feed.content_region
+        return self.region.y < viewport.bottom and self.region.bottom > viewport.y
+
+    def _header(self) -> Text:
+        header = Text()
+        header.append("> " if self.selected else "  ", style=AMBER)
+        header.append(f"@{self.post['username']}", style=f"bold {self.post['accent_color']}")
+        header.append_text(owner_badge({"is_owner": self.post.get("author_owner", 0)}))
+        header.append(f"  {self.post['created_at'][:16]}", style=MUTED)
+        header.append(f"  [{post_tag(self.post)}]", style=TEXT)
+        return header
+
+    def _code(self) -> Syntax:
+        return code_syntax(self.post["code_snippet"], self.post["language"])
+
+    def set_selected(self, selected: bool) -> None:
+        if selected == self.selected:
+            return
+        self.selected = selected
+        self.set_class(selected, "selected")
+        self.query_one(".post-head", Static).update(self._header())
+        if not selected and self._art_view is not None:
+            # back to the preview frame: no timer, no wasted renders
+            self._art_view.show_static()
+
+
+class FeedPanel(VerticalScroll):
+    """Scrollable code feed with a single active post cursor."""
+
+    class SelectionChanged(Message):
+        def __init__(self, post: dict[str, Any]) -> None:
+            super().__init__()
+            self.post = post
+
+    def __init__(self) -> None:
+        super().__init__(id="feed")
+        self._posts: list[dict[str, Any]] = []
+        self._index = 0
+        self._art_timer: Any = None
+        self._art_paused = False
+
+    def on_mount(self) -> None:
+        self.border_title = Text("[ FEED ]")
+        self._sync_art_timer()
+
+    # ------------------------------------------------------------- animation
+
+    def _selected_card(self) -> PostCard | None:
+        cards = list(self.query(PostCard))
+        if 0 <= self._index < len(cards):
+            return cards[self._index]
+        return None
+
+    def _should_run(self) -> bool:
+        """Tick only the selected card, and only while it is on screen.
+
+        Unselected [ascii] posts keep the static frame they were mounted
+        with, so a feed of twenty animations still costs one render per tick.
+        """
+        if self._art_paused or not (self.display and self.visible):
+            return False
+        card = self._selected_card()
+        if card is None or card.animation is None or not card.animation.animated:
+            return False
+        return card.visible_in_feed()
+
+    def _sync_art_timer(self) -> None:
+        running = self._should_run()
+        if running and self._art_timer is None:
+            self._art_timer = self.set_interval(1 / ANIMATION_FPS, self._tick_art)
+        elif not running and self._art_timer is not None:
+            self._art_timer.stop()
+            self._art_timer = None
+
+    def _tick_art(self) -> None:
+        if self._art_paused:
+            return
+        if not self._should_run():
+            # the selected card is off screen: stop paying for the timer
+            # (deferred, never cancel the timer from inside its own callback)
+            self.call_later(self._sync_art_timer)
+            return
+        card = self._selected_card()
+        if card is not None:
+            card.tick_art()
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        self._sync_art_timer()
+        # card regions settle a frame after the scroll, so re-check once they do
+        self.call_after_refresh(self._sync_art_timer)
+
+    def on_resize(self) -> None:
+        self._sync_art_timer()
+        self.call_after_refresh(self._sync_art_timer)
+
+    def pause_animation(self) -> None:
+        self._art_paused = True
+        self._sync_art_timer()
+
+    def resume_animation(self) -> None:
+        self._art_paused = False
+        self._sync_art_timer()
+
+    async def load(
+        self, posts: list[dict[str, Any]], select_id: int | None = None
+    ) -> None:
+        await self.remove_children()
+        self._posts = posts
+        self._index = 0
+        if not posts:
+            self._sync_art_timer()
+            await self.mount(
+                Static(
+                    Text("no posts yet. press n and ship something.", style=MUTED),
+                    classes="feed-empty",
+                )
+            )
+            return
+
+        await self.mount_all([PostCard(post) for post in posts])
+        self._sync_art_timer()
+        if select_id is not None:
+            for index, post in enumerate(posts):
+                if post["id"] == select_id:
+                    self._index = index
+                    break
+        self._select(self._index, notify=False)
+        # regions are only trustworthy once the new cards have been laid out
+        self.call_after_refresh(self._sync_art_timer)
+
+    def current_post(self) -> dict[str, Any] | None:
+        if not self._posts:
+            return None
+        return self._posts[self._index]
+
+    def step(self, delta: int) -> None:
+        if not self._posts:
+            return
+        target = max(0, min(len(self._posts) - 1, self._index + delta))
+        if target != self._index:
+            self._index = target
+            self._select(target)
+
+    def _select(self, index: int, notify: bool = True) -> None:
+        cards = list(self.query(PostCard))
+        for card_index, card in enumerate(cards):
+            card.set_selected(card_index == index)
+        if cards and 0 <= index < len(cards):
+            cards[index].scroll_visible(animate=False)
+        self.call_after_refresh(self._sync_art_timer)
+        if notify:
+            self.post_message(self.SelectionChanged(self._posts[index]))
+
+
+class ConfirmDeleteModal(ModalScreen[bool]):
+    """Two-key confirmation before a post leaves the shared feed."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "cancel", show=False),
+        Binding("n", "cancel", "cancel", show=False),
+        Binding("y", "confirm", "confirm", show=False),
+        Binding("enter", "confirm", "confirm", show=False),
+    ]
+
+    def __init__(self, post: dict[str, Any]) -> None:
+        super().__init__()
+        self.post = post
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-delete", classes="modal"):
+            yield Static(Text("delete this post?", style=MUTED), classes="field-label")
+            body = Text()
+            body.append(f"@{self.post['username']}", style=f"bold {TEXT}")
+            body.append(f"  {self.post['created_at'][:16]}\n", style=MUTED)
+            body.append("  " + self.post["caption"], style=TEXT)
+            yield Static(body, id="confirm-body")
+            yield Static(
+                Text("y / enter: delete    n / esc: keep", style=MUTED),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#confirm-delete", Vertical)
+        box.border_title = Text("[ DELETE POST ]")
+        box.styles.border_title_color = AMBER
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class NewPostModal(ModalScreen[dict[str, Any] | None]):
+    """Compose a new post: a program, ascii art, or plain text."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "cancel", show=False),
+        Binding("ctrl+s", "publish", "publish", show=False),
+    ]
+
+    # What the editor is expected to hold, one line per type.
+    TYPE_HINTS = {
+        "program": "code  //  highlighted with the [language] tag",
+        "ascii": "art  //  static, ---FRAME--- flipbook, or @3d:skull",
+        "random": "text  //  plain monospace, no language tag",
+    }
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="new-post", classes="modal"):
+            yield Static(Text("caption"), classes="field-label")
+            yield Input(
+                placeholder="what does it do?",
+                max_length=120,
+                id="post-caption",
+                classes="compact-input",
+            )
+            yield Static(Text("type"), classes="field-label")
+            yield ChoiceRow(
+                [("program", "program"), ("ascii", "ascii"), ("random", "random")],
+                "program",
+                widget_id="post-type",
+            )
+            yield Input(
+                placeholder=FRAMES_PLACEHOLDER,
+                max_length=200,
+                id="post-frames-file",
+                classes="compact-input",
+            )
+            yield Static(Text("language"), classes="field-label", id="post-language-label")
+            yield Input(
+                value="python",
+                placeholder="python / rust / c / ...",
+                max_length=20,
+                id="post-language",
+                classes="compact-input",
+            )
+            yield Static(Text(""), classes="field-label", id="post-hint")
+            yield make_editor(widget_id="post-code")
+            yield Static(
+                Text("ctrl+s: publish   esc: cancel   enter in frames: load"),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#new-post", Vertical).border_title = Text("[ NEW POST ]")
+        self._sync_type(self.query_one("#post-type", ChoiceRow).value)
+        self.query_one("#post-caption", Input).focus()
+
+    def _sync_type(self, kind: str) -> None:
+        """Only programs carry a language tag; hiding a field collapses its row."""
+        program = kind == "program"
+        self.query_one("#post-language-label", Static).display = program
+        self.query_one("#post-language", Input).display = program
+        self.query_one("#post-hint", Static).update(
+            Text(self.TYPE_HINTS.get(kind, ""), style=MUTED)
+        )
+
+    @on(ChoiceRow.Changed)
+    def type_changed(self, event: ChoiceRow.Changed) -> None:
+        # the type picker is the only ChoiceRow left in this modal
+        self._sync_type(event.value)
+
+    def _error(self, message: str) -> None:
+        self.query_one(".modal-hint", Static).update(Text(f"[!] {message}", style=TEXT))
+
+    def _notice(self, message: str) -> None:
+        self.query_one(".modal-hint", Static).update(Text(f"[+] {message}", style=TEXT))
+
+    @on(Input.Submitted, "#post-frames-file")
+    def load_frames_file(self, event: Input.Submitted) -> None:
+        frames, problem = frames_from_file(event.value)
+        if problem:
+            self._error(problem)
+            return
+        self.query_one("#post-type", ChoiceRow).set_value("ascii")
+        self.query_one("#post-code", TextArea).text = frames_source(frames)
+        self._notice(f"loaded {len(frames)} frames {event.value.strip()}")
+
+    def action_publish(self) -> None:
+        caption = self.query_one("#post-caption", Input).value.strip()
+        body = self.query_one("#post-code", TextArea).text.strip("\n")
+        kind = self.query_one("#post-type", ChoiceRow).value
+
+        if not caption:
+            self._error("a caption is required")
+            return
+        if not body.strip():
+            self._error("the editor is empty")
+            return
+
+        if kind == "ascii":
+            problem = spec_error(body)
+            if problem is not None:
+                self._error(problem)
+                return
+            body = normalize_spec(body)
+            self.dismiss({"caption": caption, "language": "ascii", "code": body})
+            return
+
+        if kind == "random":
+            self.dismiss({"caption": caption, "language": RANDOM_LANGUAGE, "code": body})
+            return
+
+        language = self.query_one("#post-language", Input).value.strip().lower()
+        language = re.sub(r"[^a-z0-9+#.-]", "", language.strip("[]"))
+        self.dismiss(
+            {
+                "caption": caption,
+                "language": language or "text",
+                "code": body,
+            }
+        )
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class EditProfileModal(ModalScreen[dict[str, Any] | None]):
+    """Edit the logged-in operator's bio, status, accent, and portrait."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "cancel", show=False),
+        Binding("ctrl+s", "save", "save", show=False),
+    ]
+
+    def __init__(self, user: dict[str, Any]) -> None:
+        super().__init__()
+        self.user = user
+        parsed = parse_animation(user["ascii_avatar"])
+        self.preset = (
+            parsed.preset if parsed is not None and parsed.kind == "preset" else "custom"
+        )
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="edit-profile", classes="modal"):
+            yield Static(Text("portrait"), classes="field-label")
+            yield ChoiceRow(
+                [("custom art", "custom")]
+                + [(name, name) for name in PRESETS],
+                self.preset,
+                widget_id="edit-preset",
+            )
+            yield Static(Text("status"), classes="field-label")
+            yield Input(
+                value=self.user["status"],
+                placeholder="online / away / offline",
+                max_length=24,
+                id="edit-status",
+                classes="compact-input",
+            )
+            yield Static(Text("accent"), classes="field-label")
+            yield Input(
+                value=self.user["accent_color"],
+                placeholder="#rrggbb",
+                max_length=7,
+                id="edit-accent",
+                classes="compact-input",
+            )
+            yield Static(Text("bio"), classes="field-label")
+            yield Input(
+                value=display_bio(self.user["bio"]),
+                placeholder="short bio",
+                max_length=140,
+                id="edit-bio",
+                classes="compact-input",
+            )
+            yield Input(
+                placeholder=FRAMES_PLACEHOLDER,
+                max_length=200,
+                id="edit-frames-file",
+                classes="compact-input",
+            )
+            yield Static(
+                Text("ascii avatar  //  @3d:knot or ANSI ---FRAME--- frames"),
+                classes="field-label",
+            )
+            yield make_editor(self.user["ascii_avatar"], widget_id="edit-avatar")
+            yield Static(
+                Text("ctrl+s: save   esc: cancel   enter in frames: load"),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#edit-profile", Vertical).border_title = Text("[ EDIT PROFILE ]")
+        self.query_one("#edit-status", Input).focus()
+
+    def _error(self, message: str) -> None:
+        self.query_one(".modal-hint", Static).update(Text(f"[!] {message}", style=TEXT))
+
+    def _notice(self, message: str) -> None:
+        self.query_one(".modal-hint", Static).update(Text(f"[+] {message}", style=TEXT))
+
+    @on(Input.Submitted, "#edit-frames-file")
+    def load_frames_file(self, event: Input.Submitted) -> None:
+        frames, problem = frames_from_file(event.value)
+        if problem:
+            self._error(problem)
+            return
+        self.query_one("#edit-preset", ChoiceRow).set_value("custom")
+        self.query_one("#edit-avatar", TextArea).text = frames_source(frames)
+        self._notice(f"loaded {len(frames)} frames {event.value.strip()}")
+
+    def action_save(self) -> None:
+        status = self.query_one("#edit-status", Input).value.strip() or "offline"
+        accent = self.query_one("#edit-accent", Input).value.strip()
+        bio = self.query_one("#edit-bio", Input).value.strip()
+        avatar = self.query_one("#edit-avatar", TextArea).text.strip("\n")
+        preset = self.query_one("#edit-preset", ChoiceRow).value
+
+        if not HEX_RE.match(accent):
+            self._error("accent must be a hex color like #7bd88f")
+            return
+        if preset != "custom":
+            stored = (self.user["ascii_avatar"] or "").strip()
+            if preset == self.preset and stored.startswith(PRESET_PREFIX):
+                # keep any speed=/scale= options the operator already tuned
+                avatar = stored
+            else:
+                avatar = f"{PRESET_PREFIX}{preset}"
+        else:
+            problem = spec_error(avatar)
+            if problem is not None:
+                self._error(problem)
+                return
+            avatar = normalize_spec(avatar)
+
+        self.dismiss(
+            {
+                "status": status,
+                "accent_color": accent,
+                "bio": bio,
+                "ascii_avatar": avatar,
+            }
+        )
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

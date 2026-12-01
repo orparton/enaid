@@ -1,0 +1,42 @@
+-- enaid schema -- one file for SQLite and Turso (libsql).
+--
+-- Applied automatically:
+--   * offline mode  -> Database.initialize() executes it against enaid.db
+--   * direct turso  -> executed over /v2/pipeline when the tables are missing
+--   * relay worker  -> executes the same statements once per isolate
+--
+-- Passcodes are never stored: only "sha256$<salt>$<digest>".
+-- is_owner marks the official account (ENAID_OWNER_HANDLE, default orparton).
+-- It is set by the backend, never accepted from a client request.
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    passcode_hash TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    ascii_avatar TEXT NOT NULL DEFAULT '',
+    accent_color TEXT NOT NULL DEFAULT '#7bd88f',
+    status TEXT NOT NULL DEFAULT 'offline',
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    caption TEXT NOT NULL,
+    code_snippet TEXT NOT NULL,
+    language TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS friendships (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+    PRIMARY KEY (user_id, friend_id),
+    CHECK (user_id != friend_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status);

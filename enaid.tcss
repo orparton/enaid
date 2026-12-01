@@ -1,0 +1,385 @@
+/* enaid // hand-built terminal chrome.
+   palette: #0c0c0c black, #141414 surface, #d4d4d4 text,
+   #4a4a4a rule, #ffb000 focus/cursor. */
+
+Screen {
+    background: #0c0c0c;
+    color: #d4d4d4;
+}
+
+/* ------------------------------------------------------------------ chrome */
+
+#topbar {
+    height: 1;
+    background: #141414;
+    padding: 0 1;
+}
+
+#brand {
+    width: auto;
+    color: #d4d4d4;
+    text-style: bold;
+}
+
+#who {
+    width: 1fr;
+    color: #d4d4d4;
+    text-align: right;
+}
+
+#keybar {
+    height: 1;
+    background: #141414;
+    color: #d4d4d4;
+    padding: 0 1;
+}
+
+#body {
+    height: 1fr;
+}
+
+#left {
+    width: 36%;
+    height: 1fr;
+}
+
+#right {
+    width: 64%;
+    height: 1fr;
+}
+
+/* ---------------------------------------------------------------- profile */
+
+#profile {
+    width: 1fr;
+    height: 62%;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #d4d4d4;
+    background: #141414;
+    padding: 0 1;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #4a4a4a;
+    scrollbar-background: #141414;
+    scrollbar-color-hover: #d4d4d4;
+    scrollbar-color-active: #ffb000;
+}
+
+#profile-art {
+    width: 1fr;
+    height: 14;
+    color: #d4d4d4;
+    text-wrap: nowrap;
+}
+
+#profile-meta {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: #d4d4d4;
+}
+
+/* ------------------------------------------------------------------ peers */
+
+#peers {
+    width: 1fr;
+    height: 38%;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #d4d4d4;
+    background: #0c0c0c;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #4a4a4a;
+    scrollbar-background: #0c0c0c;
+    scrollbar-color-hover: #d4d4d4;
+    scrollbar-color-active: #ffb000;
+}
+
+/* short-screen fallback: the peer list docks under the feed */
+#peers-dock {
+    width: 1fr;
+    height: 8;
+    display: none;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #d4d4d4;
+    background: #0c0c0c;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #4a4a4a;
+    scrollbar-background: #0c0c0c;
+    scrollbar-color-hover: #d4d4d4;
+    scrollbar-color-active: #ffb000;
+}
+
+/* compact: the portrait needs ~34 content columns, so the left column is
+   pinned wide enough to hold it whole instead of letting it wrap. */
+#body.compact #left {
+    width: 40;
+}
+
+#body.compact #right {
+    width: 1fr;
+}
+
+#body.compact #profile {
+    height: 1fr;
+}
+
+#body.compact #peers {
+    display: none;
+}
+
+#body.compact #peers-dock {
+    display: block;
+}
+
+/* keep a whole art viewport inside the short-screen feed */
+#body.compact .post-art {
+    height: 12;
+}
+
+.peer {
+    width: 1fr;
+    height: 1;
+    color: #d4d4d4;
+    /* a directory row is always one line: long handles and statuses elide */
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* ------------------------------------------------------------------- feed */
+
+#feed {
+    width: 1fr;
+    height: 1fr;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #d4d4d4;
+    background: #0c0c0c;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #4a4a4a;
+    scrollbar-background: #0c0c0c;
+    scrollbar-color-hover: #d4d4d4;
+    scrollbar-color-active: #ffb000;
+}
+
+.post {
+    width: 1fr;
+    height: auto;
+    margin: 0 0 1 0;
+    padding: 0;
+    background: #0c0c0c;
+}
+
+.post.selected {
+    background: #141414;
+}
+
+.post-head {
+    width: 1fr;
+    height: auto;
+    padding: 0;
+}
+
+.post-caption {
+    width: 1fr;
+    height: auto;
+    padding: 0;
+    color: #d4d4d4;
+}
+
+.post-art {
+    width: 1fr;
+    height: 16;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #4a4a4a;
+    background: #0c0c0c;
+    padding: 0;
+}
+
+.post-code {
+    width: 1fr;
+    height: auto;
+    border-left: solid #4a4a4a;
+    background: #0c0c0c;
+    padding: 0;
+}
+
+.feed-empty {
+    width: 1fr;
+    height: auto;
+    color: #4a4a4a;
+}
+
+/* ------------------------------------------------------------------ login */
+
+#login-wrap {
+    width: 100%;
+    height: 100%;
+    align: center middle;
+    background: #0c0c0c;
+}
+
+#login-box {
+    width: 68;
+    max-width: 94%;
+    height: auto;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #d4d4d4;
+    background: #0c0c0c;
+    padding: 0 1;
+}
+
+#login-logo {
+    width: 1fr;
+    height: auto;
+    color: #d4d4d4;
+    text-wrap: nowrap;
+}
+
+#login-tag {
+    height: 1;
+    color: #4a4a4a;
+    margin-bottom: 1;
+}
+
+#login-error {
+    height: 1;
+    color: #d4d4d4;
+}
+
+#login-seeds {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: #4a4a4a;
+}
+
+#login-hint {
+    height: 1;
+    margin-top: 1;
+    color: #4a4a4a;
+}
+
+/* ------------------------------------------------------------- form fields */
+
+.field-label {
+    width: 1fr;
+    height: 1;
+    color: #4a4a4a;
+}
+
+.compact-input {
+    width: 1fr;
+    height: 1;
+    border: none;
+    background: #0c0c0c;
+    color: #d4d4d4;
+    padding: 0 1;
+}
+
+.compact-input:focus {
+    border-left: solid #ffb000;
+    background: #141414;
+}
+
+.choice-row {
+    width: 1fr;
+    height: 1;
+    padding: 0 1;
+    background: #0c0c0c;
+    color: #d4d4d4;
+}
+
+.choice-row:focus {
+    border-left: solid #ffb000;
+    background: #141414;
+}
+
+Input > .input--cursor {
+    background: #ffb000;
+    color: #0c0c0c;
+    text-style: bold;
+}
+
+Input > .input--selection {
+    background: #d4d4d4;
+    color: #0c0c0c;
+}
+
+Input > .input--placeholder,
+Input > .input--suggestion {
+    color: #4a4a4a;
+}
+
+/* ----------------------------------------------------------------- modals */
+
+ModalScreen {
+    align: center middle;
+    background: #0c0c0c 85%;
+}
+
+.modal {
+    width: 90;
+    max-width: 96%;
+    height: auto;
+    max-height: 96%;
+    border: solid #4a4a4a;
+    border-title-align: left;
+    border-title-color: #d4d4d4;
+    background: #0c0c0c;
+    padding: 0 1;
+}
+
+.modal .field-label {
+    margin-top: 0;
+}
+
+TextArea {
+    width: 1fr;
+    border: solid #4a4a4a;
+    background: #0c0c0c;
+    color: #d4d4d4;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #4a4a4a;
+    scrollbar-background: #0c0c0c;
+    scrollbar-color-hover: #d4d4d4;
+    scrollbar-color-active: #ffb000;
+}
+
+TextArea:focus {
+    border: solid #ffb000;
+}
+
+#confirm-delete {
+    width: 64;
+}
+
+#confirm-body {
+    width: 1fr;
+    height: auto;
+    color: #d4d4d4;
+}
+
+#post-code {
+    height: 9;
+}
+
+#edit-avatar {
+    height: 9;
+}
+
+.modal-hint {
+    width: 1fr;
+    height: 1;
+    color: #4a4a4a;
+    margin-top: 1;
+}

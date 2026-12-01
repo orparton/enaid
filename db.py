@@ -1,0 +1,1408 @@
+"""Persistence for enaid: public relay, direct Turso, or offline SQLite.
+
+Three modes behind one async API:
+
+* **relay**  -- ``ENAID_API_URL`` points at the Cloudflare Worker in ``relay/``.
+  The worker holds the Turso credentials, so the public repo holds none. With
+  nothing configured at all, this is what a fresh clone uses: ``DEFAULT_API_URL``
+  is the public relay, so ``python main.py`` joins the shared network out of
+  the box.
+* **turso**  -- ``TURSO_DB_URL`` + ``TURSO_AUTH_TOKEN`` speak to Turso's HTTP
+  ``/v2/pipeline`` endpoint directly. Pure HTTP: no libsql, no C compiler.
+* **sqlite** -- ``ENAID_OFFLINE=1``: a local ``enaid.db``, exactly as before.
+
+Every method the UI calls is a coroutine. The offline backend finishes without
+awaiting anything, and the networked ones await ``httpx``, so a slow round trip
+never freezes Textual's event loop.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import os
+import re
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Sequence
+
+try:  # the offline backend works even without httpx installed
+    import httpx
+except ImportError:  # pragma: no cover - exercised only on bare installs
+    httpx = None  # type: ignore[assignment]
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+DB_PATH = PACKAGE_DIR / "enaid.db"
+SCHEMA_PATH = PACKAGE_DIR / "schema.sql"
+
+HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,16}$")
+HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -"
+ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+STATUSES = ("online", "away", "offline")
+PASSCODE_MIN = 4
+PASSCODE_MAX = 128
+FEED_LIMIT = 60
+
+TIME_FORMAT = "%Y-%m-%d %H:%M"
+DEFAULT_ACCENT = "#7bd88f"
+# New operators start with no bio at all; /e is where they write one.
+NEW_OPERATOR_BIO = ""
+
+# The public relay a fresh clone talks to when nothing is configured.
+DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
+# The official account: it gets is_owner = 1 and the amber [OWNER] badge.
+DEFAULT_OWNER_HANDLE = "orparton"
+OWNER_BADGE = "[OWNER]"
+
+# Set by configure() so an explicit env mapping works as well as .env.
+_OWNER_HANDLE: str | None = None
+
+
+class EnaidError(RuntimeError):
+    """Anything the UI can show to the operator."""
+
+
+class AuthError(EnaidError):
+    """The handle exists and the passcode did not match."""
+
+
+# --------------------------------------------------------------------- helpers
+
+
+def _fmt(moment: datetime) -> str:
+    return moment.strftime(TIME_FORMAT)
+
+
+def hash_passcode(passcode: str, salt: str | None = None) -> str:
+    """Salted SHA-256 in ``sha256$<salt>$<digest>`` form.
+
+    ``relay/worker.js`` builds the same string with WebCrypto, so a hash made
+    offline verifies over the relay and vice versa.
+    """
+    salt = salt or os.urandom(8).hex()
+    digest = hashlib.sha256((salt + passcode).encode("utf-8")).hexdigest()
+    return f"sha256${salt}${digest}"
+
+
+def verify_passcode(passcode: str, stored: str) -> bool:
+    parts = (stored or "").split("$")
+    if len(parts) != 3 or parts[0] != "sha256" or not parts[1]:
+        return False
+    return hmac.compare_digest(hash_passcode(passcode, parts[1]), stored)
+
+
+def validate_new_user(username: str, passcode: str) -> None:
+    if not HANDLE_RE.fullmatch(username):
+        raise EnaidError(HANDLE_RULE)
+    if not PASSCODE_MIN <= len(passcode) <= PASSCODE_MAX:
+        raise EnaidError(f"passcode must be {PASSCODE_MIN}-{PASSCODE_MAX} chars")
+
+
+def _public_user(row: Any) -> dict[str, Any]:
+    """A user row as the UI sees it: the passcode hash never leaves the backend."""
+    data = dict(row)
+    data.pop("passcode_hash", None)
+    return data
+
+
+def owner_handle() -> str:
+    """The handle holding the [OWNER] role; ``ENAID_OWNER_HANDLE`` overrides it."""
+    configured = _OWNER_HANDLE or os.environ.get("ENAID_OWNER_HANDLE") or ""
+    return configured.strip().lstrip("@").lower() or DEFAULT_OWNER_HANDLE
+
+
+def is_owner(user: dict[str, Any] | None) -> bool:
+    """True for the official account, which may moderate the shared feed."""
+    return int((user or {}).get("is_owner") or 0) == 1
+
+
+def schema_statements() -> list[str]:
+    """schema.sql split into statements Turso's pipeline can run one by one."""
+    if not SCHEMA_PATH.exists():
+        raise EnaidError(f"schema.sql is missing from {PACKAGE_DIR}")
+    text = "\n".join(
+        line for line in SCHEMA_PATH.read_text(encoding="utf-8").splitlines()
+        if not line.strip().startswith("--")
+    )
+    return [chunk.strip() for chunk in text.split(";") if chunk.strip()]
+
+
+def tag_peers(
+    users: Sequence[dict[str, Any]],
+    links: dict[tuple[int, int], str],
+    me_id: int,
+) -> list[dict[str, Any]]:
+    """Every other operator, ordered online-first, tagged [+] [~] [=]."""
+    peers: list[dict[str, Any]] = []
+    for user in users:
+        if int(user["id"]) == me_id:
+            continue
+        peer = dict(user)
+        outgoing = links.get((me_id, int(peer["id"])))
+        incoming = links.get((int(peer["id"]), me_id))
+        if "accepted" in (outgoing, incoming):
+            peer["tag"] = "[=]"
+        elif "pending" in (outgoing, incoming):
+            peer["tag"] = "[~]"
+        else:
+            peer["tag"] = "[+]"
+        peers.append(peer)
+    peers.sort(key=lambda p: (p["status"] != "online", p["username"].lower()))
+    return peers
+
+
+# ----------------------------------------------------------------- sqlite mode
+
+
+class SQLiteBackend:
+    """Offline mode: one connection against ``enaid.db``."""
+
+    mode = "offline"
+    label = "offline sqlite"
+
+    def __init__(self, path: str | Path = DB_PATH) -> None:
+        self.path = Path(path)
+        self._conn: sqlite3.Connection | None = None
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("database is not connected")
+        return self._conn
+
+    async def connect(self) -> None:
+        if self._conn is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+
+    async def initialize(self) -> None:
+        await self.connect()
+        statements = schema_statements()
+        # upgrade databases created before passcodes existed
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(users)")
+        }
+        if columns and "passcode_hash" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''"
+            )
+        for statement in statements:
+            self.conn.execute(statement)
+        if columns and "created_at" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
+            )
+        if columns and "is_owner" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0"
+            )
+        count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if count == 0:
+            self._seed()
+        self.conn.commit()
+
+    async def refresh(self) -> None:
+        """Local file: nothing to poll."""
+        return None
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    # ---------------------------------------------------------------- seeding
+
+    def _seed(self) -> None:
+        ids: dict[str, int] = {}
+        for user in SEED_USERS:
+            cursor = self.conn.execute(
+                """INSERT INTO users (username, bio, ascii_avatar, accent_color, status)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    user["username"],
+                    user["bio"],
+                    user["ascii_avatar"],
+                    user["accent_color"],
+                    user["status"],
+                ),
+            )
+            ids[user["username"]] = int(cursor.lastrowid)
+
+        now = datetime.now().replace(second=0, microsecond=0)
+        for post in SEED_POSTS:
+            self.conn.execute(
+                """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    ids[post["author"]],
+                    post["caption"],
+                    post["code_snippet"],
+                    post["language"],
+                    _fmt(now - timedelta(minutes=post["minutes_ago"])),
+                ),
+            )
+
+        # hexwitch and crt_kid are already friends (stored in both directions).
+        self.conn.executemany(
+            "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'accepted')",
+            [
+                (ids["hexwitch"], ids["crt_kid"]),
+                (ids["crt_kid"], ids["hexwitch"]),
+            ],
+        )
+        # tty_wizard has an incoming request waiting for hexwitch.
+        self.conn.execute(
+            "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'pending')",
+            (ids["tty_wizard"], ids["hexwitch"]),
+        )
+
+    # ------------------------------------------------------------------ users
+
+    async def get_user(self, username: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+            (username.strip().lstrip("@"),),
+        ).fetchone()
+        return _public_user(row) if row else None
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        return _public_user(row) if row else None
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM users ORDER BY username COLLATE NOCASE"
+        ).fetchall()
+        return [_public_user(row) for row in rows]
+
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        """Verify an existing handle, or register an unknown one."""
+        username = username.strip().lstrip("@")
+        validate_new_user(username, passcode)
+
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)
+        ).fetchone()
+
+        if row is None:
+            with self.conn:
+                self.conn.execute(
+                    """INSERT INTO users
+                         (username, passcode_hash, bio, ascii_avatar, accent_color,
+                          status, is_owner)
+                       VALUES (?, ?, ?, ?, ?, 'online', ?)""",
+                    (
+                        username,
+                        hash_passcode(passcode),
+                        NEW_OPERATOR_BIO,
+                        DEFAULT_AVATAR,
+                        DEFAULT_ACCENT,
+                        1 if owner_handle() == username.casefold() else 0,
+                    ),
+                )
+        elif not row["passcode_hash"]:
+            # a seeded handle with no passcode may be claimed once
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                    (hash_passcode(passcode), row["id"]),
+                )
+        elif not verify_passcode(passcode, row["passcode_hash"]):
+            raise AuthError("passcode rejected for that handle")
+
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET status = 'online' WHERE username = ? COLLATE NOCASE",
+                (username,),
+            )
+        if owner_handle() == username.casefold():
+            # an older row for the official handle is promoted on sight
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET is_owner = 1 WHERE username = ? COLLATE NOCASE",
+                    (username,),
+                )
+        user = await self.get_user(username)
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return user
+
+    async def create_user(
+        self,
+        username: str,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str = "online",
+        passcode: str | None = None,
+    ) -> dict[str, Any]:
+        handle = username.strip().lstrip("@")
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO users
+                     (username, passcode_hash, bio, ascii_avatar, accent_color,
+                      status, is_owner)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    handle,
+                    hash_passcode(passcode) if passcode else "",
+                    bio,
+                    ascii_avatar,
+                    accent_color,
+                    status,
+                    1 if owner_handle() == handle.casefold() else 0,
+                ),
+            )
+        user = await self.get_user(username)
+        if user is None:
+            raise EnaidError("user insert failed")
+        return user
+
+    async def update_profile(
+        self,
+        user_id: int,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users
+                   SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?
+                   WHERE id = ?""",
+                (bio, ascii_avatar, accent_color, status, user_id),
+            )
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET status = ? WHERE id = ?", (status, user_id)
+            )
+
+    # ------------------------------------------------------------------ posts
+
+    async def list_posts(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT p.*, u.username, u.accent_color, u.is_owner AS author_owner,
+                      u.status AS author_status
+               FROM posts p
+               JOIN users u ON u.id = p.user_id
+               ORDER BY p.created_at DESC, p.id DESC"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (user_id, caption, code_snippet, language, _fmt(datetime.now())),
+            )
+        return int(cursor.lastrowid or 0)
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        """Remove a post: its author, or an [OWNER], and nobody else."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        owner_flag = 1 if actor is not None and int(actor["is_owner"] or 0) == 1 else 0
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
+                (int(post_id), int(user_id), owner_flag),
+            )
+        if cursor.rowcount == 0:
+            raise EnaidError(
+                "that post is gone, or only its author or an [OWNER] can delete it"
+            )
+
+    # ------------------------------------------------------------- friendships
+
+    def _link(self, user_id: int, friend_id: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT status FROM friendships WHERE user_id = ? AND friend_id = ?",
+            (user_id, friend_id),
+        ).fetchone()
+        return str(row["status"]) if row else None
+
+    async def friend_count(self, user_id: int) -> int:
+        row = self.conn.execute(
+            """SELECT COUNT(*) FROM friendships
+               WHERE user_id = ? AND status = 'accepted'""",
+            (user_id,),
+        ).fetchone()
+        return int(row[0])
+
+    async def list_users(self, me_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT u.*,
+                      (SELECT f.status FROM friendships f
+                        WHERE f.user_id = :me AND f.friend_id = u.id) AS outgoing,
+                      (SELECT f.status FROM friendships f
+                        WHERE f.user_id = u.id AND f.friend_id = :me) AS incoming
+               FROM users u
+               WHERE u.id != :me
+               ORDER BY (u.status = 'online') DESC, u.username COLLATE NOCASE""",
+            {"me": me_id},
+        ).fetchall()
+
+        peers: list[dict[str, Any]] = []
+        for row in rows:
+            peer = dict(row)
+            if "accepted" in (peer["outgoing"], peer["incoming"]):
+                peer["tag"] = "[=]"
+            elif "pending" in (peer["outgoing"], peer["incoming"]):
+                peer["tag"] = "[~]"
+            else:
+                peer["tag"] = "[+]"
+            peers.append(peer)
+        return peers
+
+    async def friend_action(self, me_id: int, other_id: int) -> str:
+        """Send or accept a request. Returns sent/accepted/pending/already/self."""
+        if me_id == other_id:
+            return "self"
+
+        outgoing = self._link(me_id, other_id)
+        incoming = self._link(other_id, me_id)
+
+        if outgoing == "accepted" or incoming == "accepted":
+            return "already"
+        if incoming == "pending":
+            with self.conn:
+                self.conn.execute(
+                    """UPDATE friendships SET status = 'accepted'
+                       WHERE user_id = ? AND friend_id = ?""",
+                    (other_id, me_id),
+                )
+                self.conn.execute(
+                    """INSERT INTO friendships (user_id, friend_id, status)
+                       VALUES (?, ?, 'accepted')
+                       ON CONFLICT(user_id, friend_id) DO UPDATE SET status = 'accepted'""",
+                    (me_id, other_id),
+                )
+            return "accepted"
+        if outgoing == "pending":
+            return "pending"
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'pending')",
+                (me_id, other_id),
+            )
+        return "sent"
+
+
+# --------------------------------------------------------------------------
+# Shared read layer for the two networked modes: both pull one snapshot of
+# users/posts/friendships and derive the feed, the peer list and the friend
+# counts locally, so the wire format stays tiny and identical.
+# --------------------------------------------------------------------------
+
+
+class StateBackend:
+    mode = "remote"
+    label = "remote"
+
+    def __init__(self) -> None:
+        self._users: dict[int, dict[str, Any]] = {}
+        self._posts: list[dict[str, Any]] = []
+        self._links: dict[tuple[int, int], str] = {}
+        self._loaded = False
+        self._me_id: int | None = None
+        self._token: str | None = None
+
+    # --------------------------------------------------------------- plumbing
+
+    async def initialize(self) -> None:
+        await self.refresh()
+
+    async def connect(self) -> None:
+        return None
+
+    async def refresh(self) -> None:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        raise NotImplementedError
+
+    def _install(
+        self,
+        users: Sequence[dict[str, Any]],
+        posts: Sequence[dict[str, Any]],
+        links: Sequence[dict[str, Any]],
+    ) -> None:
+        self._users = {int(user["id"]): _public_user(user) for user in users}
+        ordered = sorted(
+            posts,
+            key=lambda post: (str(post["created_at"]), int(post["id"])),
+            reverse=True,
+        )
+        self._posts = [dict(post) for post in ordered[:FEED_LIMIT]]
+        self._links = {
+            (int(link["user_id"]), int(link["friend_id"])): str(link["status"])
+            for link in links
+        }
+        self._loaded = True
+
+    async def _ensure(self) -> None:
+        if not self._loaded:
+            await self.refresh()
+
+    async def _invalidate(self) -> None:
+        self._loaded = False
+
+    # ------------------------------------------------------------------ reads
+
+    async def get_user(self, username: str) -> dict[str, Any] | None:
+        await self._ensure()
+        handle = username.strip().lstrip("@").casefold()
+        for user in self._users.values():
+            if str(user.get("username", "")).casefold() == handle:
+                return dict(user)
+        return None
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        await self._ensure()
+        user = self._users.get(int(user_id))
+        return dict(user) if user else None
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        await self._ensure()
+        return sorted(
+            (dict(user) for user in self._users.values()),
+            key=lambda user: str(user.get("username", "")).lower(),
+        )
+
+    async def list_posts(self) -> list[dict[str, Any]]:
+        await self._ensure()
+        rows: list[dict[str, Any]] = []
+        for post in self._posts:
+            row = dict(post)
+            author = self._users.get(int(row["user_id"]), {})
+            row["username"] = author.get("username", "unknown")
+            row["accent_color"] = author.get("accent_color", DEFAULT_ACCENT)
+            row["author_owner"] = author.get("is_owner", 0)
+            row["author_status"] = author.get("status", "offline")
+            rows.append(row)
+        return rows
+
+    async def friend_count(self, user_id: int) -> int:
+        await self._ensure()
+        return sum(
+            1
+            for (owner, _friend), status in self._links.items()
+            if owner == int(user_id) and status == "accepted"
+        )
+
+    async def list_users(self, me_id: int) -> list[dict[str, Any]]:
+        await self._ensure()
+        return tag_peers(list(self._users.values()), self._links, int(me_id))
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        raise NotImplementedError
+
+    async def friend_action(self, me_id: int, other_id: int) -> str:
+        if int(me_id) == int(other_id):
+            return "self"
+        await self._ensure()
+        me_id, other_id = int(me_id), int(other_id)
+
+        outgoing = self._links.get((me_id, other_id))
+        incoming = self._links.get((other_id, me_id))
+
+        if outgoing == "accepted" or incoming == "accepted":
+            return "already"
+        if incoming == "pending":
+            await self._accept_friend(me_id, other_id)
+            return "accepted"
+        if outgoing == "pending":
+            return "pending"
+        await self._request_friend(me_id, other_id)
+        return "sent"
+
+    async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        raise NotImplementedError
+
+    async def _request_friend(self, me_id: int, other_id: int) -> None:
+        raise NotImplementedError
+
+
+# ------------------------------------------------------------------ turso mode
+
+
+class TursoBackend(StateBackend):
+    """Direct mode: Turso's /v2/pipeline over plain HTTP."""
+
+    mode = "turso"
+    label = "turso direct"
+
+    def __init__(self, db_url: str, auth_token: str, timeout: float = 15.0) -> None:
+        super().__init__()
+        if httpx is None:  # pragma: no cover
+            raise EnaidError("httpx is required for turso mode: pip install httpx")
+        self.pipeline_url = _pipeline_url(db_url)
+        self._auth_token = auth_token
+        self._client = httpx.AsyncClient(timeout=timeout)
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    # -------------------------------------------------------------- transport
+
+    async def _batch(
+        self, statements: Sequence[tuple[str, Sequence[Any]]]
+    ) -> list[dict[str, Any]]:
+        requests: list[dict[str, Any]] = []
+        for sql, args in statements:
+            stmt: dict[str, Any] = {"sql": sql}
+            if args:
+                stmt["args"] = [_encode_value(arg) for arg in args]
+            requests.append({"type": "execute", "stmt": stmt})
+        requests.append({"type": "close"})
+
+        try:
+            response = await self._client.post(
+                self.pipeline_url,
+                json={"requests": requests},
+                headers={"Authorization": f"Bearer {self._auth_token}"},
+            )
+        except Exception as exc:  # httpx raises a family of transport errors
+            raise EnaidError(f"turso unreachable ({type(exc).__name__})") from exc
+
+        if response.status_code != 200:
+            raise EnaidError(
+                f"turso http {response.status_code}: {response.text[:180]}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise EnaidError("turso sent a non-JSON reply") from exc
+
+        results = payload.get("results") or []
+        decoded: list[dict[str, Any]] = []
+        for index, _statement in enumerate(statements):
+            entry = results[index] if index < len(results) else {}
+            if entry.get("type") != "ok":
+                message = (entry.get("error") or {}).get("message", "statement failed")
+                raise EnaidError(f"turso: {message}")
+            result = (entry.get("response") or {}).get("result") or {}
+            columns = [col.get("name") for col in result.get("cols") or []]
+            rows = [
+                {columns[i]: _decode_value(cell) for i, cell in enumerate(row)}
+                for row in result.get("rows") or []
+            ]
+            raw_id = result.get("last_insert_rowid")
+            decoded.append(
+                {
+                    "rows": rows,
+                    "affected": int(result.get("affected_row_count") or 0),
+                    "last_insert_rowid": int(raw_id) if raw_id is not None else None,
+                }
+            )
+        return decoded
+
+    async def _write(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[dict[str, Any]]:
+        """Multi-statement mutation, wrapped so Turso applies it atomically."""
+        results = await self._batch([("BEGIN", ())] + list(statements) + [("COMMIT", ())])
+        return results[1:-1]
+
+    # ----------------------------------------------------------------- schema
+
+    async def initialize(self) -> None:
+        await self._batch([(statement, ()) for statement in schema_statements()])
+        await self._migrate()
+        await self.refresh()
+
+    async def _migrate(self) -> None:
+        """Add columns that pre-date this client; existing tables are untouched."""
+        for ddl in (
+            "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                await self._batch([(ddl, ())])
+            except EnaidError:
+                pass  # duplicate column: the database already has it
+
+    async def refresh(self) -> None:
+        users, posts, links = await self._batch(
+            [
+                ("SELECT * FROM users", ()),
+                (
+                    f"SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT {FEED_LIMIT}",
+                    (),
+                ),
+                ("SELECT user_id, friend_id, status FROM friendships", ()),
+            ]
+        )
+        self._install(users["rows"], posts["rows"], links["rows"])
+
+    # ------------------------------------------------------------------ users
+
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        username = username.strip().lstrip("@")
+        validate_new_user(username, passcode)
+
+        found = await self._batch(
+            [("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,))]
+        )
+        row = found[0]["rows"][0] if found[0]["rows"] else None
+
+        if row is None:
+            inserted = await self._write(
+                [
+                    (
+                        """INSERT INTO users
+                             (username, passcode_hash, bio, ascii_avatar, accent_color,
+                              status, is_owner)
+                           VALUES (?, ?, ?, ?, ?, 'online', ?)""",
+                        (
+                            username,
+                            hash_passcode(passcode),
+                            NEW_OPERATOR_BIO,
+                            DEFAULT_AVATAR,
+                            DEFAULT_ACCENT,
+                            1 if owner_handle() == username.casefold() else 0,
+                        ),
+                    )
+                ]
+            )
+            user_id = inserted[0]["last_insert_rowid"]
+        elif not row.get("passcode_hash"):
+            # a handle seeded without a passcode may be claimed once
+            await self._write(
+                [
+                    (
+                        "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                        (hash_passcode(passcode), row["id"]),
+                    )
+                ]
+            )
+            user_id = int(row["id"])
+        elif not verify_passcode(passcode, str(row["passcode_hash"])):
+            raise AuthError("passcode rejected for that handle")
+        else:
+            user_id = int(row["id"])
+
+        if not user_id:
+            raise EnaidError("could not open that operator")
+
+        updates: list[tuple[str, Sequence[Any]]] = [
+            ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
+        ]
+        if owner_handle() == username.casefold():
+            updates.append(
+                ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
+            )
+        await self._write(updates)
+        self._me_id = int(user_id)
+        await self.refresh()
+
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return dict(user)
+
+    async def update_profile(
+        self,
+        user_id: int,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str,
+    ) -> None:
+        await self._write(
+            [
+                (
+                    """UPDATE users
+                       SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?
+                       WHERE id = ?""",
+                    (bio, ascii_avatar, accent_color, status, int(user_id)),
+                )
+            ]
+        )
+        await self.refresh()
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        await self._write(
+            [("UPDATE users SET status = ? WHERE id = ?", (status, int(user_id)))]
+        )
+        await self.refresh()
+
+    # ------------------------------------------------------------------ posts
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
+                       VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (int(user_id), caption, code_snippet, language),
+                )
+            ]
+        )
+        await self.refresh()
+        return inserted[0]["last_insert_rowid"]
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        actor = await self.get_user_by_id(user_id)
+        result = await self._write(
+            [
+                (
+                    "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
+                    (int(post_id), int(user_id), 1 if is_owner(actor) else 0),
+                )
+            ]
+        )
+        if result[0]["affected"] == 0:
+            raise EnaidError(
+                "that post is gone, or only its author or an [OWNER] can delete it"
+            )
+        await self.refresh()
+
+    # ------------------------------------------------------------- friendships
+
+    async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        await self._write(
+            [
+                (
+                    "UPDATE friendships SET status = 'accepted' WHERE user_id = ? AND friend_id = ?",
+                    (other_id, me_id),
+                ),
+                (
+                    """INSERT INTO friendships (user_id, friend_id, status)
+                       VALUES (?, ?, 'accepted')
+                       ON CONFLICT(user_id, friend_id) DO UPDATE SET status = 'accepted'""",
+                    (me_id, other_id),
+                ),
+            ]
+        )
+        await self.refresh()
+
+    async def _request_friend(self, me_id: int, other_id: int) -> None:
+        await self._write(
+            [
+                (
+                    """INSERT INTO friendships (user_id, friend_id, status)
+                       VALUES (?, ?, 'pending')
+                       ON CONFLICT(user_id, friend_id) DO NOTHING""",
+                    (me_id, other_id),
+                ),
+            ]
+        )
+        await self.refresh()
+
+
+# ------------------------------------------------------------------ relay mode
+
+
+class RelayBackend(StateBackend):
+    """Public mode: talk only to the Cloudflare Worker, never to Turso."""
+
+    mode = "relay"
+    label = "public relay"
+
+    def __init__(self, api_url: str, timeout: float = 12.0) -> None:
+        super().__init__()
+        if httpx is None:  # pragma: no cover
+            raise EnaidError("httpx is required for relay mode: pip install httpx")
+        self.api_url = api_url.rstrip("/")
+        self._client = httpx.AsyncClient(timeout=timeout)
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def _require_self(self, user_id: int | None) -> None:
+        """A relay session can only ever write as its own operator."""
+        if self._me_id is not None and user_id is not None and int(user_id) != self._me_id:
+            raise EnaidError("relay sessions can only act as the signed-in operator")
+
+    async def _call(self, action: str, **payload: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"action": action}
+        if self._token:
+            body["token"] = self._token
+        body.update(payload)
+
+        try:
+            response = await self._client.post(self.api_url, json=body)
+        except Exception as exc:
+            raise EnaidError(f"relay unreachable ({type(exc).__name__})") from exc
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise EnaidError(
+                f"relay http {response.status_code}: not an enaid relay"
+            ) from exc
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            message = (data or {}).get("error") if isinstance(data, dict) else None
+            if isinstance(data, dict) and data.get("code") == "auth":
+                raise AuthError(message or "passcode rejected for that handle")
+            raise EnaidError(message or f"relay http {response.status_code}")
+        return data
+
+    # ------------------------------------------------------------------ state
+
+    async def initialize(self) -> None:
+        await self.refresh()
+
+    async def refresh(self) -> None:
+        data = await self._call("get_state")
+        self._install(
+            data.get("users") or [],
+            data.get("posts") or [],
+            data.get("friendships") or [],
+        )
+
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        username = username.strip().lstrip("@")
+        validate_new_user(username, passcode)
+
+        data = await self._call(
+            "login_or_register", username=username, passcode=passcode
+        )
+        token = data.get("token")
+        user = data.get("user")
+        if not isinstance(token, str) or not token or not isinstance(user, dict):
+            raise EnaidError("relay returned an incomplete session")
+
+        self._token = token
+        self._me_id = int(user["id"])
+        self._users[self._me_id] = _public_user(user)
+        self._loaded = False
+        await self.refresh()
+
+        stored = self._users.get(self._me_id)
+        if stored is None:
+            raise EnaidError("could not open that operator")
+        return dict(stored)
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        self._require_self(user_id)
+        data = await self._call(
+            "create_post",
+            caption=caption,
+            code_snippet=code_snippet,
+            language=language,
+        )
+        await self.refresh()
+        post_id = data.get("id")
+        return int(post_id) if isinstance(post_id, (int, str)) and str(post_id).isdigit() else None
+
+    async def update_profile(
+        self,
+        user_id: int,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str,
+    ) -> None:
+        # The worker scopes this to the token owner; check it on this side too.
+        self._require_self(user_id)
+        await self._call(
+            "update_profile",
+            bio=bio,
+            ascii_avatar=ascii_avatar,
+            accent_color=accent_color,
+            status=status,
+        )
+        await self.refresh()
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        self._require_self(user_id)
+        await self._call("update_profile", status=status)
+        await self.refresh()
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        """The worker re-checks author-or-[OWNER] against the signed token."""
+        self._require_self(user_id)
+        await self._call("delete_post", post_id=int(post_id))
+        await self.refresh()
+
+    async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        self._require_self(me_id)
+        await self._call("toggle_friend", target_id=int(other_id))
+        await self.refresh()
+
+    async def _request_friend(self, me_id: int, other_id: int) -> None:
+        self._require_self(me_id)
+        await self._call("toggle_friend", target_id=int(other_id))
+        await self.refresh()
+
+
+# --------------------------------------------------------------------- facade
+
+
+class Database:
+    """One stable API over whichever backend the environment selected."""
+
+    def __init__(self, backend: Any | None = None) -> None:
+        self.backend: Any = backend or SQLiteBackend(DB_PATH)
+
+    @property
+    def mode(self) -> str:
+        return str(getattr(self.backend, "mode", "offline"))
+
+    @property
+    def label(self) -> str:
+        return str(getattr(self.backend, "label", self.mode))
+
+    # lifecycle
+    async def connect(self) -> None:
+        await self.backend.connect()
+
+    async def initialize(self) -> None:
+        await self.backend.initialize()
+
+    async def refresh(self) -> None:
+        await self.backend.refresh()
+
+    async def close(self) -> None:
+        await self.backend.close()
+
+    # users
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        return await self.backend.login_or_register(username, passcode)
+
+    async def get_user(self, username: str) -> dict[str, Any] | None:
+        return await self.backend.get_user(username)
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        return await self.backend.get_user_by_id(user_id)
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        return await self.backend.all_users()
+
+    async def create_user(self, username: str, **fields: Any) -> dict[str, Any]:
+        return await self.backend.create_user(username, **fields)
+
+    async def update_profile(self, user_id: int, **fields: Any) -> None:
+        await self.backend.update_profile(user_id, **fields)
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        await self.backend.set_status(user_id, status)
+
+    # posts
+    async def list_posts(self) -> list[dict[str, Any]]:
+        return await self.backend.list_posts()
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        return await self.backend.add_post(user_id, caption, code_snippet, language)
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        await self.backend.delete_post(user_id, post_id)
+
+    # friendships
+    async def friend_count(self, user_id: int) -> int:
+        return await self.backend.friend_count(user_id)
+
+    async def list_users(self, me_id: int) -> list[dict[str, Any]]:
+        return await self.backend.list_users(me_id)
+
+    async def friend_action(self, me_id: int, other_id: int) -> str:
+        return await self.backend.friend_action(me_id, other_id)
+
+
+def _pipeline_url(db_url: str) -> str:
+    """``libsql://db-org.turso.io`` -> ``https://db-org.turso.io/v2/pipeline``."""
+    url = (db_url or "").strip().rstrip("/")
+    if not url:
+        raise EnaidError("TURSO_DB_URL is empty")
+    url = (
+        url.replace("libsql://", "https://", 1)
+        .replace("wss://", "https://", 1)
+        .replace("ws://", "http://", 1)
+    )
+    if not url.startswith(("http://", "https://")):
+        raise EnaidError("TURSO_DB_URL must be a libsql:// or https:// url")
+    return f"{url}/v2/pipeline"
+
+
+def _encode_value(value: Any) -> dict[str, Any]:
+    """Hrana value encoding: integers travel as strings."""
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):
+        return {"type": "integer", "value": "1" if value else "0"}
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}
+    if isinstance(value, float):
+        return {"type": "float", "value": value}
+    if isinstance(value, (bytes, bytearray)):
+        return {
+            "type": "blob",
+            "base64": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+    return {"type": "text", "value": str(value)}
+
+
+def _decode_value(cell: Any) -> Any:
+    if not isinstance(cell, dict):
+        return None
+    kind = cell.get("type")
+    if kind == "integer":
+        return int(cell.get("value") or 0)
+    if kind == "float":
+        return float(cell.get("value") or 0.0)
+    if kind == "blob":
+        return base64.b64decode(cell.get("base64") or "")
+    if kind == "null" or kind is None:
+        return None
+    return cell.get("value")
+
+
+def configure(env: dict[str, str] | None = None) -> Database:
+    """Pick a backend from the environment, in the documented order."""
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(PACKAGE_DIR / ".env")
+        load_dotenv()
+    except ImportError:  # dotenv is optional; real env vars still work
+        pass
+
+    global _OWNER_HANDLE
+
+    env = os.environ if env is None else env
+    _OWNER_HANDLE = (env.get("ENAID_OWNER_HANDLE") or "").strip().lstrip("@").lower()
+
+    api_url = (env.get("ENAID_API_URL") or "").strip()
+    db_url = (env.get("TURSO_DB_URL") or "").strip()
+    token = (env.get("TURSO_AUTH_TOKEN") or "").strip()
+    offline = (env.get("ENAID_OFFLINE") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+    if offline:
+        return Database(SQLiteBackend(DB_PATH))
+    if api_url:
+        return Database(RelayBackend(api_url))
+    if db_url and token:
+        return Database(TursoBackend(db_url, token))
+    if db_url or token:
+        raise EnaidError("set both TURSO_DB_URL and TURSO_AUTH_TOKEN, or neither")
+
+    # Nothing configured: a fresh clone joins the shared public network.
+    return Database(RelayBackend(DEFAULT_API_URL))
+
+
+# -------------------------------------------------------------------- avatars
+
+DEFAULT_AVATAR = r"""
+      .----------------------.
+     /                        \
+    /  .------------------.    \
+   /  /  enaid@new ~ $     \    \
+  /  /   > whoami           \    \
+ /  /    > _                \    \
+/  /________________________\    \
+|                                |
+|   [ ]                    [ ]   |
+|                                |
+|  ############################  |
+|  #      NEW OPERATOR        #  |
+|  ############################  |
+ \______________________________/
+""".strip("\n")
+
+CRT_AVATAR = r"""
+      ______________________
+     /                      \
+    /  .------------------.  \
+   /  /  enaid@crt ~ $     \  \
+  /  /   > cat /dev/tape    \  \
+ /  /    > _                 \  \
+/  /_________________________\  \
+|                              |
+|   [o]                  [o]   |
+|                              |
+|  ##########################  |
+|  #    60HZ // PHOSPHOR    #  |
+|  ##########################  |
+ \____________________________/
+""".strip("\n")
+
+SKULL_AVATAR = r"""
+        .--------------------.
+       /                      \
+      /   .----------------.   \
+     /   /  .------------.  \   \
+    |   |  /  ##########  \  |   |
+    |   | |  ##  ####  ## |  |   |
+    |   | |  ##########  |  |   |
+    |   |  \  ##########  /  |   |
+    |   |   '------------'   |   |
+    |   |     |_|    |_|     |   |
+     \   \   /|        |\   /   /
+      \   '--' '------' '--'  /
+       \    VISOR // 2077    /
+        '--------------------'
+""".strip("\n")
+
+WIZARD_AVATAR = r"""
+             /\
+            /  \
+           /    \
+          /  /\  \
+         /  /  \  \
+        /  /    \  \
+       /  /  /\  \  \
+      /  /  /  \  \  \
+     /  '--'    '--'  \
+    /    ~ ENAID ~     \
+   |   .-----------------.   |
+   |  / > _               \  |
+   |  |___________________| |
+    \_______________________/
+""".strip("\n")
+
+SEED_USERS = [
+    {
+        "username": "hexwitch",
+        "bio": "systems gremlin. rust, sockets, and bad ideas at 3am.",
+        "ascii_avatar": "@3d:skull",
+        "accent_color": "#ff5f5f",
+        "status": "online",
+    },
+    {
+        "username": "tty_wizard",
+        "bio": "lives in tmux. c and posix until the heat death of the universe.",
+        "ascii_avatar": WIZARD_AVATAR,
+        "accent_color": "#7bd88f",
+        "status": "online",
+    },
+    {
+        "username": "crt_kid",
+        "bio": "crt collector. low-level python, retro hardware, no clouds.",
+        "ascii_avatar": "@3d:knot",
+        "accent_color": "#5fafff",
+        "status": "away",
+    },
+]
+
+SEED_POSTS = [
+    {
+        "author": "tty_wizard",
+        "caption": "trefoil knot, 96 frames, 70-glyph ramp, 24-bit phosphor. pure stdlib math.",
+        "language": "ascii",
+        "minutes_ago": 3,
+        "code_snippet": "@3d:knot:speed=2",
+    },
+    {
+        "author": "hexwitch",
+        "caption": "token bucket in thirty lines. no async runtime, no deps.",
+        "language": "rust",
+        "minutes_ago": 12,
+        "code_snippet": """use std::time::{Duration, Instant};
+
+/// Fixed-capacity token bucket. One token per `refill` interval.
+pub struct Bucket {
+    capacity: f64,
+    tokens: f64,
+    refill: Duration,
+    last: Instant,
+}
+
+impl Bucket {
+    pub fn new(capacity: u32, refill: Duration) -> Self {
+        Self {
+            capacity: capacity as f64,
+            tokens: capacity as f64,
+            refill,
+            last: Instant::now(),
+        }
+    }
+
+    pub fn take(&mut self, n: f64) -> bool {
+        let elapsed = self.last.elapsed().as_secs_f64();
+        let rate = 1.0 / self.refill.as_secs_f64();
+        self.tokens = (self.tokens + elapsed * rate).min(self.capacity);
+        self.last = Instant::now();
+        if self.tokens >= n {
+            self.tokens -= n;
+            true
+        } else {
+            false
+        }
+    }
+}""",
+    },
+    {
+        "author": "tty_wizard",
+        "caption": "read(2) can return less than you asked for. this loop is the fix.",
+        "language": "c",
+        "minutes_ago": 61,
+        "code_snippet": """#include <errno.h>
+#include <unistd.h>
+
+/* Read exactly n bytes, retrying on EINTR and short reads.
+ * Returns bytes read, or -1 on a real error. */
+ssize_t read_full(int fd, void *buf, size_t n) {
+    size_t got = 0;
+
+    while (got < n) {
+        ssize_t rc = read(fd, (char *)buf + got, n - got);
+        if (rc == 0)
+            break;              /* clean EOF */
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;       /* signal, not failure */
+            return -1;
+        }
+        got += (size_t)rc;
+    }
+    return (ssize_t)got;
+}""",
+    },
+    {
+        "author": "crt_kid",
+        "caption": "bounded retry with full jitter. stops hammering dead endpoints.",
+        "language": "python",
+        "minutes_ago": 184,
+        "code_snippet": """import functools
+import random
+import time
+
+
+def backoff(attempts=5, base=0.25, cap=8.0):
+    \"\"\"Retry a callable with exponential backoff and full jitter.\"\"\"
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            for attempt in range(attempts):
+                try:
+                    return fn(*args, **kwargs)
+                except Exception:
+                    if attempt == attempts - 1:
+                        raise
+                    delay = min(cap, base * 2 ** attempt)
+                    time.sleep(random.uniform(0, delay))
+        return wrapper
+    return decorate""",
+    },
+]
