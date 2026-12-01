@@ -125,6 +125,15 @@ def post_tag(post: dict[str, Any]) -> str:
     return "ascii" if language in ASCII_LANGUAGES else language
 
 
+def yank_badge(post: dict[str, Any]) -> str:
+    """[yanks: N] in a feed header; a missing or malformed count reads as 0."""
+    try:
+        count = int(post.get("yanks") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    return f"[yanks: {max(0, count)}]"
+
+
 def frames_from_file(raw: str) -> tuple[tuple[tuple[str, ...], ...], str]:
     """Load frames from a typed path. Returns (frames, error message)."""
     path = raw.strip().strip("\"'")
@@ -597,12 +606,21 @@ class PostCard(Vertical):
             style=f"bold {self.post['accent_color']}",
         )
         header.append_text(owner_badge({"is_owner": self.post.get("author_owner", 0)}))
-        header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
+        header.append(f"  {yank_badge(self.post)}", style=MUTED)
+        header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)
         return header
 
     def _code(self) -> Syntax:
         return code_syntax(self.post["code_snippet"], self.post["language"])
+
+    def set_yanks(self, count: int) -> None:
+        """Repaint just the header after a yank, without rebuilding the card."""
+        self.post["yanks"] = max(0, int(count))
+        try:
+            self.query_one(".post-head", Static).update(self._header())
+        except NoMatches:
+            pass
 
     def set_selected(self, selected: bool) -> None:
         if selected == self.selected:
@@ -724,6 +742,18 @@ class FeedPanel(VerticalScroll):
         if not self._posts:
             return None
         return self._posts[self._index]
+
+    def update_yanks(self, post_id: int, count: int) -> None:
+        """Show a fresh yank count on one post, wherever it sits in the feed."""
+        count = max(0, int(count))
+        for index, post in enumerate(self._posts):
+            if int(post["id"]) != int(post_id):
+                continue
+            post["yanks"] = count
+            cards = list(self.query(PostCard))
+            if 0 <= index < len(cards):
+                cards[index].set_yanks(count)
+            return
 
     def step(self, delta: int) -> None:
         if not self._posts:

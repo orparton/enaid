@@ -20,6 +20,7 @@
  *   create_post       {token, caption, code_snippet, language}
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
  *   toggle_friend     {token, target_id}
+ *   yank_post         {token, post_id}              -> {yanks}, once per user
  *   delete_post       {token, post_id}              author or [OWNER] only
  *   ban_user          {token, user_id}              [OWNER] only, never itself
  *
@@ -39,6 +40,7 @@ const ACTIONS = new Set([
   "create_post",
   "update_profile",
   "toggle_friend",
+  "yank_post",
   "delete_post",
   "ban_user",
 ]);
@@ -72,6 +74,7 @@ const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 // single attacker rather than pretending to be a global quota.
 const LOGIN_LIMIT = { max: 5, window: 60 };
 const POST_LIMIT = { max: 10, window: 600 };
+const YANK_LIMIT = { max: 60, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
 
 // The official account: registering or logging in as this handle grants the
@@ -111,7 +114,13 @@ const SCHEMA = [
      caption TEXT NOT NULL,
      code_snippet TEXT NOT NULL,
      language TEXT NOT NULL,
-     created_at TEXT NOT NULL
+     created_at TEXT NOT NULL,
+     yanks INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE TABLE IF NOT EXISTS post_yanks (
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+     PRIMARY KEY (user_id, post_id)
    )`,
   `CREATE TABLE IF NOT EXISTS friendships (
      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -121,6 +130,7 @@ const SCHEMA = [
      CHECK (user_id != friend_id)
    )`,
   `CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id)`,
   `CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status)`,
 ];
 
@@ -129,6 +139,7 @@ const SCHEMA = [
 const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -738,6 +749,48 @@ async function toggleFriend(env, body) {
   return json({ ok: true, result: "sent" });
 }
 
+/**
+ * Count one yank. post_yanks is the dedup table: the first insert from a
+ * signed-in operator bumps posts.yanks, a repeat press is a no-op here while
+ * the client still copies the snippet to the clipboard.
+ *
+ * The count is recomputed from post_yanks, so it can never drift or climb
+ * twice for the same operator, even if two requests race.
+ */
+async function yankPost(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`yank:${me.id}`, YANK_LIMIT);
+  if (!limited.ok) return tooMany(limited, "yanks");
+
+  const postId = Number(body.post_id);
+  if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id FROM posts WHERE id = ?", args: [postId] },
+  ]);
+  if (!found.rows[0]) return fail("that post is already gone", 404);
+
+  const results = await runWrite(env, [
+    {
+      sql: `INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)
+            ON CONFLICT(user_id, post_id) DO NOTHING`,
+      args: [me.id, postId],
+    },
+    {
+      sql: `UPDATE posts
+            SET yanks = (SELECT COUNT(*) FROM post_yanks WHERE post_id = posts.id)
+            WHERE id = ?`,
+      args: [postId],
+    },
+    { sql: "SELECT yanks FROM posts WHERE id = ?", args: [postId] },
+  ]);
+
+  const row = results[2].rows[0];
+  return json({ ok: true, post_id: postId, yanks: Number(row?.yanks || 0) });
+}
+
 async function deletePost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
@@ -756,7 +809,11 @@ async function deletePost(env, body) {
     return fail("only the author or an [OWNER] can delete that post", 403);
   }
 
-  await runWrite(env, [{ sql: "DELETE FROM posts WHERE id = ?", args: [postId] }]);
+  // the dedup rows go with the post, so no count survives a deleted id
+  await runWrite(env, [
+    { sql: "DELETE FROM post_yanks WHERE post_id = ?", args: [postId] },
+    { sql: "DELETE FROM posts WHERE id = ?", args: [postId] },
+  ]);
   return json({ ok: true, deleted: postId });
 }
 
@@ -787,9 +844,16 @@ async function banUser(env, body) {
   if (!target) return fail("no such user", 404);
   if (isOwnerRow(target)) return fail("cannot ban the [OWNER] account", 403, "forbidden");
 
-  // posts first, then the friendship edges both ways, then the account: no
-  // orphan rows are left pointing at a user id that no longer exists
+  // yank rows first (the target's own presses and every press on its posts),
+  // then the posts, the friendship edges both ways, and the account: no orphan
+  // rows are left pointing at a user or post id that no longer exists
   await runWrite(env, [
+    {
+      sql: `DELETE FROM post_yanks
+            WHERE user_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
+      args: [targetId, targetId],
+    },
     { sql: "DELETE FROM posts WHERE user_id = ?", args: [targetId] },
     {
       sql: "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
@@ -856,6 +920,8 @@ export default {
           return await updateProfile(env, body);
         case "toggle_friend":
           return await toggleFriend(env, body);
+        case "yank_post":
+          return await yankPost(env, body);
         case "delete_post":
           return await deletePost(env, body);
         case "ban_user":

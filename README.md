@@ -56,7 +56,7 @@ to point at your own relay.
 | `e` | edit your profile |
 | `f` | friend the selected post's author |
 | `m` | pin your own profile (or follow the feed again) |
-| `y` | yank the selected snippet to the clipboard |
+| `y` | yank the selected snippet to the clipboard (counts once per user) |
 | `d` | delete the selected post (author or `[OWNER]`; asks once) |
 | `q` | quit |
 
@@ -130,6 +130,7 @@ Only needed if you forked the project; the public relay already exists.
 | `create_post` | `caption`, `code_snippet`, `language` | token |
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?` | token |
 | `toggle_friend` | `target_id` | token |
+| `yank_post` | `post_id` | token — returns the post's `yanks` total |
 | `delete_post` | `post_id` | token — author, or `[OWNER]` |
 | `ban_user` | `user_id` | token — `[OWNER]`, never itself |
 
@@ -146,13 +147,17 @@ posts and its friendship edges in one transaction, and refuses to touch the
 Requests are capped at 64 KB and every field is bounds-checked before a
 statement is built: handle shape, passcode length (6–128), hex accent, status,
 bio, caption, language tag, snippet and portrait sizes. Sign-in attempts are
-limited per IP, posts per user, and `get_state` returns at most 100 posts and
-200 users. Text and art arrive sanitized on both sides: only SGR colour
+limited per IP, posts and yanks per user, and `get_state` returns at most 100
+posts and 200 users. Text and art arrive sanitized on both sides: only SGR colour
 survives, so a post cannot move the cursor, clear the screen or retitle the
 window of whoever is reading it. Every statement is parameterised — no SQL is
 built from user input — and internal failures are logged rather than echoed to
 the caller. Password hashes, session secrets and the signing key are never
 returned.
+
+Yanks are counted server-side in `post_yanks`, one row per operator and post:
+`y` always copies the snippet, but a post's `[yanks: N]` badge only ever gains
+one from each account, and the number survives reloads.
 
 ## Layout
 

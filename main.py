@@ -93,7 +93,10 @@ def _fingerprint(
         me["accent_color"],
         me["status"],
         me.get("is_owner", 0),
-        tuple((post["id"], post["created_at"], post["caption"]) for post in posts),
+        tuple(
+            (post["id"], post["created_at"], post["caption"], int(post.get("yanks") or 0))
+            for post in posts
+        ),
         tuple(
             (
                 peer["id"],
@@ -251,6 +254,9 @@ class MainScreen(Screen):
         self._syncing = False
         self._sync_error: str | None = None
         self._fingerprint: tuple[Any, ...] | None = None
+        # posts this session already counted, so a repeat `y` copies without
+        # bumping the badge a second time
+        self._yanked: set[int] = set()
 
     @property
     def profile(self) -> ProfilePanel:
@@ -564,7 +570,26 @@ class MainScreen(Screen):
         code = sanitize_ansi(post["code_snippet"])
         self.app.copy_to_clipboard(code)
         lines = len(code.splitlines())
+
+        # optimistic badge first: one bump per post per session, then the
+        # backend's dedup table decides what the stored number really is
+        post_id = int(post["id"])
+        if post_id not in self._yanked:
+            self._yanked.add(post_id)
+            self.feed.update_yanks(post_id, int(post.get("yanks") or 0) + 1)
         self.flash(f"yanked @{post['username']} // {lines} lines -> clipboard")
+        self.run_worker(self._sync_yank(post_id), group="yanks")
+
+    async def _sync_yank(self, post_id: int) -> None:
+        """Persist one yank in the background and adopt the stored count."""
+        try:
+            count = await self.app.db.yank_post(
+                self.app.operator["id"], post_id
+            )
+        except EnaidError as exc:
+            self.flash(f"yank not saved: {exc}")
+            return
+        self.feed.update_yanks(post_id, count)
 
     def action_quit_app(self) -> None:
         self.app.exit()

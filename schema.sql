@@ -27,7 +27,16 @@ CREATE TABLE IF NOT EXISTS posts (
     caption TEXT NOT NULL,
     code_snippet TEXT NOT NULL,
     language TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    yanks INTEGER NOT NULL DEFAULT 0
+);
+
+-- One row per (operator, post): the first yank bumps posts.yanks, every
+-- later press still copies the snippet but never counts twice.
+CREATE TABLE IF NOT EXISTS post_yanks (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, post_id)
 );
 
 CREATE TABLE IF NOT EXISTS friendships (
@@ -39,4 +48,5 @@ CREATE TABLE IF NOT EXISTS friendships (
 );
 
 CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id);
 CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status);

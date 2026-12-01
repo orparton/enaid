@@ -201,6 +201,14 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0"
             )
+        # upgrade feeds written before posts carried a yank count
+        post_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
+        }
+        if post_columns and "yanks" not in post_columns:
+            self.conn.execute(
+                "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0"
+            )
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
             self._seed()
@@ -423,10 +431,45 @@ class SQLiteBackend:
                 "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
                 (int(post_id), int(user_id), owner_flag),
             )
+            if cursor.rowcount:
+                self.conn.execute(
+                    "DELETE FROM post_yanks WHERE post_id = ?", (int(post_id),)
+                )
         if cursor.rowcount == 0:
             raise EnaidError(
                 "that post is gone, or only its author or an [OWNER] can delete it"
             )
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        """Count one yank per operator, then return the post's total.
+
+        ``post_yanks`` is the source of truth: the insert is deduped, and the
+        count is recomputed from it, so pressing ``y`` twice copies twice but
+        only ever counts once.
+        """
+        post_id = int(post_id)
+        found = self.conn.execute(
+            "SELECT id FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)
+                   ON CONFLICT(user_id, post_id) DO NOTHING""",
+                (int(user_id), post_id),
+            )
+            self.conn.execute(
+                """UPDATE posts
+                   SET yanks = (SELECT COUNT(*) FROM post_yanks WHERE post_id = posts.id)
+                   WHERE id = ?""",
+                (post_id,),
+            )
+        row = self.conn.execute(
+            "SELECT yanks FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        return int((row["yanks"] if row else 0) or 0)
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         """[OWNER] moderation: drop one account and everything it wrote."""
@@ -447,6 +490,12 @@ class SQLiteBackend:
             raise EnaidError("cannot ban the [OWNER] account")
 
         with self.conn:
+            self.conn.execute(
+                """DELETE FROM post_yanks
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
             self.conn.execute("DELETE FROM posts WHERE user_id = ?", (int(user_id),))
             self.conn.execute(
                 "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
@@ -576,7 +625,12 @@ class StateBackend:
             key=lambda post: (str(post["created_at"]), int(post["id"])),
             reverse=True,
         )
-        self._posts = [dict(post) for post in ordered[:FEED_LIMIT]]
+        self._posts = []
+        for post in ordered[:FEED_LIMIT]:
+            row = dict(post)
+            # a relay from before yank counts existed sends no column at all
+            row["yanks"] = max(0, int(row.get("yanks") or 0))
+            self._posts.append(row)
         self._links = {
             (int(link["user_id"]), int(link["friend_id"])): str(link["status"])
             for link in links
@@ -637,7 +691,17 @@ class StateBackend:
         await self._ensure()
         return tag_peers(list(self._users.values()), self._links, int(me_id))
 
+    def _set_yanks(self, post_id: int, count: int) -> None:
+        """Keep the local snapshot honest without rebuilding the whole feed."""
+        for post in self._posts:
+            if int(post["id"]) == int(post_id):
+                post["yanks"] = max(0, int(count))
+                return
+
     async def delete_post(self, user_id: int, post_id: int) -> None:
+        raise NotImplementedError
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
         raise NotImplementedError
 
     async def friend_action(self, me_id: int, other_id: int) -> str:
@@ -893,7 +957,13 @@ class TursoBackend(StateBackend):
                 (
                     "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
                     (int(post_id), int(user_id), 1 if is_owner(actor) else 0),
-                )
+                ),
+                (
+                    """DELETE FROM post_yanks
+                       WHERE post_id = ?
+                         AND NOT EXISTS (SELECT 1 FROM posts WHERE id = ?)""",
+                    (int(post_id), int(post_id)),
+                ),
             ]
         )
         if result[0]["affected"] == 0:
@@ -901,6 +971,36 @@ class TursoBackend(StateBackend):
                 "that post is gone, or only its author or an [OWNER] can delete it"
             )
         await self.refresh()
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        """Count one yank per operator, then return the post's total."""
+        post_id = int(post_id)
+        found = await self._batch(
+            [("SELECT id FROM posts WHERE id = ?", (post_id,))]
+        )
+        if not found[0]["rows"]:
+            raise EnaidError("that post is already gone")
+
+        results = await self._write(
+            [
+                (
+                    """INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)
+                       ON CONFLICT(user_id, post_id) DO NOTHING""",
+                    (int(user_id), post_id),
+                ),
+                (
+                    """UPDATE posts
+                       SET yanks = (SELECT COUNT(*) FROM post_yanks WHERE post_id = posts.id)
+                       WHERE id = ?""",
+                    (post_id,),
+                ),
+                ("SELECT yanks FROM posts WHERE id = ?", (post_id,)),
+            ]
+        )
+        rows = results[2]["rows"]
+        count = int((rows[0].get("yanks") if rows else 0) or 0)
+        self._set_yanks(post_id, count)
+        return count
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         """[OWNER] moderation: drop one account and everything it wrote."""
@@ -917,6 +1017,12 @@ class TursoBackend(StateBackend):
 
         await self._write(
             [
+                (
+                    """DELETE FROM post_yanks
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
                 ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
                 (
                     "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
@@ -1090,6 +1196,17 @@ class RelayBackend(StateBackend):
         await self._call("delete_post", post_id=int(post_id))
         await self.refresh()
 
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        """The worker dedups per operator and returns the authoritative count."""
+        self._require_self(user_id)
+        data = await self._call("yank_post", post_id=int(post_id))
+        try:
+            count = max(0, int(data.get("yanks")))
+        except (TypeError, ValueError):
+            raise EnaidError("relay returned no yank count") from None
+        self._set_yanks(int(post_id), count)
+        return count
+
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         """The worker re-checks is_owner against the signed token."""
         self._require_self(actor_id)
@@ -1170,6 +1287,9 @@ class Database:
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
         await self.backend.delete_post(user_id, post_id)
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        return await self.backend.yank_post(user_id, post_id)
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         await self.backend.ban_user(actor_id, user_id)
