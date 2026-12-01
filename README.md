@@ -85,21 +85,6 @@ everything else, including a configured relay.
 In mode A the client holds no database credential: it posts small JSON actions
 to the Worker, and only the Worker knows how to reach Turso.
 
-### Mode B — direct Turso
-
-Useful for the person who owns the database.
-
-```sh
-cp .env.example .env
-# .env
-TURSO_DB_URL=libsql://<db>-<org>.turso.io
-TURSO_AUTH_TOKEN=<token>
-```
-
-The client rewrites `libsql://` to `https://`, calls `/v2/pipeline`, and creates
-`users`, `posts` and `friendships` from `schema.sql` if they are missing. Older
-databases are migrated in place (`passcode_hash`, `created_at`, `is_owner`).
-The same file is used by mode C.
 
 ## Deploy your own relay (free)
 
