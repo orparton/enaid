@@ -153,6 +153,15 @@ Screen {
 
 /* ------------------------------------------------------------------- feed */
 
+/* the filter strip sits above the feed border, one line tall */
+#feed-tabs {
+    width: 1fr;
+    height: 1;
+    padding: 0 1;
+    background: #141414;
+    color: #4a4a4a;
+}
+
 #feed {
     width: 1fr;
     height: 1fr;
@@ -253,6 +262,18 @@ Screen {
 #login-error {
     height: 1;
     color: #d4d4d4;
+}
+
+#login-github {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+    color: #d4d4d4;
+}
+
+#login-github:focus {
+    border-left: solid #ffb000;
+    background: #141414;
 }
 
 #login-seeds {
@@ -361,6 +382,16 @@ TextArea:focus {
 
 #confirm-delete {
     width: 64;
+}
+
+#github-login {
+    width: 64;
+}
+
+#github-code {
+    width: 1fr;
+    height: auto;
+    color: #d4d4d4;
 }
 
 #confirm-body {

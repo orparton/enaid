@@ -10,6 +10,7 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Input, Static
@@ -27,9 +28,14 @@ from db import (
 from widgets import (
     AMBER,
     BG,
+    FILTERS,
+    ActionLabel,
     FeedPanel,
+    FeedTabs,
+    GitHubLoginModal,
     HEX_RE,
     MUTED,
+    filter_posts,
     ConfirmDeleteModal,
     EditProfileModal,
     NewPostModal,
@@ -62,6 +68,7 @@ KEYBINDS = [
     ("m", "my-profile"),
     ("y", "yank"),
     ("d", "delete"),
+    ("tab", "filter"),
     ("q", "quit"),
 ]
 
@@ -107,6 +114,7 @@ def _fingerprint(
                 peer["accent_color"],
                 peer["tag"],
                 peer.get("is_owner", 0),
+                peer.get("github_id", 0),
             )
             for peer in peers
         ),
@@ -114,9 +122,17 @@ def _fingerprint(
 
 
 class LoginScreen(Screen):
-    """Handle + passcode login; unknown handles register on first use."""
+    """Handle + passcode login; unknown handles register on first use.
 
-    BINDINGS = [Binding("ctrl+q", "quit_app", "quit", show=False)]
+    GitHub is the second door: the device flow proves the github identity, and
+    the relay (or a direct backend) turns it into the same sort of session.
+    """
+
+    # ctrl+g, not g: the handle field has focus and g is a handle character
+    BINDINGS = [
+        Binding("ctrl+q", "quit_app", "quit", show=False),
+        Binding("ctrl+g", "github_login", "github", show=False),
+    ]
 
     def __init__(self) -> None:
         super().__init__()
@@ -146,9 +162,17 @@ class LoginScreen(Screen):
                     classes="compact-input",
                 )
                 yield Static("", id="login-error")
+                yield ActionLabel(
+                    "[ LOGIN WITH GITHUB ]",
+                    widget_id="login-github",
+                    classes="github-button",
+                )
                 yield Static("", id="login-seeds")
                 yield Static(
-                    Text("enter: sign in / register    ctrl+q: quit", style=MUTED),
+                    Text(
+                        "enter: sign in / register   ctrl+g: github   ctrl+q: quit",
+                        style=MUTED,
+                    ),
                     id="login-hint",
                 )
 
@@ -188,6 +212,35 @@ class LoginScreen(Screen):
 
     def _error(self, message: str) -> None:
         self.query_one("#login-error", Static).update(Text(f"[!] {message}", style=TEXT))
+
+    def action_github_login(self) -> None:
+        self.app.push_screen(GitHubLoginModal(), self._after_github)
+
+    @on(ActionLabel.Pressed, "#login-github")
+    def github_button_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self.action_github_login()
+
+    def _after_github(self, token: str | None) -> None:
+        if token:
+            self.run_worker(self._complete_github(token), group="login")
+
+    async def _complete_github(self, token: str) -> None:
+        """Swap the device-flow token for a signed-in operator."""
+        if self._busy:
+            return
+        self._busy = True
+        self.query_one("#login-error", Static).update(Text(""))
+        try:
+            user = await self.app.db.github_login(token)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+        finally:
+            self._busy = False
+
+        self.app.set_operator(user)
+        self.app.switch_screen(MainScreen())
 
     @on(Input.Submitted)
     async def handle_login(self, event: Input.Submitted) -> None:
@@ -243,6 +296,13 @@ class MainScreen(Screen):
         Binding("m", "my_profile", "my-profile", show=False),
         Binding("y", "yank_code", "yank", show=False),
         Binding("d", "delete_post", "delete", show=False),
+        Binding("tab", "cycle_filter", "filter", show=False),
+        Binding("1", "pick_filter('all')", "all", show=False),
+        Binding("2", "pick_filter('program')", "program", show=False),
+        Binding("3", "pick_filter('ascii')", "ascii", show=False),
+        Binding("4", "pick_filter('random')", "random", show=False),
+        Binding("5", "pick_filter('friends')", "friends", show=False),
+        Binding("6", "pick_filter('top')", "top", show=False),
         Binding("q", "quit_app", "quit", show=False),
     ]
 
@@ -254,6 +314,9 @@ class MainScreen(Screen):
         self._syncing = False
         self._sync_error: str | None = None
         self._fingerprint: tuple[Any, ...] | None = None
+        # which feed filter is showing, and the peers it needs for [friends]
+        self._filter = "all"
+        self._peers: list[dict[str, Any]] = []
         # posts this session already counted, so a repeat `y` copies without
         # bumping the badge a second time
         self._yanked: set[int] = set()
@@ -281,6 +344,7 @@ class MainScreen(Screen):
                 yield ProfilePanel()
                 yield PeersPanel()
             with Vertical(id="right"):
+                yield FeedTabs()
                 yield FeedPanel()
                 yield PeersPanel(widget_id="peers-dock")
         yield Static(keybar_text(), id="keybar")
@@ -288,6 +352,7 @@ class MainScreen(Screen):
     async def on_mount(self) -> None:
         self._apply_compact(self._is_compact(self.app.size.width, self.app.size.height))
         self.set_focus(None)
+        self.feed.set_filter(self._filter)
         await self._reload_all()
         self.set_interval(SYNC_SECONDS, self._sync_tick)
 
@@ -322,6 +387,14 @@ class MainScreen(Screen):
         who.append("  [ONLINE]", style=TEXT)
         return who
 
+    def _visible(self, posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The posts the active filter shows, in the order it wants them."""
+        me = self.app.operator or {}
+        friends = [
+            int(peer["id"]) for peer in self._peers if peer.get("tag") == "[=]"
+        ]
+        return filter_posts(posts, self._filter, int(me.get("id") or 0), friends)
+
     async def _reload_all(
         self, select_id: int | None = None, flash: str | None = None
     ) -> None:
@@ -331,10 +404,11 @@ class MainScreen(Screen):
             return
         posts = await db.list_posts()
         peers = await db.list_users(me["id"])
+        self._peers = peers
         self.app.set_operator(me)
         self._fingerprint = _fingerprint(me, posts, peers)
         self.query_one("#who", Static).update(self._who_text(me))
-        await self.feed.load(posts, select_id=select_id)
+        await self.feed.load(self._visible(posts), select_id=select_id)
         await self._load_peers(peers)
         await self._sync_profile()
         if flash:
@@ -343,11 +417,13 @@ class MainScreen(Screen):
     async def _reload_posts(self, flash: str | None = None) -> None:
         db = self.app.db
         posts = await db.list_posts()
-        await self.feed.load(posts)
+        await self.feed.load(self._visible(posts))
         await self._sync_profile()
         me = await db.get_user_by_id(self.app.operator["id"])
         if me is not None:
-            self._fingerprint = _fingerprint(me, posts, await db.list_users(me["id"]))
+            peers = await db.list_users(me["id"])
+            self._peers = peers
+            self._fingerprint = _fingerprint(me, posts, peers)
         if flash:
             self.flash(flash)
 
@@ -358,6 +434,7 @@ class MainScreen(Screen):
             return
         self.app.set_operator(me)
         peers = await db.list_users(me["id"])
+        self._peers = peers
         await self._load_peers(peers)
         await self._sync_profile()
         self._fingerprint = _fingerprint(me, await db.list_posts(), peers)
@@ -393,9 +470,10 @@ class MainScreen(Screen):
             select_id = selected["id"] if selected else None
             self._fingerprint = fingerprint
             self._sync_error = None
+            self._peers = peers
             self.app.set_operator(me)
             self.query_one("#who", Static).update(self._who_text(me))
-            await self.feed.load(posts, select_id=select_id)
+            await self.feed.load(self._visible(posts), select_id=select_id)
             await self._load_peers(peers)
             await self._sync_profile()
         except EnaidError as exc:
@@ -438,6 +516,45 @@ class MainScreen(Screen):
 
     def action_cursor_up(self) -> None:
         self.feed.step(-1)
+
+    # ----------------------------------------------------------------- filters
+
+    def action_cycle_filter(self) -> None:
+        """`tab`: all -> program -> ascii -> random -> friends -> top -> all."""
+        index = FILTERS.index(self._filter) if self._filter in FILTERS else 0
+        self._set_filter(FILTERS[(index + 1) % len(FILTERS)])
+
+    def action_pick_filter(self, name: str) -> None:
+        """`1`-`6`: jump straight to one filter."""
+        self._set_filter(name)
+
+    @on(FeedTabs.Selected)
+    def feed_tab_selected(self, event: FeedTabs.Selected) -> None:
+        event.stop()
+        self._set_filter(event.value)
+
+    def _set_filter(self, name: str) -> None:
+        name = name if name in FILTERS else "all"
+        self._filter = name
+        try:
+            self.query_one(FeedTabs).set_value(name)
+        except NoMatches:
+            pass
+        self.feed.set_filter(name)
+        self.run_worker(self._apply_filter(), group="posts")
+
+    async def _apply_filter(self) -> None:
+        """Re-render the feed under the new filter, newest selection first."""
+        try:
+            posts = await self.app.db.list_posts()
+        except EnaidError as exc:
+            self.flash(f"filter: {exc}")
+            return
+        visible = self._visible(posts)
+        await self.feed.load(visible)
+        await self._sync_profile()
+        count = len(visible)
+        self.flash(f"filter: {self._filter} // {count} post{'s' if count != 1 else ''}")
 
     def action_new_post(self) -> None:
         self.app.push_screen(NewPostModal(), self._after_new_post)

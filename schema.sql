@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS users (
     accent_color TEXT NOT NULL DEFAULT '#7bd88f',
     status TEXT NOT NULL DEFAULT 'offline',
     is_owner INTEGER NOT NULL DEFAULT 0,
+    -- the verified github account id, once an operator signs in with github
+    github_id INTEGER,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
 );
 
@@ -47,6 +49,8 @@ CREATE TABLE IF NOT EXISTS friendships (
     CHECK (user_id != friend_id)
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
+    WHERE github_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id);
 CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status);

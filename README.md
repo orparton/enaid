@@ -43,6 +43,22 @@ The login modal asks for a handle and a passcode:
 - the passcode is stored only as a salted SHA-256 hash (`sha256$<salt>$<digest>`),
   never in the clear, and is never returned to any client.
 
+The same screen offers **`[ LOGIN WITH GITHUB ]`** (click it, `Tab` to it and
+press `enter`, or `ctrl+g`). That runs GitHub's OAuth **device flow**: the
+modal shows an 8-character code and `https://github.com/login/device`, opens
+the browser, and polls GitHub until you approve. The resulting access token
+goes to the relay, which verifies it straight against `api.github.com`, takes
+the verified lowercase login as the handle, records the account's numeric
+`github_id`, and returns the ordinary 7-day session token. GitHub-verified
+operators carry a muted `[GH]` badge in `[ PROFILE ]` and `[ USERS ]`.
+
+Linking is deliberate rather than greedy: an account is matched by `github_id`
+first, so renaming it on GitHub keeps every post. A handle with no passcode, or
+the `[OWNER]` row, is **linked** instead of duplicated; a handle that somebody
+else protected with a passcode is never taken over — sign in with that passcode
+or pick another GitHub account. `GITHUB_CLIENT_ID` overrides the public app id
+(`Ov23li5FFUm5csIGl72A`) in `db.py`; no client secret is involved anywhere.
+
 `https://enaid-relay.orparton.workers.dev` is also the default value of
 `ENAID_API_URL` inside `db.py`; set that variable (in `.env` or the shell) only
 to point at your own relay.
@@ -58,10 +74,31 @@ to point at your own relay.
 | `m` | pin your own profile (or follow the feed again) |
 | `y` | yank the selected snippet to the clipboard (counts once per user) |
 | `d` | delete the selected post (author or `[OWNER]`; asks once) |
+| `tab` | cycle the feed filter |
+| `1`–`6` | jump to one filter |
 | `q` | quit |
 
 Posts, profiles and friend requests from other machines appear on their own:
 the client re-syncs every 5 seconds.
+
+## Feed filters
+
+The strip above `[ FEED ]` is the filter bar, and the active one is also named
+in the border (`[ FEED ]  // top`). Click a tab, press `tab` to cycle, or press
+`1`–`6`:
+
+| filter | what it shows |
+| --- | --- |
+| `all` | everything, newest first |
+| `program` | only coded posts (a real `[language]` tag) |
+| `ascii` | only `[ascii]` art (including old `ascii-art` rows) |
+| `random` | only `[random]` plain-text posts |
+| `friends` | accepted friends' posts, plus your own |
+| `top` | everything ordered by `[yanks: N]`, then newest |
+
+The filter is a view, not a query: it is applied to each snapshot the client
+already has, so switching tabs costs no round trip and the live 5-second sync
+keeps feeding the active filter.
 
 ## Backends
 
@@ -126,6 +163,7 @@ Only needed if you forked the project; the public relay already exists.
 | action | payload | auth |
 | --- | --- | --- |
 | `login_or_register` | `username`, `passcode` | none (registers or verifies) |
+| `github_login` | `access_token` | none — verified against `api.github.com` |
 | `get_state` | — | none (read-only snapshot) |
 | `create_post` | `caption`, `code_snippet`, `language` | token |
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?` | token |
@@ -159,14 +197,19 @@ Yanks are counted server-side in `post_yanks`, one row per operator and post:
 `y` always copies the snippet, but a post's `[yanks: N]` badge only ever gains
 one from each account, and the number survives reloads.
 
+`github_login` never trusts the body: the token is checked against
+`api.github.com/user` first, the verified login is sanitized to
+`^[a-z0-9_-]{3,16}$`, and only then is a row linked or created. `github_id` is
+stored on `users` (unique when present), and both columns migrate onto an
+existing database automatically.
+
 ## Layout
 
 ```
-main.py        Textual app: login, feed, profile, users, 5s sync, delete
-widgets.py     profile / users / feed cards, editor modals, delete confirm
-ascii_anim.py  ASCII animation engine (presets, frame parsing, scaling)
-db.py          relay / turso / sqlite backends behind one async API
-schema.sql     users, posts, friendships -- SQLite and Turso
+main.py        Textual app: login (passcode or github), feed, filters, 5s sync
+widgets.py     profile / users / feed cards, filter tabs, editor modals
+db.py          relay / turso / sqlite backends + github device flow
+schema.sql     users, posts, post_yanks, friendships -- SQLite and Turso
 relay/         Cloudflare Worker + wrangler config
 ```
 
@@ -181,3 +224,5 @@ relay/         Cloudflare Worker + wrangler config
   `[language]` tag), `ascii` (live ASCII/ANSI viewport, `[ascii]` tag), and
   `random` (plain monospace text, `[random]` tag, no language field).
 - Deleting `enaid.db` resets the offline seed data only.
+- A GitHub account is never claimable with a passcode: its row stores a hash
+  of a random string nobody knows, so only GitHub opens it again.

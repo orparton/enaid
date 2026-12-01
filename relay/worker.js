@@ -16,6 +16,7 @@
  *
  * Actions:
  *   login_or_register {username, passcode}          -> {token, user}
+ *   github_login      {access_token}                -> {token, user}
  *   get_state         [token]                       -> {users, posts, friendships}
  *   create_post       {token, caption, code_snippet, language}
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
@@ -36,6 +37,7 @@
 
 const ACTIONS = new Set([
   "login_or_register",
+  "github_login",
   "get_state",
   "create_post",
   "update_profile",
@@ -73,6 +75,7 @@ const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 // Per-isolate rate limits. Cloudflare runs many isolates, so this throttles a
 // single attacker rather than pretending to be a global quota.
 const LOGIN_LIMIT = { max: 5, window: 60 };
+const GITHUB_LOGIN_LIMIT = { max: 10, window: 60 };
 const POST_LIMIT = { max: 10, window: 600 };
 const YANK_LIMIT = { max: 60, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
@@ -80,6 +83,12 @@ const MAX_RATE_BUCKETS = 4096;
 // The official account: registering or logging in as this handle grants the
 // [OWNER] role. Override with the ENAID_OWNER_HANDLE var; never client-supplied.
 const DEFAULT_OWNER_HANDLE = "orparton";
+
+// GitHub login: the client runs the OAuth device flow with this public app id,
+// then hands the resulting token here. Only the public client id is needed --
+// there is no client secret anywhere in this file or the repo.
+const GITHUB_USER_URL = "https://api.github.com/user";
+const GITHUB_TOKEN_MAX = 255;
 
 // Starter portrait for a freshly registered handle (edit it with `e`).
 const NEW_AVATAR = [
@@ -106,6 +115,7 @@ const SCHEMA = [
      accent_color TEXT NOT NULL DEFAULT '#7bd88f',
      status TEXT NOT NULL DEFAULT 'offline',
      is_owner INTEGER NOT NULL DEFAULT 0,
+     github_id INTEGER,
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
   `CREATE TABLE IF NOT EXISTS posts (
@@ -129,6 +139,8 @@ const SCHEMA = [
      PRIMARY KEY (user_id, friend_id),
      CHECK (user_id != friend_id)
    )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
+     WHERE github_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id)`,
   `CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status)`,
@@ -139,6 +151,7 @@ const SCHEMA = [
 const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN github_id INTEGER`,
   `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
 ];
 
@@ -473,17 +486,18 @@ async function runWrite(env, statements) {
 let schemaReady = null;
 
 async function applySchema(env) {
-  await runBatch(
-    env,
-    SCHEMA.map((sql) => ({ sql })),
-  );
+  // migrations first: the schema indexes a column older tables do not have
   for (const sql of MIGRATIONS) {
     try {
       await runBatch(env, [{ sql }]);
     } catch (error) {
-      // duplicate column: this database was created by an older relay
+      // duplicate column, or a database this is the first run against
     }
   }
+  await runBatch(
+    env,
+    SCHEMA.map((sql) => ({ sql })),
+  );
 }
 
 function ensureSchema(env) {
@@ -569,6 +583,154 @@ async function loginOrRegister(env, body) {
   ];
   if (official) {
     // an older row for the official handle is promoted on sight
+    writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
+  }
+  await runWrite(env, writes);
+  row.status = "online";
+  if (official) row.is_owner = 1;
+
+  return json({
+    ok: true,
+    token: await issueToken(env, row.id),
+    user: publicUser(row),
+  });
+}
+
+/**
+ * A verified github login as an enaid handle: lowercased, stripped of anything
+ * outside the handle alphabet, cut to the 16-character ceiling. Null when what
+ * is left cannot be a handle at all.
+ */
+function githubHandle(login) {
+  const raw = String(login || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 16);
+  return HANDLE_RE.test(raw) ? raw : null;
+}
+
+/** Verify a token straight against api.github.com; never trust the body. */
+async function githubProfile(token) {
+  let response;
+  try {
+    response = await fetch(GITHUB_USER_URL, {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "enaid-relay",
+      },
+    });
+  } catch (error) {
+    throw new Error("github unreachable");
+  }
+  if (!response.ok) throw new Error("github rejected that token");
+
+  let body;
+  try {
+    body = await response.json();
+  } catch (error) {
+    throw new Error("github sent a non-JSON reply");
+  }
+  const id = Number(body?.id);
+  if (!Number.isInteger(id) || id <= 0) throw new Error("github sent no account id");
+  const handle = githubHandle(body?.login);
+  if (!handle) throw new Error("that github account name cannot be an enaid handle");
+  return { id, handle };
+}
+
+/**
+ * Sign in with GitHub.
+ *
+ * The token is checked against api.github.com, so the handle is a verified
+ * github identity rather than a claim. The row is found by github_id first (so
+ * a renamed account keeps its posts), then by handle: a handle without a
+ * passcode, or the official [OWNER] row, is linked; a handle somebody else
+ * protected with a passcode is never hijacked.
+ */
+async function githubLogin(env, body, request) {
+  const limited = rateLimit(`github:${clientIp(request)}`, GITHUB_LOGIN_LIMIT);
+  if (!limited.ok) return tooMany(limited, "github sign-in attempts");
+
+  const raw = typeof body.access_token === "string" ? body.access_token.trim() : "";
+  if (!raw || raw.length > GITHUB_TOKEN_MAX) return fail("access_token is required");
+
+  let profile;
+  try {
+    profile = await githubProfile(raw);
+  } catch (error) {
+    return fail(String(error?.message || "github login failed"), 401, "auth");
+  }
+
+  const [byGithub] = await runBatch(env, [
+    { sql: "SELECT * FROM users WHERE github_id = ?", args: [profile.id] },
+  ]);
+  let row = byGithub.rows[0];
+
+  if (!row) {
+    const [byName] = await runBatch(env, [
+      {
+        sql: "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+        args: [profile.handle],
+      },
+    ]);
+    row = byName.rows[0];
+
+    if (row) {
+      const linked = Number(row.github_id || 0);
+      if (linked && linked !== profile.id) {
+        return fail(
+          "that handle is already linked to a different github account",
+          409,
+          "conflict",
+        );
+      }
+      if (!linked) {
+        const claimable =
+          !row.passcode_hash ||
+          isOwnerRow(row) ||
+          profile.handle === ownerHandle(env);
+        if (!claimable) {
+          return fail("that handle is taken; sign in with its passcode", 409, "conflict");
+        }
+        await runWrite(env, [
+          { sql: "UPDATE users SET github_id = ? WHERE id = ?", args: [profile.id, row.id] },
+        ]);
+        row.github_id = profile.id;
+      }
+    } else {
+      const official = profile.handle === ownerHandle(env);
+      const [inserted] = await runWrite(env, [
+        {
+          sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id)
+                VALUES (?, ?, ?, ?, ?, 'online', ?, ?)`,
+          // a github account is never claimable by passcode: the stored hash is
+          // one nobody knows, so only github opens this row again
+          args: [
+            profile.handle,
+            await hashPasscode(randomHex(24), randomHex(8)),
+            "",
+            NEW_AVATAR,
+            "#7bd88f",
+            official ? 1 : 0,
+            profile.id,
+          ],
+        },
+      ]);
+      const [again] = await runBatch(env, [
+        { sql: "SELECT * FROM users WHERE id = ?", args: [inserted.lastInsertRowId] },
+      ]);
+      row = again.rows[0];
+      if (!row) return fail("could not open that operator", 500);
+    }
+  }
+
+  // an older [OWNER] row is promoted on sight, exactly as passcode login does
+  const official = String(row.username || "").toLowerCase() === ownerHandle(env);
+  const writes = [
+    { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
+  ];
+  if (official) {
     writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
   }
   await runWrite(env, writes);
@@ -912,6 +1074,8 @@ export default {
       switch (action) {
         case "login_or_register":
           return await loginOrRegister(env, body);
+        case "github_login":
+          return await githubLogin(env, body, request);
         case "get_state":
           return await getState(env);
         case "create_post":

@@ -18,6 +18,7 @@ never freezes Textual's event loop.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -55,6 +56,19 @@ DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
 # The official account: it gets is_owner = 1 and the amber [OWNER] badge.
 DEFAULT_OWNER_HANDLE = "orparton"
 OWNER_BADGE = "[OWNER]"
+
+# GitHub login runs the standard OAuth device flow, which needs only a public
+# client id (no secret ever ships): the operator types a short code on github
+# and the relay/sidecar verifies the token straight against api.github.com.
+DEFAULT_GITHUB_CLIENT_ID = "Ov23li5FFUm5csIGl72A"
+GITHUB_SCOPE = "read:user"
+GITHUB_DEVICE_URL = "https://github.com/login/device/code"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+GITHUB_USER_URL = "https://api.github.com/user"
+GITHUB_VERIFY_URL = "https://github.com/login/device"
+GITHUB_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+GITHUB_BADGE = "[GH]"
+GITHUB_TOKEN_MAX = 255
 
 # Set by configure() so an explicit env mapping works as well as .env.
 _OWNER_HANDLE: str | None = None
@@ -116,6 +130,182 @@ def owner_handle() -> str:
 def is_owner(user: dict[str, Any] | None) -> bool:
     """True for the official account, which may moderate the shared feed."""
     return int((user or {}).get("is_owner") or 0) == 1
+
+
+# --------------------------------------------------------------- github auth
+
+
+def github_client_id() -> str:
+    """The public device-flow app id; ``GITHUB_CLIENT_ID`` overrides it."""
+    return (os.environ.get("GITHUB_CLIENT_ID") or "").strip() or DEFAULT_GITHUB_CLIENT_ID
+
+
+def github_handle(login: str) -> str | None:
+    """A verified github login as an enaid handle, or None if unusable.
+
+    Lowercased, stripped of anything outside the handle alphabet, then cut to
+    the 16-character ceiling, so ``Some-Long-GitHub-Name`` still lands on a
+    handle the rest of the app already accepts.
+    """
+    raw = re.sub(r"[^a-z0-9_-]", "", (login or "").strip().lower())[:16]
+    return raw if HANDLE_RE.fullmatch(raw) else None
+
+
+def github_link_error(row: dict[str, Any], github_id: int) -> str | None:
+    """Why an existing handle may not be linked to this github id, if at all.
+
+    A github account may re-open its own row, and may take over a row that has
+    no passcode (seeded, or created by github) or the official `[OWNER]` row.
+    A handle somebody else protected with a passcode is never hijacked.
+    """
+    linked = int(row.get("github_id") or 0)
+    if linked == int(github_id):
+        return None
+    if linked:
+        return "that handle is already linked to a different github account"
+    if int(row.get("is_owner") or 0) == 1:
+        return None
+    if not str(row.get("passcode_hash") or ""):
+        return None
+    return "that handle is taken; sign in with its passcode"
+
+
+def _github_token(access_token: Any) -> str:
+    token = access_token.strip() if isinstance(access_token, str) else ""
+    if not token or len(token) > GITHUB_TOKEN_MAX:
+        raise EnaidError("a github access token is required")
+    return token
+
+
+def _seconds(value: Any, default: int, floor: int, ceiling: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(floor, min(number, ceiling))
+
+
+async def _github_post(url: str, payload: dict[str, str]) -> dict[str, Any]:
+    """One JSON POST to github; tests replace this to stay off the network."""
+    if httpx is None:  # pragma: no cover - only on bare installs
+        raise EnaidError("httpx is required for github login: pip install httpx")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(
+                url, data=payload, headers={"accept": "application/json"}
+            )
+    except Exception as exc:
+        raise EnaidError(f"github unreachable ({type(exc).__name__})") from exc
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise EnaidError("github sent a non-JSON reply") from exc
+    if not isinstance(data, dict):
+        raise EnaidError("github sent an unexpected reply")
+    return data
+
+
+async def _github_sleep(seconds: float) -> None:
+    """One device-flow poll pause; tests patch this to keep the loop instant."""
+    await asyncio.sleep(seconds)
+
+
+async def github_device_start(client_id: str | None = None) -> dict[str, Any]:
+    """Ask github for a device code and the code the operator must type."""
+    data = await _github_post(
+        GITHUB_DEVICE_URL,
+        {"client_id": client_id or github_client_id(), "scope": GITHUB_SCOPE},
+    )
+    user_code = str(data.get("user_code") or "").strip()
+    device_code = str(data.get("device_code") or "").strip()
+    if data.get("error") or not user_code or not device_code:
+        reason = data.get("error_description") or data.get("error") or "no device code"
+        raise EnaidError(f"github login unavailable ({reason})")
+    return {
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": str(data.get("verification_uri") or GITHUB_VERIFY_URL),
+        "expires_in": _seconds(data.get("expires_in"), 900, 60, 900),
+        "interval": _seconds(data.get("interval"), 5, 1, 30),
+    }
+
+
+async def github_device_wait(
+    device_code: str,
+    *,
+    client_id: str | None = None,
+    interval: int = 5,
+    expires_in: int = 900,
+) -> str:
+    """Poll github until the operator approves, then return the access token."""
+    delay = _seconds(interval, 5, 1, 30)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _seconds(expires_in, 900, 60, 900)
+    while True:
+        await _github_sleep(delay)
+        data = await _github_post(
+            GITHUB_TOKEN_URL,
+            {
+                "client_id": client_id or github_client_id(),
+                "device_code": device_code,
+                "grant_type": GITHUB_DEVICE_GRANT,
+            },
+        )
+        token = data.get("access_token")
+        if isinstance(token, str) and token.strip():
+            return token.strip()
+
+        error = str(data.get("error") or "")
+        if error == "authorization_pending":
+            pass  # nobody has typed the code yet
+        elif error == "slow_down":
+            delay = min(30, delay + 5)
+        elif error in ("expired_token", "access_denied"):
+            raise EnaidError("the github code expired; start the login again")
+        elif error:
+            raise EnaidError(f"github login failed ({error})")
+        else:
+            raise EnaidError("github returned no access token")
+
+        if loop.time() >= deadline:
+            raise EnaidError("the github code expired; start the login again")
+
+
+async def github_profile(access_token: str) -> tuple[int, str]:
+    """Verify a token against api.github.com; returns (github id, handle)."""
+    token = _github_token(access_token)
+    if httpx is None:  # pragma: no cover - only on bare installs
+        raise EnaidError("httpx is required for github login: pip install httpx")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(
+                GITHUB_USER_URL,
+                headers={
+                    "authorization": f"Bearer {token}",
+                    "accept": "application/vnd.github+json",
+                    "user-agent": "enaid",
+                },
+            )
+    except Exception as exc:
+        raise EnaidError(f"github unreachable ({type(exc).__name__})") from exc
+
+    if getattr(response, "status_code", 200) != 200:
+        raise EnaidError("github rejected that token; sign in with github again")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise EnaidError("github sent a non-JSON reply") from exc
+    if not isinstance(data, dict):
+        raise EnaidError("github sent an unexpected reply")
+
+    try:
+        github_id = int(data.get("id"))
+    except (TypeError, ValueError):
+        raise EnaidError("github sent no account id") from None
+    handle = github_handle(str(data.get("login") or ""))
+    if handle is None:
+        raise EnaidError("that github account name cannot be an enaid handle")
+    return github_id, handle
 
 
 def schema_statements() -> list[str]:
@@ -182,8 +372,8 @@ class SQLiteBackend:
 
     async def initialize(self) -> None:
         await self.connect()
-        statements = schema_statements()
-        # upgrade databases created before passcodes existed
+        # Columns added after the first release. The ALTERs run before the
+        # schema so an index over a new column also works on an old file.
         columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(users)")
         }
@@ -191,8 +381,6 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''"
             )
-        for statement in statements:
-            self.conn.execute(statement)
         if columns and "created_at" not in columns:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
@@ -201,6 +389,8 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0"
             )
+        if columns and "github_id" not in columns:
+            self.conn.execute("ALTER TABLE users ADD COLUMN github_id INTEGER")
         # upgrade feeds written before posts carried a yank count
         post_columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
@@ -209,6 +399,8 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0"
             )
+        for statement in schema_statements():
+            self.conn.execute(statement)
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
             self._seed()
@@ -338,6 +530,68 @@ class SQLiteBackend:
                     (username,),
                 )
         user = await self.get_user(username)
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return user
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        """Open (or create) the operator a verified github account belongs to."""
+        github_id, handle = await github_profile(access_token)
+
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE github_id = ?", (github_id,)
+        ).fetchone()
+        if row is None:
+            row = self.conn.execute(
+                "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (handle,)
+            ).fetchone()
+            if row is not None:
+                problem = github_link_error(dict(row), github_id)
+                if problem:
+                    raise EnaidError(problem)
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE users SET github_id = ? WHERE id = ?",
+                        (github_id, row["id"]),
+                    )
+            else:
+                official = 1 if owner_handle() == handle else 0
+                with self.conn:
+                    self.conn.execute(
+                        """INSERT INTO users
+                             (username, passcode_hash, bio, ascii_avatar,
+                              accent_color, status, is_owner, github_id)
+                           VALUES (?, ?, ?, ?, ?, 'online', ?, ?)""",
+                        (
+                            handle,
+                            # a github account is never claimable by passcode
+                            hash_passcode(os.urandom(24).hex()),
+                            NEW_OPERATOR_BIO,
+                            DEFAULT_AVATAR,
+                            DEFAULT_ACCENT,
+                            official,
+                            github_id,
+                        ),
+                    )
+                row = self.conn.execute(
+                    "SELECT * FROM users WHERE github_id = ?", (github_id,)
+                ).fetchone()
+
+        if row is None:
+            raise EnaidError("could not open that operator")
+
+        user_id = int(row["id"])
+        official = owner_handle() == str(row["username"]).casefold()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET status = 'online' WHERE id = ?", (user_id,)
+            )
+            if official:
+                self.conn.execute(
+                    "UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,)
+                )
+
+        user = await self.get_user_by_id(user_id)
         if user is None:
             raise EnaidError("could not open that operator")
         return user
@@ -704,6 +958,9 @@ class StateBackend:
     async def yank_post(self, user_id: int, post_id: int) -> int:
         raise NotImplementedError
 
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        raise NotImplementedError
+
     async def friend_action(self, me_id: int, other_id: int) -> str:
         if int(me_id) == int(other_id):
             return "self"
@@ -812,8 +1069,9 @@ class TursoBackend(StateBackend):
     # ----------------------------------------------------------------- schema
 
     async def initialize(self) -> None:
-        await self._batch([(statement, ()) for statement in schema_statements()])
+        # migrations first: the schema indexes a column older tables lack
         await self._migrate()
+        await self._batch([(statement, ()) for statement in schema_statements()])
         await self.refresh()
 
     async def _migrate(self) -> None:
@@ -821,6 +1079,8 @@ class TursoBackend(StateBackend):
         for ddl in (
             "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN github_id INTEGER",
+            "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -902,6 +1162,86 @@ class TursoBackend(StateBackend):
         await self.refresh()
 
         user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return dict(user)
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        """Verify the github token here, then link or create the row in Turso."""
+        github_id, handle = await github_profile(access_token)
+
+        found = await self._batch(
+            [("SELECT * FROM users WHERE github_id = ?", (github_id,))]
+        )
+        row = found[0]["rows"][0] if found[0]["rows"] else None
+
+        if row is None:
+            looked = await self._batch(
+                [
+                    (
+                        "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+                        (handle,),
+                    )
+                ]
+            )
+            row = looked[0]["rows"][0] if looked[0]["rows"] else None
+            if row is not None:
+                problem = github_link_error(row, github_id)
+                if problem:
+                    raise EnaidError(problem)
+                await self._write(
+                    [
+                        (
+                            "UPDATE users SET github_id = ? WHERE id = ?",
+                            (github_id, int(row["id"])),
+                        )
+                    ]
+                )
+                row = dict(row, github_id=github_id)
+            else:
+                official = 1 if owner_handle() == handle else 0
+                inserted = await self._write(
+                    [
+                        (
+                            """INSERT INTO users
+                                 (username, passcode_hash, bio, ascii_avatar,
+                                  accent_color, status, is_owner, github_id)
+                               VALUES (?, ?, ?, ?, ?, 'online', ?, ?)""",
+                            (
+                                handle,
+                                # a github account is never claimable by passcode
+                                hash_passcode(os.urandom(24).hex()),
+                                NEW_OPERATOR_BIO,
+                                DEFAULT_AVATAR,
+                                DEFAULT_ACCENT,
+                                official,
+                                github_id,
+                            ),
+                        )
+                    ]
+                )
+                row = {
+                    "id": int(inserted[0]["last_insert_rowid"] or 0),
+                    "username": handle,
+                }
+
+        user_id = int(row["id"])
+        if not user_id:
+            raise EnaidError("could not open that operator")
+
+        official = owner_handle() == str(row.get("username") or "").casefold()
+        updates: list[tuple[str, Sequence[Any]]] = [
+            ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
+        ]
+        if official:
+            updates.append(
+                ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
+            )
+        await self._write(updates)
+
+        self._me_id = user_id
+        await self.refresh()
+        user = self._users.get(user_id)
         if user is None:
             raise EnaidError("could not open that operator")
         return dict(user)
@@ -1135,6 +1475,17 @@ class RelayBackend(StateBackend):
         data = await self._call(
             "login_or_register", username=username, passcode=passcode
         )
+        return await self._adopt_session(data)
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        """The worker verifies the github token and issues the usual session."""
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise EnaidError("a github access token is required")
+        data = await self._call("github_login", access_token=access_token.strip())
+        return await self._adopt_session(data)
+
+    async def _adopt_session(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Store a relay-issued token and reload the snapshot it unlocks."""
         token = data.get("token")
         user = data.get("user")
         if not isinstance(token, str) or not token or not isinstance(user, dict):
@@ -1257,6 +1608,9 @@ class Database:
     # users
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
         return await self.backend.login_or_register(username, passcode)
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        return await self.backend.github_login(access_token)
 
     async def get_user(self, username: str) -> dict[str, Any] | None:
         return await self.backend.get_user(username)

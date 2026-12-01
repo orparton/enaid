@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import webbrowser
 from collections import OrderedDict
 from typing import Any
 
@@ -18,6 +19,14 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static, TextArea
 from textual.widgets.text_area import TextAreaTheme
+
+from db import (
+    GITHUB_BADGE,
+    GITHUB_VERIFY_URL,
+    EnaidError,
+    github_device_start,
+    github_device_wait,
+)
 
 from ascii_anim import (
     ANIMATION_FPS,
@@ -112,6 +121,14 @@ def owner_badge(user: dict[str, Any] | None) -> Text:
     return badge
 
 
+def github_badge(user: dict[str, Any] | None) -> Text:
+    """A muted [GH] next to an operator whose identity github verified."""
+    badge = Text()
+    if int((user or {}).get("github_id") or 0) > 0:
+        badge.append(f" {GITHUB_BADGE}", style=MUTED)
+    return badge
+
+
 # The two non-program post types are stored in `language`, so a post is one
 # column either way. `ascii-art` is the historical spelling of the ascii type:
 # rows written before the three-type picker still render as art.
@@ -132,6 +149,51 @@ def yank_badge(post: dict[str, Any]) -> str:
     except (TypeError, ValueError):
         count = 0
     return f"[yanks: {max(0, count)}]"
+
+
+# The feed's filter tabs, in the order `tab` cycles through them.
+FILTERS = ("all", "program", "ascii", "random", "friends", "top")
+
+
+def post_kind(post: dict[str, Any]) -> str:
+    """Which filter tab one post belongs to: program, ascii or random."""
+    if post["language"] in ASCII_LANGUAGES:
+        return "ascii"
+    if post["language"] == RANDOM_LANGUAGE:
+        return "random"
+    return "program"
+
+
+def filter_posts(
+    posts: list[dict[str, Any]],
+    name: str,
+    me_id: int = 0,
+    friend_ids: Any = (),
+) -> list[dict[str, Any]]:
+    """The feed as one filter sees it.
+
+    ``all`` keeps the backend's newest-first order, ``top`` re-sorts by the
+    persisted yank count, and ``friends`` is accepted friends plus your own
+    posts. An unknown name falls back to ``all`` rather than showing nothing.
+    """
+    if name not in FILTERS:
+        name = "all"
+    if name == "all":
+        return list(posts)
+    if name == "top":
+        return sorted(
+            posts,
+            key=lambda post: (
+                int(post.get("yanks") or 0),
+                str(post.get("created_at") or ""),
+                int(post.get("id") or 0),
+            ),
+            reverse=True,
+        )
+    if name == "friends":
+        people = {int(uid) for uid in friend_ids} | {int(me_id)}
+        return [post for post in posts if int(post["user_id"]) in people]
+    return [post for post in posts if post_kind(post) == name]
 
 
 def frames_from_file(raw: str) -> tuple[tuple[tuple[str, ...], ...], str]:
@@ -382,6 +444,87 @@ class ChoiceRow(Static, can_focus=True):
         event.stop()
 
 
+class FeedTabs(Static):
+    """The `[all] [program] ... [top]` filter strip above the feed.
+
+    `tab` cycles it from the keyboard, and a click on one bracketed tab picks
+    that filter directly, so the two ways of driving it agree.
+    """
+
+    class Selected(Message):
+        def __init__(self, value: str) -> None:
+            super().__init__()
+            self.value = value
+
+    def __init__(self, value: str = "all") -> None:
+        super().__init__("", id="feed-tabs")
+        self.value = value if value in FILTERS else "all"
+        self._spans: list[tuple[int, int, str]] = []
+
+    def render(self) -> Text:
+        line = Text()
+        self._spans = []
+        for index, name in enumerate(FILTERS):
+            if index:
+                line.append("  ", style=MUTED)
+            active = name == self.value
+            start = len(line.plain)
+            line.append(f"[{name}]", style=f"bold {AMBER}" if active else MUTED)
+            self._spans.append((start, len(line.plain), name))
+        return line
+
+    def set_value(self, value: str) -> None:
+        """Move the highlight without echoing a message back to the screen."""
+        value = value if value in FILTERS else "all"
+        if value == self.value:
+            return
+        self.value = value
+        self.refresh()
+
+    def tab_at(self, x: int) -> str | None:
+        """The filter under one column of the rendered strip, if any."""
+        for start, end, name in self._spans:
+            if start <= x < end:
+                return name
+        return None
+
+    def on_click(self, event: events.Click) -> None:
+        name = self.tab_at(event.x)
+        event.stop()
+        if name is not None and name != self.value:
+            self.post_message(self.Selected(name))
+
+
+class ActionLabel(Static, can_focus=True):
+    """A one-line clickable action, e.g. `[ LOGIN WITH GITHUB ]`."""
+
+    BINDINGS = [Binding("enter", "press", "press", show=False)]
+
+    class Pressed(Message):
+        def __init__(self, control: "ActionLabel") -> None:
+            super().__init__()
+            self._control = control
+
+        @property
+        def control(self) -> "ActionLabel":
+            """Lets `@on(ActionLabel.Pressed, "#login-github")` match by id."""
+            return self._control
+
+    def __init__(self, label: str, *, widget_id: str, classes: str = "") -> None:
+        super().__init__("", id=widget_id, classes=classes)
+        self.label = label
+
+    def render(self) -> Text:
+        return Text(f" {self.label} ", style=f"bold {TEXT}")
+
+    def action_press(self) -> None:
+        self.post_message(self.Pressed(self))
+
+    def on_click(self, event: events.Click) -> None:
+        self.post_message(self.Pressed(self))
+        event.stop()
+
+
 class ProfilePanel(VerticalScroll):
     """Large ASCII portrait + identity card for the inspected operator.
 
@@ -428,6 +571,7 @@ class ProfilePanel(VerticalScroll):
 
         meta = Text()
         meta.append(f"@{handle}", style=f"bold {accent}")
+        meta.append_text(github_badge(user))
         meta.append("\n")
         online = status == "online"
         meta.append(status_tag(status), style=TEXT if online else MUTED)
@@ -525,6 +669,7 @@ class PeersPanel(VerticalScroll):
             line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
             line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
             line.append_text(owner_badge(peer))
+            line.append_text(github_badge(peer))
             status_text = short_status(peer["status"])
             if status_text:
                 line.append("  ")
@@ -647,10 +792,19 @@ class FeedPanel(VerticalScroll):
         self._index = 0
         self._art_timer: Any = None
         self._art_paused = False
+        self.filter = "all"
 
     def on_mount(self) -> None:
         self.border_title = Text("[ FEED ]")
         self._sync_art_timer()
+
+    def set_filter(self, name: str) -> None:
+        """Name the active filter in the border; the screen does the filtering."""
+        name = name if name in FILTERS else "all"
+        self.filter = name
+        title = Text("[ FEED ]")
+        title.append(f"  // {name}", style=MUTED)
+        self.border_title = title
 
     # ------------------------------------------------------------- animation
 
@@ -719,11 +873,11 @@ class FeedPanel(VerticalScroll):
         self._index = 0
         if not posts:
             self._sync_art_timer()
+            hint = "no posts yet. press n and ship something."
+            if self.filter != "all":
+                hint = f"nothing in [{self.filter}]. press tab for another view."
             await self.mount(
-                Static(
-                    Text("no posts yet. press n and ship something.", style=MUTED),
-                    classes="feed-empty",
-                )
+                Static(Text(hint, style=MUTED), classes="feed-empty")
             )
             return
 
@@ -772,6 +926,94 @@ class FeedPanel(VerticalScroll):
         self.call_after_refresh(self._sync_art_timer)
         if notify:
             self.post_message(self.SelectionChanged(self._posts[index]))
+
+
+class GitHubLoginModal(ModalScreen[str | None]):
+    """GitHub's OAuth device flow: show a code, poll, hand back the token.
+
+    Nothing secret is involved. The operator types the short code on github,
+    github approves the device, and the resulting access token is what the
+    screen passes to ``db.github_login`` -- verified server-side, never trusted
+    because it came from this side.
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "cancel", show=False),
+        Binding("o", "open_browser", "open", show=False),
+    ]
+
+    def __init__(self, client_id: str | None = None) -> None:
+        super().__init__()
+        self.client_id = client_id
+        self._uri = GITHUB_VERIFY_URL
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="github-login", classes="modal"):
+            yield Static(
+                Text("requesting a device code from github...", style=MUTED),
+                id="github-code",
+            )
+            yield Static(Text("esc: cancel", style=MUTED), classes="modal-hint")
+
+    def on_mount(self) -> None:
+        box = self.query_one("#github-login", Vertical)
+        box.border_title = Text("[ LOGIN WITH GITHUB ]")
+        box.styles.border_title_color = AMBER
+        self.run_worker(self._run(), group="github", exclusive=True)
+
+    def _waiting(self, user_code: str, uri: str) -> Text:
+        body = Text()
+        body.append("1. open  ", style=MUTED)
+        body.append(uri, style=f"bold {TEXT}")
+        body.append("\n2. enter code  ", style=MUTED)
+        body.append(user_code, style=f"bold {AMBER}")
+        body.append("\n\nwaiting for github to approve this device", style=MUTED)
+        return body
+
+    async def _run(self) -> None:
+        try:
+            start = await github_device_start(self.client_id)
+        except EnaidError as exc:
+            self._fail(str(exc))
+            return
+
+        self._uri = str(start["verification_uri"])
+        self.query_one("#github-code", Static).update(
+            self._waiting(str(start["user_code"]), self._uri)
+        )
+        self.action_open_browser()
+
+        try:
+            token = await github_device_wait(
+                str(start["device_code"]),
+                client_id=self.client_id,
+                interval=int(start["interval"]),
+                expires_in=int(start["expires_in"]),
+            )
+        except EnaidError as exc:
+            self._fail(str(exc))
+            return
+
+        if self.is_mounted:
+            self.dismiss(token)
+
+    def _fail(self, message: str) -> None:
+        if not self.is_mounted:
+            return
+        self.query_one(".modal-hint", Static).update(
+            Text(f"[!] {message}   esc: cancel", style=TEXT)
+        )
+
+    def action_open_browser(self) -> None:
+        """Best effort: a headless terminal has no browser to open."""
+        try:
+            webbrowser.open(self._uri)
+        except Exception:
+            pass
+
+    def action_cancel(self) -> None:
+        self.workers.cancel_group(self, "github")
+        self.dismiss(None)
 
 
 class ConfirmDeleteModal(ModalScreen[bool]):
