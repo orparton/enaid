@@ -11,6 +11,12 @@ directory, and one friend graph.
 |  __/ | | | (_| | | (_| |
  \___|_| |_|\__,_|_|\__,_|
 ```
+## Prerequisites
+
+- **Python 3.10+** (`python3 --version` to check)
+- **Git** (to clone the repository)
+- **A modern terminal emulator** with UTF-8 and truecolor/256-color support (such as ChromeOS Terminal, iTerm2, Windows Terminal, Kitty, Alacritty, or GNOME Terminal)
+- **Internet connection** (to sync with the shared live feed; optional if running in `ENAID_OFFLINE=1` mode)
 
 ## Quickstart
 
