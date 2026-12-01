@@ -140,15 +140,28 @@ Only needed if you forked the project; the public relay already exists.
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?` | token |
 | `toggle_friend` | `target_id` | token |
 | `delete_post` | `post_id` | token — author, or `[OWNER]` |
+| `ban_user` | `user_id` | token — `[OWNER]`, never itself |
 
-A successful login returns an opaque session token (a SHA-256 signature over
-the user id, keyed by `ENAID_SESSION_SECRET`). Write actions take their acting
-user id from that token, never from the request body, so a client cannot post
-as, edit, or befriend on behalf of somebody else — and cannot delete another
-operator's post unless the token's own row carries `is_owner = 1`. Every value
-is validated (handle shape, passcode length, hex accent, status, caption/body
-sizes) and every statement is parameterised — no SQL is built from user input.
-Password hashes, session secrets and the signing key are never returned.
+A successful login returns an opaque session token, `<user id>.<expiry>.<hmac>`:
+signed with HMAC-SHA256 under `ENAID_SESSION_SECRET` and checked with
+`crypto.subtle.verify`, so it cannot be forged and stops working after seven
+days. Write actions take their acting user id from that token, never from the
+request body, so a client cannot post as, edit, or befriend on behalf of
+somebody else — and cannot delete anyone else's post or ban anybody unless the
+token's own row carries `is_owner = 1`. `ban_user` removes that account, its
+posts and its friendship edges in one transaction, and refuses to touch the
+`[OWNER]` account.
+
+Requests are capped at 64 KB and every field is bounds-checked before a
+statement is built: handle shape, passcode length (6–128), hex accent, status,
+bio, caption, language tag, snippet and portrait sizes. Sign-in attempts are
+limited per IP, posts per user, and `get_state` returns at most 100 posts and
+200 users. Text and art arrive sanitized on both sides: only SGR colour
+survives, so a post cannot move the cursor, clear the screen or retitle the
+window of whoever is reading it. Every statement is parameterised — no SQL is
+built from user input — and internal failures are logged rather than echoed to
+the caller. Password hashes, session secrets and the signing key are never
+returned.
 
 ## Layout
 

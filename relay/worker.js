@@ -21,10 +21,16 @@
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
  *   toggle_friend     {token, target_id}
  *   delete_post       {token, post_id}              author or [OWNER] only
+ *   ban_user          {token, user_id}              [OWNER] only, never itself
  *
  * Every write is scoped to the caller's own row: the token is the identity, so
  * a request can never edit someone else's profile, or post as someone else.
- * The one exception is delete_post, which an [OWNER] may use on any post.
+ * The exceptions are the [OWNER] moderation actions: delete_post on anyone's
+ * post, and ban_user, which removes one account and everything it wrote.
+ *
+ * Tokens are signed with HMAC-SHA256 and carry an expiry, every field is
+ * bounds-checked before a statement is built, and every response is written by
+ * this file -- internal errors never reach the caller.
  */
 
 const ACTIONS = new Set([
@@ -34,22 +40,39 @@ const ACTIONS = new Set([
   "update_profile",
   "toggle_friend",
   "delete_post",
+  "ban_user",
 ]);
 
 const HANDLE_RE = /^[a-z0-9_-]{3,16}$/;
 const HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -";
 const ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
-const LANGUAGE_RE = /^[a-z0-9+#.-]{1,20}$/;
+const LANGUAGE_RE = /^[a-z0-9_+-]{1,20}$/;
 const STATUSES = new Set(["online", "away", "offline"]);
 
+// Hard ceilings, all enforced before a statement is built, so an oversized or
+// malformed field can never reach Turso.
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_USERNAME = 16;
+const MIN_PASSCODE = 6;
 const MAX_PASSCODE = 128;
-const MIN_PASSCODE = 4;
 const MAX_CAPTION = 200;
 const MAX_CODE = 20000;
-const MAX_BIO = 300;
-const MAX_AVATAR = 20000;
-const FEED_LIMIT = 60;
+const MAX_BIO = 240;
+const MAX_STATUS = 40;
+const MAX_AVATAR = 25000;
+const POSTS_LIMIT = 100;
+const USERS_LIMIT = 200;
+const FRIENDS_LIMIT = 400;
+
+// A session token names its user, expires after a week, and is signed: a
+// token that leaks stops being useful instead of working forever.
+const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+// Per-isolate rate limits. Cloudflare runs many isolates, so this throttles a
+// single attacker rather than pretending to be a global quota.
+const LOGIN_LIMIT = { max: 5, window: 60 };
+const POST_LIMIT = { max: 10, window: 600 };
+const MAX_RATE_BUCKETS = 4096;
 
 // The official account: registering or logging in as this handle grants the
 // [OWNER] role. Override with the ENAID_OWNER_HANDLE var; never client-supplied.
@@ -117,26 +140,60 @@ const CORS = {
   "access-control-max-age": "86400",
 };
 
-function json(body, status = 200) {
+function json(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", ...CORS },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...CORS,
+      ...headers,
+    },
   });
 }
 
-function fail(message, status = 400, code = "error") {
-  return json({ ok: false, error: message, code }, status);
+function fail(message, status = 400, code = "error", headers = {}) {
+  return json({ ok: false, error: message, code }, status, headers);
 }
 
-function text(value, max) {
+// ------------------------------------------------------------- sanitizing
+
+// Mirrors ascii_anim.sanitize_ansi(): SGR colour survives, and everything else
+// -- OSC title writes, cursor moves, clears, DCS payloads -- plus every C0
+// control character except tab and newline is stripped. Client and relay agree,
+// so art looks the same whichever side cleaned it.
+// One pass: ESC is a control character too, so cleaning escapes and then
+// control characters would strip the ESC out of the SGR we just preserved.
+const UNSAFE_RE =
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f]/g;
+const SGR_RE = /^\x1b\[[0-9;]*m$/;
+
+function sanitizeAnsi(value) {
   const raw = typeof value === "string" ? value : "";
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  return trimmed.slice(0, max);
+  return raw.replace(UNSAFE_RE, (sequence) =>
+    SGR_RE.test(sequence) ? sequence : "",
+  );
+}
+
+function sanitizeText(value) {
+  const raw = typeof value === "string" ? value : "";
+  return raw.replace(UNSAFE_RE, "");
+}
+
+/** Trimmed text with escapes and control characters gone. */
+function text(value) {
+  return sanitizeText(value).trim();
 }
 
 function hex(bytes) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(value) {
+  const bytes = new Uint8Array(value.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
 }
 
 function randomHex(size) {
@@ -187,17 +244,106 @@ function isOwnerRow(row) {
   return Number(row?.is_owner || 0) === 1;
 }
 
+const encoder = new TextEncoder();
+let hmacCache = null;
+
+async function hmacKey(env) {
+  const secret = sessionSecret(env);
+  if (hmacCache && hmacCache.secret === secret) return hmacCache.key;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  hmacCache = { secret, key };
+  return key;
+}
+
+function nowSeconds() {
+  return Math.floor(Date.now() / 1000);
+}
+
+/**
+ * `<user id>.<expiry>.<hmac>`: the token names its user, expires, and is signed
+ * with WebCrypto HMAC. readToken() checks the tag with crypto.subtle.verify,
+ * which compares in constant time, so a token can be neither forged nor kept
+ * alive past its expiry.
+ */
 async function issueToken(env, userId) {
-  const signature = await sha256(`${sessionSecret(env)}:${userId}`);
-  return `${userId}.${signature}`;
+  const payload = `${userId}.${nowSeconds() + TOKEN_TTL_SECONDS}`;
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    await hmacKey(env),
+    encoder.encode(payload),
+  );
+  return `${payload}.${hex(new Uint8Array(signature))}`;
 }
 
 async function readToken(env, raw) {
-  if (typeof raw !== "string" || !raw.includes(".")) return null;
-  const [id, signature] = raw.split(".");
-  if (!/^\d+$/.test(id)) return null;
-  const expected = await sha256(`${sessionSecret(env)}:${id}`);
-  return constantTimeEqual(signature || "", expected) ? Number(id) : null;
+  if (typeof raw !== "string" || raw.length > 160) return null;
+  const parts = raw.split(".");
+  if (parts.length !== 3) return null;
+  const [id, expires, signature] = parts;
+  if (!/^\d{1,18}$/.test(id) || !/^\d{1,12}$/.test(expires)) return null;
+  if (!/^[0-9a-f]{64}$/.test(signature)) return null;
+  if (Number(expires) <= nowSeconds()) return null; // expired: sign in again
+  let verified = false;
+  try {
+    verified = await crypto.subtle.verify(
+      "HMAC",
+      await hmacKey(env),
+      hexToBytes(signature),
+      encoder.encode(`${id}.${expires}`),
+    );
+  } catch (error) {
+    return null;
+  }
+  return verified ? Number(id) : null;
+}
+
+// ------------------------------------------------------------- rate limits
+
+const rateBuckets = new Map();
+
+function rateLimit(key, { max, window }) {
+  const now = nowSeconds();
+  let hits = rateBuckets.get(key);
+  if (!hits) {
+    if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      // keep the map bounded: drop buckets that have aged out, then reset
+      for (const [bucketKey, bucket] of rateBuckets) {
+        const newest = bucket[bucket.length - 1] || 0;
+        if (now - newest >= window) rateBuckets.delete(bucketKey);
+      }
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) rateBuckets.clear();
+    }
+    hits = [];
+    rateBuckets.set(key, hits);
+  }
+  while (hits.length && now - hits[0] >= window) hits.shift();
+  if (hits.length >= max) {
+    return { ok: false, retryAfter: Math.max(1, window - (now - hits[0])) };
+  }
+  hits.push(now);
+  return { ok: true, retryAfter: 0 };
+}
+
+function tooMany(result, what) {
+  return fail(
+    `too many ${what}; try again in ${result.retryAfter}s`,
+    429,
+    "rate_limited",
+    { "retry-after": String(result.retryAfter) },
+  );
+}
+
+function clientIp(request) {
+  const direct = request.headers.get("cf-connecting-ip");
+  if (direct) return direct.trim();
+  const forwarded = request.headers.get("x-forwarded-for") || "";
+  return forwarded.split(",")[0].trim() || "unknown";
 }
 
 // ------------------------------------------------------------ turso pipeline
@@ -357,10 +503,10 @@ async function currentUser(env, token) {
 }
 
 async function loginOrRegister(env, body) {
-  // keep the cap above the allowed length so a long handle is rejected by
-  // HANDLE_RE instead of being silently sliced into a different account
-  const username = text(body.username, 64).replace(/^@/, "");
-  if (!HANDLE_RE.test(username)) {
+  // reject rather than slice: a long handle must never be quietly trimmed
+  // into a different, existing account
+  const username = text(body.username).replace(/^@/, "");
+  if (username.length > MAX_USERNAME || !HANDLE_RE.test(username)) {
     return fail(HANDLE_RULE);
   }
   const passcode = typeof body.passcode === "string" ? body.passcode : "";
@@ -426,12 +572,18 @@ async function loginOrRegister(env, body) {
 }
 
 async function getState(env) {
+  // every read is bounded: get_state is unauthenticated, so an unbounded
+  // snapshot would be both a scraping target and a cheap way to flood Turso
   const [users, posts, friendships] = await runBatch(env, [
-    { sql: "SELECT * FROM users ORDER BY username COLLATE NOCASE" },
     {
-      sql: `SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT ${FEED_LIMIT}`,
+      sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
     },
-    { sql: "SELECT user_id, friend_id, status FROM friendships" },
+    {
+      sql: `SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT ${POSTS_LIMIT}`,
+    },
+    {
+      sql: `SELECT user_id, friend_id, status FROM friendships LIMIT ${FRIENDS_LIMIT}`,
+    },
   ]);
 
   return json({
@@ -444,15 +596,25 @@ async function getState(env) {
 
 async function createPost(env, body) {
   const me = await currentUser(env, body.token);
-  if (!me) return fail("sign in again: session token rejected", 401);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
-  const caption = text(body.caption, MAX_CAPTION);
-  const code = typeof body.code_snippet === "string" ? body.code_snippet : "";
-  const language = text(body.language, 20).toLowerCase();
+  const limited = rateLimit(`post:${me.id}`, POST_LIMIT);
+  if (!limited.ok) return tooMany(limited, "posts");
+
+  const caption = text(body.caption);
+  const language = text(body.language).toLowerCase();
+  const rawCode = typeof body.code_snippet === "string" ? body.code_snippet : "";
 
   if (!caption) return fail("a caption is required");
+  if (caption.length > MAX_CAPTION) {
+    return fail(`caption must be under ${MAX_CAPTION} chars`);
+  }
+  if (rawCode.length > MAX_CODE) {
+    return fail(`code must be under ${MAX_CODE} chars`);
+  }
+  // art keeps its colour, but never its terminal escapes
+  const code = sanitizeAnsi(rawCode);
   if (!code.trim()) return fail("the post body is empty");
-  if (code.length > MAX_CODE) return fail(`code must be under ${MAX_CODE} chars`);
   if (!LANGUAGE_RE.test(language)) return fail("unsupported language tag");
 
   const [inserted] = await runWrite(env, [
@@ -468,7 +630,7 @@ async function createPost(env, body) {
 
 async function updateProfile(env, body) {
   const me = await currentUser(env, body.token);
-  if (!me) return fail("sign in again: session token rejected", 401);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
   let bio = null;
   let avatar = null;
@@ -476,20 +638,29 @@ async function updateProfile(env, body) {
   let status = null;
 
   if (body.bio !== undefined) {
-    bio = text(body.bio, MAX_BIO);
+    bio = sanitizeText(body.bio).trim();
+    if (bio.length > MAX_BIO) return fail(`bio must be under ${MAX_BIO} chars`);
   }
   if (body.ascii_avatar !== undefined) {
-    avatar = typeof body.ascii_avatar === "string" ? body.ascii_avatar : "";
-    if (avatar.length > MAX_AVATAR) {
+    const rawAvatar = typeof body.ascii_avatar === "string" ? body.ascii_avatar : "";
+    if (rawAvatar.length > MAX_AVATAR) {
       return fail(`portrait must be under ${MAX_AVATAR} chars`);
     }
+    avatar = sanitizeAnsi(rawAvatar);
   }
   if (body.accent_color !== undefined) {
-    accent = text(body.accent_color, 7);
-    if (!ACCENT_RE.test(accent)) return fail("accent must be a hex color like #7bd88f");
+    accent = text(body.accent_color).toLowerCase();
+    if (accent.length > 7 || !ACCENT_RE.test(accent)) {
+      return fail("accent must be a hex color like #7bd88f");
+    }
   }
   if (body.status !== undefined) {
-    status = text(body.status, 24).toLowerCase();
+    const rawStatus = sanitizeText(body.status);
+    if (rawStatus.includes("\n")) return fail("status must be a single line");
+    status = rawStatus.trim().toLowerCase();
+    if (status.length > MAX_STATUS) {
+      return fail(`status must be under ${MAX_STATUS} chars`);
+    }
     if (!STATUSES.has(status)) return fail("status must be online, away or offline");
   }
 
@@ -514,7 +685,7 @@ async function updateProfile(env, body) {
 
 async function toggleFriend(env, body) {
   const me = await currentUser(env, body.token);
-  if (!me) return fail("sign in again: session token rejected", 401);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
   const target = Number(body.target_id);
   if (!Number.isInteger(target) || target <= 0) return fail("target_id is required");
@@ -569,7 +740,7 @@ async function toggleFriend(env, body) {
 
 async function deletePost(env, body) {
   const me = await currentUser(env, body.token);
-  if (!me) return fail("sign in again: session token rejected", 401);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
   const postId = Number(body.post_id);
   if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
@@ -589,6 +760,47 @@ async function deletePost(env, body) {
   return json({ ok: true, deleted: postId });
 }
 
+/**
+ * [OWNER] moderation: remove one account and everything it left behind.
+ *
+ * Only a row that already carries is_owner = 1 may call this, the owner can
+ * never ban itself, and the [OWNER] account itself is never a target -- so the
+ * one privileged account cannot be deleted through this door.
+ */
+async function banUser(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isOwnerRow(me.row)) {
+    return fail("only an [OWNER] can ban a user", 403, "forbidden");
+  }
+
+  const targetId = Number(body.user_id ?? body.target_id);
+  if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
+  if (targetId === me.id) {
+    return fail("an [OWNER] cannot ban their own account", 403, "forbidden");
+  }
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id, username, is_owner FROM users WHERE id = ?", args: [targetId] },
+  ]);
+  const target = found.rows[0];
+  if (!target) return fail("no such user", 404);
+  if (isOwnerRow(target)) return fail("cannot ban the [OWNER] account", 403, "forbidden");
+
+  // posts first, then the friendship edges both ways, then the account: no
+  // orphan rows are left pointing at a user id that no longer exists
+  await runWrite(env, [
+    { sql: "DELETE FROM posts WHERE user_id = ?", args: [targetId] },
+    {
+      sql: "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+      args: [targetId, targetId],
+    },
+    { sql: "DELETE FROM users WHERE id = ?", args: [targetId] },
+  ]);
+
+  return json({ ok: true, banned: targetId });
+}
+
 // -------------------------------------------------------------------- routes
 
 export default {
@@ -604,12 +816,16 @@ export default {
     }
 
     const declared = Number(request.headers.get("content-length") || 0);
-    if (declared > MAX_BODY_BYTES) return fail("request body too large", 413);
+    if (declared > MAX_BODY_BYTES) {
+      return fail("request body too large", 413, "payload");
+    }
 
     let body;
     try {
       const raw = await request.text();
-      if (raw.length > MAX_BODY_BYTES) return fail("request body too large", 413);
+      if (encoder.encode(raw).length > MAX_BODY_BYTES) {
+        return fail("request body too large", 413, "payload");
+      }
       body = JSON.parse(raw || "{}");
     } catch (error) {
       return fail("invalid JSON body");
@@ -620,6 +836,12 @@ export default {
 
     const action = body.action;
     if (!ACTIONS.has(action)) return fail("unknown action", 404);
+
+    // throttled before any work: an attacker gets nowhere without the database
+    if (action === "login_or_register") {
+      const limited = rateLimit(`login:${clientIp(request)}`, LOGIN_LIMIT);
+      if (!limited.ok) return tooMany(limited, "sign-in attempts");
+    }
 
     try {
       await ensureSchema(env);
@@ -636,11 +858,16 @@ export default {
           return await toggleFriend(env, body);
         case "delete_post":
           return await deletePost(env, body);
+        case "ban_user":
+          return await banUser(env, body);
         default:
           return fail("unknown action", 404);
       }
     } catch (error) {
-      return fail(error?.message || "relay failed", 500);
+      // Turso's words describe our schema and our infrastructure, so they go
+      // to the log, never to the caller
+      console.error("enaid relay failure", error?.message || error);
+      return fail("relay is having trouble, try again", 500, "relay");
     }
   },
 };

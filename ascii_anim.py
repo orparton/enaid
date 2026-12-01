@@ -47,6 +47,63 @@ DENSITY_RAMP = "$@B%8&WM#*oahkbdpqwmZO0QLCJUYXzcvunxrjft/\\|()1{}[]?-_+~<>i!lI;:
 RESET = "\x1b[0m"
 SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+# --------------------------------------------------------------- sanitizing
+
+# Posted art is untrusted text that every viewer's terminal draws, so only SGR
+# (colour and style) may survive. An OSC title write, a cursor move, a screen
+# clear or a DCS payload is not decoration: it is an escape into the terminal
+# that is viewing it. Those sequences -- and every C0 control character except
+# tab and newline -- are removed before a frame is parsed, stored or drawn.
+_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC ... BEL or ST
+    r"|\x1b[P^_X][^\x1b]*(?:\x1b\\)?"  # DCS / PM / APC / SOS ... ST
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"  # CSI, which includes SGR
+    r"|\x1b[ -/]*[@-~]"  # two-byte escape (ESC c, ESC 7, ESC =)
+    r"|\x1b"  # a lone ESC
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # keeps \t and \n
+
+# One pass, because ESC is itself a control character: cleaning escapes first
+# and control characters second would strip the ESC out of the SGR sequences
+# the first pass deliberately kept.
+def _clean(text: str | None, *, keep_sgr: bool) -> str:
+    raw = text or ""
+    out: list[str] = []
+    index = 0
+    length = len(raw)
+    while index < length:
+        match = _ESCAPE_RE.match(raw, index)
+        if match is not None:
+            sequence = match.group()
+            if keep_sgr and SGR_RE.fullmatch(sequence):
+                out.append(sequence)
+            index = match.end()
+            continue
+        char = raw[index]
+        if not _CONTROL_RE.match(char):
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def sanitize_ansi(text: str | None) -> str:
+    """Keep SGR colour, drop every other escape and control character.
+
+    Use this for anything meant to carry colour -- ASCII art frames, ANSI
+    snippets -- so a post can style itself without being able to move the
+    cursor, clear the screen, retitle the window or read it back.
+    """
+    return _clean(text, keep_sgr=True)
+
+
+def sanitize_text(text: str | None) -> str:
+    """Plain text: no escape sequences at all, no control characters.
+
+    Newlines and tabs are kept so a bio or a snippet still reads as written;
+    the UI supplies every colour itself.
+    """
+    return _clean(text, keep_sgr=False)
+
 # phosphor palette: white-hot rim, green midtones, near-black recesses
 WHITE = "#ffffff"
 RIM = "#aaffaa"
@@ -614,7 +671,7 @@ def _split_frames(text: str) -> tuple[tuple[str, ...], ...]:
         if line.strip() == FRAME_SEPARATOR:
             frames.append([])
         else:
-            frames[-1].append(line)
+            frames[-1].append(sanitize_ansi(line))
 
     cleaned: list[tuple[str, ...]] = []
     for frame in frames:
@@ -876,6 +933,7 @@ def frames_from_window_array(text: str) -> tuple[tuple[str, ...], ...]:
                     rows.extend(entry.splitlines())
         if not rows:
             continue
+        rows = [sanitize_ansi(row) for row in rows]
         trimmed = _trim_frame(rows[:MAX_FRAME_ROWS])
         if trimmed:
             frames.append(trimmed)
@@ -951,6 +1009,23 @@ class AsciiAnimation:
     preset: str = ""
     speed: float = 1.0
     scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Sanitize on construction: the one door every frame comes through.
+
+        Stored specs, presets and the raw-avatar fallback all become an
+        AsciiAnimation before they reach a widget, so cleaning here means no
+        render path can be added later that forgets to.
+        """
+        if self.frames:
+            object.__setattr__(
+                self,
+                "frames",
+                tuple(
+                    tuple(sanitize_ansi(row) for row in frame)
+                    for frame in self.frames
+                ),
+            )
 
     @property
     def animated(self) -> bool:

@@ -14,7 +14,16 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Input, Static
 
-from db import HANDLE_RE, HANDLE_RULE, Database, EnaidError, configure, is_owner
+from ascii_anim import sanitize_ansi, sanitize_text
+from db import (
+    HANDLE_RE,
+    HANDLE_RULE,
+    PASSCODE_MIN,
+    Database,
+    EnaidError,
+    configure,
+    is_owner,
+)
 from widgets import (
     AMBER,
     BG,
@@ -127,7 +136,7 @@ class LoginScreen(Screen):
                 )
                 yield Static(Text("passcode", style=MUTED), classes="field-label")
                 yield Input(
-                    placeholder="4+ chars  (verifies, or becomes your passcode)",
+                    placeholder=f"{PASSCODE_MIN}+ chars  (verifies, or becomes your passcode)",
                     password=True,
                     max_length=128,
                     id="login-passcode",
@@ -164,13 +173,14 @@ class LoginScreen(Screen):
             seeds.append(f"\n  [!] {exc}", style=TEXT)
         for user in users:
             accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else TEXT
+            status = sanitize_text(user["status"])
             seeds.append("\n  ")
             seeds.append(
-                status_tag(user["status"]),
-                style=TEXT if user["status"] == "online" else MUTED,
+                status_tag(status),
+                style=TEXT if status == "online" else MUTED,
             )
-            seeds.append(f" @{user['username']}", style=accent)
-            seeds.append(f"  {user['status']}", style=MUTED)
+            seeds.append(f" @{sanitize_text(user['username'])}", style=accent)
+            seeds.append(f"  {status}", style=MUTED)
         self.query_one("#login-seeds", Static).update(seeds)
 
     def _error(self, message: str) -> None:
@@ -194,8 +204,8 @@ class LoginScreen(Screen):
             self._error(HANDLE_RULE)
             self.query_one("#login-handle", Input).focus()
             return
-        if len(passcode) < 4:
-            self._error("passcode must be at least 4 chars")
+        if len(passcode) < PASSCODE_MIN:
+            self._error(f"passcode must be at least {PASSCODE_MIN} chars")
             self.query_one("#login-passcode", Input).focus()
             return
 
@@ -550,8 +560,10 @@ class MainScreen(Screen):
         if post is None:
             self.flash("no post selected")
             return
-        self.app.copy_to_clipboard(post["code_snippet"])
-        lines = len(post["code_snippet"].splitlines())
+        # clipboard text is pasted into shells: keep SGR colour, lose escapes
+        code = sanitize_ansi(post["code_snippet"])
+        self.app.copy_to_clipboard(code)
+        lines = len(code.splitlines())
         self.flash(f"yanked @{post['username']} // {lines} lines -> clipboard")
 
     def action_quit_app(self) -> None:
@@ -561,7 +573,7 @@ class MainScreen(Screen):
 
     def flash(self, message: str) -> None:
         bar = self.query_one("#keybar", Static)
-        bar.update(Text(f">> {message}", style="reverse"))
+        bar.update(Text(f">> {sanitize_text(message)}", style="reverse"))
         if self._flash_timer is not None:
             self._flash_timer.stop()
         self._flash_timer = self.set_timer(2.5, self._restore_keybar)

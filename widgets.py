@@ -28,6 +28,8 @@ from ascii_anim import (
     normalize_spec,
     parse_animation,
     read_frames,
+    sanitize_ansi,
+    sanitize_text,
     spec_error,
 )
 
@@ -90,13 +92,13 @@ def status_tag(status: str) -> str:
 
 def display_bio(bio: str | None) -> str:
     """The bio as the UI shows it: the retired signup placeholder reads blank."""
-    text = (bio or "").strip()
+    text = sanitize_text(bio).strip()
     return "" if text == LEGACY_BIO else text
 
 
 def short_status(status: str, limit: int = PEER_STATUS_MAX) -> str:
     """Collapse a status to one line, elided if it exceeds the row budget."""
-    text = " ".join((status or "").split())
+    text = " ".join(sanitize_text(status).split())
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "\u2026"
@@ -119,7 +121,7 @@ RANDOM_LANGUAGE = "random"
 
 def post_tag(post: dict[str, Any]) -> str:
     """The bracketed tag in a feed header: [python], [ascii], or [random]."""
-    language = post["language"]
+    language = sanitize_text(post["language"])
     return "ascii" if language in ASCII_LANGUAGES else language
 
 
@@ -153,11 +155,12 @@ def make_editor(text: str = "", *, widget_id: str, line_numbers: bool = True) ->
 
 def code_syntax(code: str, language: str) -> Syntax:
     """Highlight a snippet, falling back to plain text for unknown lexers."""
-    source = code.rstrip("\n")
+    source = sanitize_text(code).rstrip("\n")
+    lexer = sanitize_text(language).strip().lower() or "text"
     try:
         return Syntax(
             source,
-            language or "text",
+            lexer,
             theme="ansi_dark",
             line_numbers=True,
             word_wrap=False,
@@ -291,11 +294,16 @@ def cached_frame(
 
 
 def _render_rows(lines: list[str]) -> Text:
-    """Turn rendered rows into one Text, decoding ANSI SGR per row."""
+    """Turn rendered rows into one Text, decoding ANSI SGR per row.
+
+    Rows arrive already sanitized (AsciiAnimation cleans on construction);
+    this is the second gate before anything is handed to the terminal.
+    """
     out = Text(no_wrap=True, overflow="crop")
     for index, line in enumerate(lines):
         if index:
             out.append("\n")
+        line = sanitize_ansi(line)
         if "\x1b[" in line:
             out.append_text(Text.from_ansi(line))
         else:
@@ -391,7 +399,9 @@ class ProfilePanel(VerticalScroll):
 
     def show(self, user: dict[str, Any], friend_count: int) -> None:
         accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else MUTED
-        title = Text(f"[ PROFILE // @{user['username']} ]")
+        handle = sanitize_text(user["username"])
+        status = sanitize_text(user["status"]) or "offline"
+        title = Text(f"[ PROFILE // @{handle} ]")
         title.append_text(owner_badge(user))
         self.border_title = title
         self.styles.border = ("solid", accent)
@@ -400,19 +410,19 @@ class ProfilePanel(VerticalScroll):
         art = self.query_one("#profile-art", AnimatedArtView)
         animation = parse_animation(user["ascii_avatar"])
         if animation is None:
-            # unknown placeholder: show the stored text untouched
-            rows = tuple(user["ascii_avatar"].splitlines())
+            # unknown placeholder: show the stored text, sanitized on build
+            rows = tuple((user["ascii_avatar"] or "").splitlines())
             animation = AsciiAnimation("flipbook", "static", frames=(rows,))
         self._animation = animation
         art.set_animation(animation, rows=self._art_rows(animation), accent=accent)
         self._sync_timer(animation)
 
         meta = Text()
-        meta.append(f"@{user['username']}", style=f"bold {accent}")
+        meta.append(f"@{handle}", style=f"bold {accent}")
         meta.append("\n")
-        online = user["status"] == "online"
-        meta.append(status_tag(user["status"]), style=TEXT if online else MUTED)
-        meta.append(f" {user['status']}", style=MUTED)
+        online = status == "online"
+        meta.append(status_tag(status), style=TEXT if online else MUTED)
+        meta.append(f" {status}", style=MUTED)
         meta.append("   ")
         meta.append("[=]", style=MUTED)
         meta.append(f" {friend_count} friends", style=TEXT)
@@ -504,7 +514,7 @@ class PeersPanel(VerticalScroll):
             online = peer["status"] == "online"
             line = Text()
             line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
-            line.append(f" @{peer['username']}", style=TEXT)
+            line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
             line.append_text(owner_badge(peer))
             status_text = short_status(peer["status"])
             if status_text:
@@ -535,7 +545,10 @@ class PostCard(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(self._header(), classes="post-head")
-        yield Static(Text("  " + self.post["caption"], style=TEXT), classes="post-caption")
+        yield Static(
+            Text("  " + sanitize_text(self.post["caption"]), style=TEXT),
+            classes="post-caption",
+        )
         if self.animation is not None:
             yield AnimatedArtView(
                 self.animation,
@@ -546,7 +559,8 @@ class PostCard(Vertical):
         elif self.plain:
             # random: no lexer, no line numbers, no language tag
             yield Static(
-                Text(self.post["code_snippet"], style=TEXT), classes="post-code"
+                Text(sanitize_text(self.post["code_snippet"]), style=TEXT),
+                classes="post-code",
             )
         else:
             yield Static(self._code(), classes="post-code")
@@ -578,9 +592,12 @@ class PostCard(Vertical):
     def _header(self) -> Text:
         header = Text()
         header.append("> " if self.selected else "  ", style=AMBER)
-        header.append(f"@{self.post['username']}", style=f"bold {self.post['accent_color']}")
+        header.append(
+            f"@{sanitize_text(self.post['username'])}",
+            style=f"bold {self.post['accent_color']}",
+        )
         header.append_text(owner_badge({"is_owner": self.post.get("author_owner", 0)}))
-        header.append(f"  {self.post['created_at'][:16]}", style=MUTED)
+        header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
         return header
 
@@ -745,9 +762,9 @@ class ConfirmDeleteModal(ModalScreen[bool]):
         with Vertical(id="confirm-delete", classes="modal"):
             yield Static(Text("delete this post?", style=MUTED), classes="field-label")
             body = Text()
-            body.append(f"@{self.post['username']}", style=f"bold {TEXT}")
-            body.append(f"  {self.post['created_at'][:16]}\n", style=MUTED)
-            body.append("  " + self.post["caption"], style=TEXT)
+            body.append(f"@{sanitize_text(self.post['username'])}", style=f"bold {TEXT}")
+            body.append(f"  {sanitize_text(self.post['created_at'])[:16]}\n", style=MUTED)
+            body.append("  " + sanitize_text(self.post["caption"]), style=TEXT)
             yield Static(body, id="confirm-body")
             yield Static(
                 Text("y / enter: delete    n / esc: keep", style=MUTED),
@@ -853,8 +870,8 @@ class NewPostModal(ModalScreen[dict[str, Any] | None]):
         self._notice(f"loaded {len(frames)} frames {event.value.strip()}")
 
     def action_publish(self) -> None:
-        caption = self.query_one("#post-caption", Input).value.strip()
-        body = self.query_one("#post-code", TextArea).text.strip("\n")
+        caption = sanitize_text(self.query_one("#post-caption", Input).value).strip()
+        body = sanitize_ansi(self.query_one("#post-code", TextArea).text).strip("\n")
         kind = self.query_one("#post-type", ChoiceRow).value
 
         if not caption:
@@ -977,10 +994,10 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         self._notice(f"loaded {len(frames)} frames {event.value.strip()}")
 
     def action_save(self) -> None:
-        status = self.query_one("#edit-status", Input).value.strip() or "offline"
-        accent = self.query_one("#edit-accent", Input).value.strip()
-        bio = self.query_one("#edit-bio", Input).value.strip()
-        avatar = self.query_one("#edit-avatar", TextArea).text.strip("\n")
+        status = sanitize_text(self.query_one("#edit-status", Input).value).strip() or "offline"
+        accent = sanitize_text(self.query_one("#edit-accent", Input).value).strip()
+        bio = sanitize_text(self.query_one("#edit-bio", Input).value).strip()
+        avatar = sanitize_ansi(self.query_one("#edit-avatar", TextArea).text).strip("\n")
         preset = self.query_one("#edit-preset", ChoiceRow).value
 
         if not HEX_RE.match(accent):

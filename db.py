@@ -41,7 +41,7 @@ HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,16}$")
 HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -"
 ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 STATUSES = ("online", "away", "offline")
-PASSCODE_MIN = 4
+PASSCODE_MIN = 6
 PASSCODE_MAX = 128
 FEED_LIMIT = 60
 
@@ -427,6 +427,32 @@ class SQLiteBackend:
             raise EnaidError(
                 "that post is gone, or only its author or an [OWNER] can delete it"
             )
+
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        """[OWNER] moderation: drop one account and everything it wrote."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [OWNER] can ban a user")
+        if int(actor_id) == int(user_id):
+            raise EnaidError("an [OWNER] cannot ban their own account")
+
+        target = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError("cannot ban the [OWNER] account")
+
+        with self.conn:
+            self.conn.execute("DELETE FROM posts WHERE user_id = ?", (int(user_id),))
+            self.conn.execute(
+                "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
 
     # ------------------------------------------------------------- friendships
 
@@ -876,6 +902,31 @@ class TursoBackend(StateBackend):
             )
         await self.refresh()
 
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        """[OWNER] moderation: drop one account and everything it wrote."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [OWNER] can ban a user")
+        if int(actor_id) == int(user_id):
+            raise EnaidError("an [OWNER] cannot ban their own account")
+        target = await self.get_user_by_id(user_id)
+        if target is None:
+            raise EnaidError("no such user")
+        if is_owner(target):
+            raise EnaidError("cannot ban the [OWNER] account")
+
+        await self._write(
+            [
+                ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
+                (
+                    "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                    (int(user_id), int(user_id)),
+                ),
+                ("DELETE FROM users WHERE id = ?", (int(user_id),)),
+            ]
+        )
+        await self.refresh()
+
     # ------------------------------------------------------------- friendships
 
     async def _accept_friend(self, me_id: int, other_id: int) -> None:
@@ -1039,6 +1090,12 @@ class RelayBackend(StateBackend):
         await self._call("delete_post", post_id=int(post_id))
         await self.refresh()
 
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        """The worker re-checks is_owner against the signed token."""
+        self._require_self(actor_id)
+        await self._call("ban_user", user_id=int(user_id))
+        await self.refresh()
+
     async def _accept_friend(self, me_id: int, other_id: int) -> None:
         self._require_self(me_id)
         await self._call("toggle_friend", target_id=int(other_id))
@@ -1113,6 +1170,9 @@ class Database:
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
         await self.backend.delete_post(user_id, post_id)
+
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        await self.backend.ban_user(actor_id, user_id)
 
     # friendships
     async def friend_count(self, user_id: int) -> int:
