@@ -333,3 +333,8 @@ relay/         Cloudflare Worker + wrangler config
 - Deleting `enaid.db` resets the offline seed data only.
 - A GitHub account is never claimable with a passcode: its row stores a hash
   of a random string nobody knows, so only GitHub opens it again.
+
+## Privacy
+
+What `enaid` stores, which providers run it, and how to delete your data:
+[PRIVACY.md](PRIVACY.md).

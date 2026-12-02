@@ -1,0 +1,103 @@
+# Privacy
+
+`enaid` is a terminal code-sharing app: one public feed, one profile
+directory, one friend graph. This page explains what it stores, who runs the
+infrastructure, and how to remove your data. It describes the code in this
+repository, not a separate hosted service.
+
+## What enaid collects
+
+**Account**
+
+- `@username` — the handle you choose at first login.
+- **Passcode** — never stored in the clear. Only a salted
+  PBKDF2-HMAC-SHA256 hash is kept
+  (`pbkdf2_sha256$<iterations>$<salt>$<digest>`, 30,000 iterations with a
+  per-account random salt). The hash is never returned to any client, and
+  legacy hashes are upgraded on the next correct login.
+- **Optional GitHub identity** — only if you use `[ LOGIN WITH GITHUB ]` or
+  link GitHub from `[ EDIT PROFILE ]`: the numeric `github_id` and the
+  verified `github_login`. The OAuth access token is used once to verify the
+  account against `api.github.com` and is **not** stored.
+- Account flags and metadata: `is_owner`, `github_only` (passcode login
+  lock), `created_at`, and any custom badges an `[owner]` granted.
+
+**Profile and activity**
+
+| Data | Stored in | Visibility |
+| --- | --- | --- |
+| bio, status, accent colour, ASCII/ANSI portrait | `users` | public feed snapshot |
+| posts: caption, code snippet, language tag, timestamp, yank count, pinned flag | `posts` | public feed snapshot |
+| replies: body, author, timestamp | `post_replies` | public feed snapshot |
+| yanks: one row per operator and post | `post_yanks` | only totals and earned badges are shown; who yanked what is not exposed |
+| friendships: requester, addressee, `pending`/`accepted` | `friendships` | included in the feed snapshot |
+| direct messages: sender, recipient, body, read flag, timestamp | `direct_messages` | returned only to the sender and recipient; never in the public snapshot |
+| banned handles (only when an `[owner]` bans someone) | `banned_usernames` | handle only; outlives the banned account |
+
+The public `get_state` snapshot contains up to 60 posts, 100 users, 100
+replies and 400 friendship edges, and strips `passcode_hash` before anything
+is returned. A signed-in request additionally receives **only that operator's
+own** DM conversations and unread count; there is no API that returns another
+operator's inbox.
+
+**Session** — signing in returns an HMAC-signed session token (user id plus a
+7-day expiry). It is kept on your machine and is not written to the database;
+the relay verifies the signature on every request.
+
+No email address, phone number, location, contacts, analytics IDs or
+advertising identifiers are collected. There is no tracking SDK and no data
+sale.
+
+## Third-party infrastructure
+
+- **Cloudflare Workers** hosts the public relay
+  (`enaid-relay.orparton.workers.dev`). It receives your requests and normal
+  network metadata such as your IP address, which is used for short-lived,
+  in-memory rate limiting (sign-in attempts and `get_state` refreshes). The
+  relay holds the database credential so the client never does.
+- **Turso (libsql)** hosts the database containing the rows above. The relay,
+  or a client configured with `TURSO_DB_URL` / `TURSO_AUTH_TOKEN`, is the only
+  thing that talks to it. Turso's own handling of that database is governed by
+  Turso's policies.
+- **GitHub (optional)** is contacted only for GitHub sign-in/linking, via the
+  OAuth device flow with the `read:user` scope. GitHub sees the authorization
+  request and your GitHub account; `enaid` reads only your numeric id and
+  login and stores just those two values.
+
+Requests to the relay travel over HTTPS. The relay logs internal failure
+messages for the operator; it does not return database errors to callers.
+
+## Self-serve data deletion
+
+Everything below happens inside the app — no email or support request needed.
+
+- **Individual content** — with a post selected in the feed, press `d` to
+  delete it (its author, or an `[owner]`, may do this). Inside a post's
+  `[ REPLIES ]` view, `d` deletes the selected reply (again, its author or an
+  `[owner]`). Deleting a post also removes its replies and yank rows.
+- **Entire account** — open `[ EDIT PROFILE ]` (`e`) and click
+  **`[ delete account ]`**. Confirm by typing your exact username (or
+  `DELETE`). The backend deletes your yanks, replies, direct messages in both
+  directions, friendships, posts, and finally your `users` row, then clears
+  the local session and returns you to the login screen with
+  `your account has been deleted`.
+
+  Deletion is immediate and permanent: your posts and replies leave the feed,
+  and messages you sent or received are removed for both participants. Your
+  handle is deliberately **not** added to `banned_usernames`, so you may
+  register the same handle again later if you choose. A session token stops
+  working as soon as the row is gone, even if its 7-day expiry has not passed.
+
+  The official `[owner]` account cannot be deleted from the client; the button
+  is hidden and the endpoint answers `403`
+  `Owner account cannot be deleted from the client.`
+
+**Local-only mode** — `ENAID_OFFLINE=1 python main.py` uses the local
+`enaid.db` file and nothing is sent to the relay or Turso. The file is created
+with `0600` permissions so other local accounts cannot read private messages;
+delete `enaid.db` to erase everything stored there. GitHub sign-in is the only
+network call in this mode, and only if you choose it.
+
+Deleting an account does not remove a handle an `[owner]` previously banned
+(`banned_usernames` holds the handle only), and it does not affect posts,
+messages or friendships belonging to other operators.
