@@ -115,6 +115,7 @@ GITHUB_LOCK_ERROR = (
 # curated BurntRouter/filtered-word-lists tier on top, and talking to the
 # database directly uses the operator's own terms here.
 BANNED_USERNAME_ERROR = "This username has been permanently banned."
+OWNER_DELETE_ERROR = "Owner account cannot be deleted from the client."
 BLOCKED_CONTENT_ERROR = "Submission blocked by content filter."
 BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS"
 _LEET_TABLE = str.maketrans(
@@ -1421,6 +1422,47 @@ class SQLiteBackend:
                 "UPDATE users SET status = ? WHERE id = ?", (status, user_id)
             )
 
+    async def delete_account(self, user_id: int) -> None:
+        """Self-serve deletion: one account and everything it left behind.
+
+        The [owner] row is never deleted through this door, and the handle is
+        deliberately left out of ``banned_usernames``: a deleted operator may
+        register again later.
+        """
+        target = self.conn.execute(
+            "SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError(OWNER_DELETE_ERROR)
+
+        with self.conn:
+            self.conn.execute(
+                """DELETE FROM post_yanks
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                """DELETE FROM post_replies
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                "DELETE FROM direct_messages WHERE sender_id = ? OR recipient_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                "DELETE FROM posts WHERE user_id = ?", (int(user_id),)
+            )
+            self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
+
     # ------------------------------------------------------------------ posts
 
     def _replies_by_post(self) -> dict[int, list[dict[str, Any]]]:
@@ -2037,6 +2079,9 @@ class StateBackend:
     async def mark_dms_read(self, user_id: int) -> int:
         raise NotImplementedError
 
+    async def delete_account(self, user_id: int) -> None:
+        raise NotImplementedError
+
     async def banned_usernames(self, actor_id: int) -> list[str]:
         raise NotImplementedError
 
@@ -2572,6 +2617,43 @@ class TursoBackend(StateBackend):
         )
         await self.refresh()
 
+    async def delete_account(self, user_id: int) -> None:
+        """Self-serve deletion: one account and everything it left behind."""
+        target = await self.get_user_by_id(int(user_id))
+        if target is None:
+            raise EnaidError("no such user")
+        if is_owner(target):
+            raise EnaidError(OWNER_DELETE_ERROR)
+
+        await self._write(
+            [
+                (
+                    """DELETE FROM post_yanks
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM post_replies
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM direct_messages
+                       WHERE sender_id = ? OR recipient_id = ?""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                    (int(user_id), int(user_id)),
+                ),
+                ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
+                ("DELETE FROM users WHERE id = ?", (int(user_id),)),
+            ]
+        )
+        await self.refresh()
+
     # ------------------------------------------------------------------ posts
 
     async def add_post(
@@ -3039,6 +3121,24 @@ class RelayBackend(StateBackend):
         await self._call("update_profile", status=status)
         await self.refresh()
 
+    async def delete_account(self, user_id: int) -> None:
+        """The worker deletes the token owner's row, then this session ends.
+
+        No user_id or username is sent: the relay derives the target strictly
+        from the verified session token.
+        """
+        self._require_self(user_id)
+        await self._call("delete_account")
+        self._token = None
+        self._me_id = None
+        self._users = {}
+        self._posts = []
+        self._links = {}
+        self._replies = {}
+        self._dms = []
+        self._unread = None
+        self._loaded = False
+
     async def delete_post(self, user_id: int, post_id: int) -> None:
         """The worker re-checks author-or-[owner] against the signed token."""
         self._require_self(user_id)
@@ -3210,6 +3310,9 @@ class Database:
 
     async def set_status(self, user_id: int, status: str) -> None:
         await self.backend.set_status(user_id, status)
+
+    async def delete_account(self, user_id: int) -> None:
+        await self.backend.delete_account(user_id)
 
     # posts
     async def list_posts(self) -> list[dict[str, Any]]:

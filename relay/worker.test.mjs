@@ -10,6 +10,7 @@ import worker, {
   computeBadges,
   createPost,
   createReply,
+  deleteAccount,
   deletePost,
   deleteReply,
   getState,
@@ -903,6 +904,97 @@ test("ban_user records the lowercase handle before deleting the account", async 
     );
   } finally {
     stub.restore();
+  }
+});
+
+// -------------------------------------------------------------- deleting
+
+test("delete_account erases only the token owner and never bans the handle", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 7, username: "hexwitch", is_owner: 0 })],
+      };
+    }
+    if (sql.startsWith("DELETE")) return { write: true };
+    return null;
+  });
+  try {
+    const response = await deleteAccount(LINK_ENV, {
+      token: sessionToken(7),
+      // a hostile client naming another row must be ignored
+      user_id: 1,
+      username: "orparton",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.deleted, 7);
+
+    assert.equal(
+      stub.writes.some((write) => write.sql.includes("banned_usernames")),
+      false,
+      "a deleted handle stays free to register again",
+    );
+    assert.deepEqual(
+      stub.writes.map((write) => write.sql.match(/^DELETE FROM (\w+)/)[1]),
+      [
+        "post_yanks",
+        "post_replies",
+        "direct_messages",
+        "friendships",
+        "posts",
+        "users",
+      ],
+    );
+    for (const write of stub.writes) {
+      assert.ok(write.args.length > 0);
+      assert.ok(
+        write.args.every((value) => Number(value) === 7),
+        `${write.sql} -> ${JSON.stringify(write.args)}`,
+      );
+    }
+  } finally {
+    stub.restore();
+  }
+});
+
+test("delete_account refuses the [owner] account", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 1, username: "orparton", is_owner: 1 })],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await deleteAccount(LINK_ENV, { token: sessionToken(1) });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "Owner account cannot be deleted from the client.");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("delete_account rejects a missing session before any delete", async () => {
+  const previous = globalThis.fetch;
+  let touched = false;
+  globalThis.fetch = async () => {
+    touched = true;
+    throw new Error("should not reach the network");
+  };
+  try {
+    const response = await deleteAccount(LINK_ENV, { token: "forged" });
+    const data = await response.json();
+    assert.equal(response.status, 401);
+    assert.equal(data.code, "auth");
+    assert.equal(touched, false);
+  } finally {
+    globalThis.fetch = previous;
   }
 });
 

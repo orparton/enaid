@@ -21,6 +21,7 @@
  *   get_state         [token]                       -> {users, posts, friendships}
  *   create_post       {token, caption, code_snippet, language}
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
+ *   delete_account    {token}                       only the signed-in, non-[owner] row
  *   toggle_friend     {token, target_id}
  *   yank_post         {token, post_id}              -> {yanks}, once per user
  *   delete_post       {token, post_id}              author or [owner] only
@@ -44,6 +45,7 @@ const ACTIONS = new Set([
   "get_state",
   "create_post",
   "update_profile",
+  "delete_account",
   "toggle_friend",
   "yank_post",
   "pin_post",
@@ -2144,6 +2146,50 @@ async function markDmsRead(env, body) {
   return json({ ok: true, marked: result.affected });
 }
 
+/**
+ * Self-serve account deletion: only ever the signed-in operator's own row.
+ *
+ * The session token is the identity, so a client-supplied user_id or username
+ * is ignored. The [owner] account cannot leave through this door, and the
+ * handle is not added to banned_usernames: it may register again later.
+ */
+async function deleteAccount(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (isOwnerRow(me.row)) {
+    return fail("Owner account cannot be deleted from the client.", 403, "forbidden");
+  }
+
+  // yanks and replies first, then messages and friendship edges, then the
+  // posts, and finally the row: nothing is left pointing at a deleted id
+  await runWrite(env, [
+    {
+      sql: `DELETE FROM post_yanks
+            WHERE user_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
+      args: [me.id, me.id],
+    },
+    {
+      sql: `DELETE FROM post_replies
+            WHERE user_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
+      args: [me.id, me.id],
+    },
+    {
+      sql: "DELETE FROM direct_messages WHERE sender_id = ? OR recipient_id = ?",
+      args: [me.id, me.id],
+    },
+    {
+      sql: "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+      args: [me.id, me.id],
+    },
+    { sql: "DELETE FROM posts WHERE user_id = ?", args: [me.id] },
+    { sql: "DELETE FROM users WHERE id = ?", args: [me.id] },
+  ]);
+
+  return json({ ok: true, deleted: me.id });
+}
+
 // -------------------------------------------------------------------- routes
 
 export default {
@@ -2201,6 +2247,8 @@ export default {
           return await createPost(env, body);
         case "update_profile":
           return await updateProfile(env, body);
+        case "delete_account":
+          return await deleteAccount(env, body);
         case "toggle_friend":
           return await toggleFriend(env, body);
         case "yank_post":
@@ -2242,6 +2290,7 @@ export {
   computeBadges,
   createPost,
   createReply,
+  deleteAccount,
   deletePost,
   deleteReply,
   dmConversations,

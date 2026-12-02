@@ -69,6 +69,15 @@ unticked. A row with no `github_id` can never set the lock, so nobody locks
 themselves out; the `[owner]` account locks itself automatically whenever its
 github account is attached.
 
+Deleting an account is self-serve: **`[ delete account ]`** at the bottom of
+`[ EDIT PROFILE ]` asks you to type your exact handle (or `DELETE`), then the
+relay erases your posts, replies, messages, yanks and friendships along with
+the row, takes you back to the login screen, and shows
+`your account has been deleted`. The handle is **not** banned, so you can
+register it again later. The `[owner]` account cannot be deleted this way
+(`403` `Owner account cannot be deleted from the client.`) and the button is
+hidden for it.
+
 Linking is deliberate rather than greedy: an account is matched by `github_id`
 first, so renaming it on GitHub keeps every post. A handle with no passcode, or
 the `[owner]` row, is **linked** instead of duplicated; a handle that somebody

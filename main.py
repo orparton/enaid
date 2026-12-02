@@ -183,9 +183,10 @@ class LoginScreen(Screen):
         Binding("ctrl+g", "github_login", "github", show=False),
     ]
 
-    def __init__(self) -> None:
+    def __init__(self, notice: str = "") -> None:
         super().__init__()
         self._busy = False
+        self.notice = notice
 
     def compose(self) -> ComposeResult:
         with Vertical(id="login-wrap"):
@@ -235,6 +236,10 @@ class LoginScreen(Screen):
             tag.append("\n[!] ", style=TEXT)
             tag.append(self.app.startup_error, style=MUTED)
         self.query_one("#login-tag", Static).update(tag)
+        if self.notice:
+            self.query_one("#login-error", Static).update(
+                Text(f"[+] {self.notice}", style=MUTED)
+            )
 
         self.query_one("#login-handle", Input).focus()
         await self._show_operators()
@@ -722,7 +727,11 @@ class MainScreen(Screen):
         user = await self.app.db.get_user_by_id(self.app.operator["id"])
         if user is not None:
             self.app.push_screen(
-                EditProfileModal(user, on_linked=self._github_linked),
+                EditProfileModal(
+                    user,
+                    on_linked=self._github_linked,
+                    on_delete=self._delete_account,
+                ),
                 self._after_edit_profile,
             )
 
@@ -730,6 +739,25 @@ class MainScreen(Screen):
         if not result:
             return
         self.run_worker(self._save_profile(result), group="profile")
+
+    def _delete_account(self) -> None:
+        """The [ EDIT PROFILE ] card confirmed: erase this operator for good."""
+        self.run_worker(self._purge_account(), group="profile")
+
+    async def _purge_account(self) -> None:
+        try:
+            await self.app.db.delete_account(self.app.operator["id"])
+        except (EnaidError, sqlite3.Error) as exc:
+            self.flash(f"account not deleted: {exc}")
+            return
+
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+            self._sync_timer = None
+        self.app.set_operator({})
+        self.app.switch_screen(
+            LoginScreen(notice="your account has been deleted")
+        )
 
     def _github_linked(self, user: dict[str, Any]) -> None:
         """A link completed under the modal: rebuild so [gh] shows at once."""

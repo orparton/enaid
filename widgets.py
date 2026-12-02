@@ -53,6 +53,7 @@ SURFACE = "#141414"
 TEXT = "#d4d4d4"
 MUTED = "#4a4a4a"
 AMBER = "#ffb000"
+DANGER = "#ff5f5f"
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 # Every badge has its own hue, so a feed of tiered operators reads at a glance.
@@ -696,12 +697,20 @@ class ActionLabel(Static, can_focus=True):
             """Lets `@on(ActionLabel.Pressed, "#login-github")` match by id."""
             return self._control
 
-    def __init__(self, label: str, *, widget_id: str, classes: str = "") -> None:
+    def __init__(
+        self,
+        label: str,
+        *,
+        widget_id: str,
+        classes: str = "",
+        render_style: str = TEXT,
+    ) -> None:
         super().__init__("", id=widget_id, classes=classes)
         self.label = label
+        self.render_style = render_style
 
     def render(self) -> Text:
-        return Text(f" {self.label} ", style=f"bold {TEXT}")
+        return Text(f" {self.label} ", style=f"bold {self.render_style}")
 
     def action_press(self) -> None:
         self.post_message(self.Pressed(self))
@@ -1311,6 +1320,60 @@ class GitHubLoginModal(ModalScreen[str | None]):
     def action_cancel(self) -> None:
         self.workers.cancel_group(self, "github")
         self.dismiss(None)
+
+
+class DeleteAccountModal(ModalScreen[bool]):
+    """Self-serve erasure needs the exact handle (or DELETE) typed out."""
+
+    BINDINGS = [Binding("escape", "cancel", "cancel", show=False)]
+
+    def __init__(self, username: str) -> None:
+        super().__init__()
+        self.username = sanitize_text(username)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="delete-account", classes="modal"):
+            yield Static(
+                Text("this cannot be undone", style=f"bold {DANGER}"),
+                classes="field-label",
+            )
+            yield Static(
+                Text(
+                    f"deletes @{self.username} and every post, reply, message "
+                    "and friendship.",
+                    style=MUTED,
+                ),
+                id="delete-account-body",
+            )
+            yield Input(
+                placeholder=f"type {self.username} or DELETE",
+                max_length=16,
+                id="delete-confirm",
+                classes="compact-input",
+            )
+            yield Static(
+                Text("enter: delete   esc: keep", style=MUTED),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#delete-account", Vertical)
+        box.border_title = Text("[ DELETE ACCOUNT ]")
+        box.styles.border_title_color = DANGER
+        self.query_one("#delete-confirm", Input).focus()
+
+    @on(Input.Submitted, "#delete-confirm")
+    def confirm_typed(self, event: Input.Submitted) -> None:
+        typed = sanitize_text(event.value).strip().lstrip("@")
+        if typed == "DELETE" or typed.casefold() == self.username.casefold():
+            self.dismiss(True)
+            return
+        self.query_one(".modal-hint", Static).update(
+            Text("[!] type your exact username or DELETE", style=TEXT)
+        )
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
 
 class ConfirmDeleteModal(ModalScreen[bool]):
@@ -2210,10 +2273,12 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         self,
         user: dict[str, Any],
         on_linked: Callable[[dict[str, Any]], None] | None = None,
+        on_delete: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.user = user
         self.on_linked = on_linked
+        self.on_delete = on_delete
         self._github_only = int(user.get("github_only") or 0) == 1
         parsed = parse_animation(user["ascii_avatar"])
         self.preset = (
@@ -2291,6 +2356,29 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                 Text("ctrl+s: save   esc: cancel   enter in frames: load"),
                 classes="modal-hint",
             )
+            if not is_owner(self.user):
+                yield ActionLabel(
+                    "[ delete account ]",
+                    widget_id="edit-delete",
+                    classes="danger-button",
+                    render_style=DANGER,
+                )
+
+    @on(ActionLabel.Pressed, "#edit-delete")
+    def delete_button_pressed(self, event: ActionLabel.Pressed) -> None:
+        """Typing the handle is the second key before anything is erased."""
+        event.stop()
+        self.app.push_screen(
+            DeleteAccountModal(str(self.user.get("username") or "")),
+            self._after_delete_confirm,
+        )
+
+    def _after_delete_confirm(self, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
+        if self.on_delete is not None:
+            self.on_delete()
+        self.dismiss(None)
 
     def on_mount(self) -> None:
         self.query_one("#edit-profile", VerticalScroll).border_title = Text(

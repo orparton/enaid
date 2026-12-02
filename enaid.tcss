@@ -409,6 +409,20 @@ TextArea:focus {
     width: 64;
 }
 
+#delete-account {
+    width: 72;
+}
+
+#delete-account-body {
+    width: 1fr;
+    height: auto;
+    color: #d4d4d4;
+}
+
+#edit-delete {
+    margin-top: 1;
+}
+
 #badges-modal {
     width: 72;
 }
