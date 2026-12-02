@@ -14,7 +14,7 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.screen import ModalScreen
@@ -25,10 +25,13 @@ from db import (
     BADGE_ORDER,
     BADGE_PRIORITY,
     GITHUB_VERIFY_URL,
+    MAX_DM,
+    MAX_REPLY,
     EnaidError,
     badge_progress,
     github_device_start,
     github_device_wait,
+    is_owner,
 )
 
 from ascii_anim import (
@@ -265,6 +268,18 @@ def yank_badge(post: dict[str, Any]) -> str:
     except (TypeError, ValueError):
         count = 0
     return f"[yanks: {max(0, count)}]"
+
+
+def reply_badge(post: dict[str, Any]) -> str:
+    """[replies: N] in a feed header, from the count or the attached list."""
+    try:
+        count = int(post.get("reply_count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if not count:
+        replies = post.get("replies")
+        count = len(replies) if isinstance(replies, list) else 0
+    return f"[replies: {max(0, count)}]"
 
 
 # The feed's filter tabs, in the order `tab` cycles through them.
@@ -1029,6 +1044,7 @@ class PostCard(Vertical):
             header.append("  [pinned]", style=f"bold {AMBER}")
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
         header.append(f"  {yank_badge(self.post)}", style=MUTED)
+        header.append(f"  {reply_badge(self.post)}", style=MUTED)
         header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)
         return header
 
@@ -1357,6 +1373,699 @@ class BadgesModal(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+DM_POLL_SECONDS = 5
+
+
+def reply_body(reply: dict[str, Any], selected: bool = False) -> Text:
+    """One comment row: cursor, author, timestamp, then the body."""
+    line = Text()
+    line.append("> " if selected else "  ", style=AMBER)
+    line.append(
+        f"@{sanitize_text(reply.get('username') or 'unknown')}",
+        style=f"bold {TEXT}",
+    )
+    line.append(
+        f"  {sanitize_text(str(reply.get('created_at') or ''))[:16]}", style=MUTED
+    )
+    line.append("\n  ")
+    line.append(sanitize_text(str(reply.get("body") or "")), style=TEXT)
+    return line
+
+
+class ReplyRow(Static):
+    """One clickable comment inside [ REPLIES ]."""
+
+    def __init__(self, reply: dict[str, Any], selected: bool = False) -> None:
+        super().__init__(reply_body(reply, selected), classes="reply-row")
+        self.reply = reply
+        self.selected = selected
+        self.set_class(selected, "selected")
+
+    def set_selected(self, selected: bool) -> None:
+        if selected == self.selected:
+            return
+        self.selected = selected
+        self.set_class(selected, "selected")
+        self.update(reply_body(self.reply, selected))
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        panel = self.parent
+        if isinstance(panel, ReplyList):
+            panel.activate(self.reply)
+
+
+class ReplyList(VerticalScroll):
+    """Scrollable comments with a single cursor; `d` deletes the selection."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "down", show=False),
+        Binding("down", "cursor_down", "down", show=False),
+        Binding("k", "cursor_up", "up", show=False),
+        Binding("up", "cursor_up", "up", show=False),
+        Binding("d", "delete_reply", "delete", show=False),
+    ]
+
+    class DeleteRequested(Message):
+        def __init__(self, reply: dict[str, Any]) -> None:
+            super().__init__()
+            self.reply = reply
+
+    def __init__(self) -> None:
+        super().__init__(id="replies-list")
+        self._replies: list[dict[str, Any]] = []
+        self._rows: list[ReplyRow] = []
+        self._index = 0
+
+    async def set_replies(self, replies: list[dict[str, Any]]) -> None:
+        self._replies = list(replies)
+        await self.remove_children()
+        self._rows = []
+        if not self._replies:
+            self._index = 0
+            await self.mount(
+                Static(
+                    Text("no replies yet. be the first.", style=MUTED),
+                    classes="reply-row",
+                )
+            )
+            return
+        self._index = max(0, min(self._index, len(self._replies) - 1))
+        self._rows = [
+            ReplyRow(reply, index == self._index)
+            for index, reply in enumerate(self._replies)
+        ]
+        await self.mount_all(self._rows)
+
+    def current_reply(self) -> dict[str, Any] | None:
+        if 0 <= self._index < len(self._replies):
+            return self._replies[self._index]
+        return None
+
+    def select(self, index: int) -> None:
+        if not self._replies:
+            return
+        index = max(0, min(len(self._replies) - 1, int(index)))
+        self._index = index
+        for row_index, row in enumerate(self._rows):
+            row.set_selected(row_index == index)
+        if self._rows:
+            self._rows[index].scroll_visible(animate=False)
+
+    def activate(self, reply: dict[str, Any]) -> None:
+        for index, candidate in enumerate(self._replies):
+            if int(candidate.get("id") or 0) == int(reply.get("id") or 0):
+                self.select(index)
+                break
+        self.focus()
+
+    def action_cursor_down(self) -> None:
+        self.select(self._index + 1)
+
+    def action_cursor_up(self) -> None:
+        self.select(self._index - 1)
+
+    def action_delete_reply(self) -> None:
+        reply = self.current_reply()
+        if reply is not None:
+            self.post_message(self.DeleteRequested(reply))
+
+
+class RepliesModal(ModalScreen[bool]):
+    """`[ REPLIES ]`: read a post's comments, post one, delete your own."""
+
+    BINDINGS = [Binding("escape", "close", "close", show=False)]
+
+    def __init__(self, post: dict[str, Any], me: dict[str, Any]) -> None:
+        super().__init__()
+        self.post = dict(post)
+        self.me = dict(me)
+        self.changed = False
+
+    @property
+    def _me_id(self) -> int:
+        return int(self.me.get("id") or 0)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="replies-modal", classes="modal"):
+            yield Static(self._heading(), id="replies-head")
+            yield ReplyList()
+            yield Input(
+                placeholder=f"reply to @{sanitize_text(self.post.get('username') or '')}"
+                f"  (max {MAX_REPLY})",
+                max_length=MAX_REPLY,
+                id="reply-body",
+                classes="compact-input",
+            )
+            yield Static(
+                Text(
+                    "enter: reply   tab: browse   d: delete selected   esc: close",
+                    style=MUTED,
+                ),
+                classes="modal-hint",
+            )
+
+    def _heading(self) -> Text:
+        head = Text()
+        head.append(
+            f"@{sanitize_text(self.post.get('username') or '')}",
+            style=f"bold {TEXT}",
+        )
+        head.append(
+            f"  {sanitize_text(str(self.post.get('created_at') or ''))[:16]}",
+            style=MUTED,
+        )
+        head.append("\n  ")
+        head.append(sanitize_text(str(self.post.get("caption") or "")), style=TEXT)
+        return head
+
+    def on_mount(self) -> None:
+        box = self.query_one("#replies-modal", Vertical)
+        box.border_title = Text("[ REPLIES ]")
+        box.styles.border_title_color = AMBER
+        self.run_worker(self._load(), group="replies")
+
+    async def _load(self) -> None:
+        try:
+            replies = await self.app.db.list_replies(self.post["id"])
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        if not self.is_mounted:
+            return
+        await self.query_one(ReplyList).set_replies(replies)
+        self.query_one("#reply-body", Input).focus()
+
+    def _note(self, message: str, ok: bool = False) -> None:
+        marker = "[+]" if ok else "[!]"
+        try:
+            self.query_one(".modal-hint", Static).update(
+                Text(f"{marker} {sanitize_text(message)}", style=TEXT)
+            )
+        except NoMatches:
+            pass
+
+    @on(Input.Submitted, "#reply-body")
+    async def submit_reply(self, event: Input.Submitted) -> None:
+        event.stop()
+        body = event.value
+        try:
+            await self.app.db.create_reply(self._me_id, self.post["id"], body)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self.query_one("#reply-body", Input).value = ""
+        await self._load()
+        self._note("reply posted", ok=True)
+
+    @on(ReplyList.DeleteRequested)
+    async def delete_reply(self, event: ReplyList.DeleteRequested) -> None:
+        event.stop()
+        try:
+            await self.app.db.delete_reply(self._me_id, int(event.reply["id"]))
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        await self._load()
+        self._note("reply deleted", ok=True)
+
+    def action_close(self) -> None:
+        self.dismiss(self.changed)
+
+
+# --------------------------------------------------------------------- inbox
+
+
+def conversation_line(
+    conversation: dict[str, Any], selected: bool = False
+) -> Text:
+    """One conversation row: cursor, handle, unread count."""
+    line = Text()
+    line.append("> " if selected else "  ", style=AMBER)
+    line.append(
+        f"@{sanitize_text(conversation.get('username') or 'unknown')}",
+        style=f"bold {TEXT}",
+    )
+    try:
+        unread = max(0, int(conversation.get("unread") or 0))
+    except (TypeError, ValueError):
+        unread = 0
+    if unread:
+        line.append(f"  ({unread})", style=f"bold {AMBER}")
+    return line
+
+
+class ConversationRow(Static):
+    """One clickable conversation in the inbox's left pane."""
+
+    class Chosen(Message):
+        def __init__(self, conversation: dict[str, Any]) -> None:
+            super().__init__()
+            self.conversation = conversation
+
+    def __init__(
+        self, conversation: dict[str, Any], selected: bool = False
+    ) -> None:
+        super().__init__(
+            conversation_line(conversation, selected), classes="conversation"
+        )
+        self.conversation = conversation
+        self.set_class(selected, "selected")
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Chosen(self.conversation))
+
+
+class InboxModal(ModalScreen[bool]):
+    """`[ INBOX // DMs ]`: two panes, a reply box, and a five-second refresh."""
+
+    BINDINGS = [Binding("escape", "close", "close", show=False)]
+
+    def __init__(self, me: dict[str, Any]) -> None:
+        super().__init__()
+        self.me = dict(me)
+        self.changed = False
+        self._peer_id = 0
+        self._conversations: list[dict[str, Any]] = []
+        self._timer: Any = None
+        self._busy = False
+
+    @property
+    def _me_id(self) -> int:
+        return int(self.me.get("id") or 0)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="inbox-modal", classes="modal"):
+            with Horizontal(id="inbox-body"):
+                with Vertical(id="inbox-left"):
+                    yield Static(
+                        Text("conversations", style=MUTED), classes="field-label"
+                    )
+                    yield VerticalScroll(id="inbox-list")
+                with Vertical(id="inbox-right"):
+                    yield Input(
+                        placeholder="@handle  //  start a new dm",
+                        max_length=17,
+                        id="dm-to",
+                        classes="compact-input",
+                    )
+                    yield VerticalScroll(id="dm-thread")
+                    yield Input(
+                        placeholder=f"message (max {MAX_DM} chars)",
+                        max_length=MAX_DM,
+                        id="dm-body",
+                        classes="compact-input",
+                    )
+            yield Static(
+                Text(
+                    "enter: send   click a conversation   esc: close",
+                    style=MUTED,
+                ),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#inbox-modal", Vertical)
+        box.border_title = Text("[ INBOX // DMs ]")
+        box.styles.border_title_color = AMBER
+        self.query_one("#dm-to", Input).focus()
+        self.run_worker(self._load(), group="inbox")
+        self._timer = self.set_interval(DM_POLL_SECONDS, self._poll)
+
+    def on_unmount(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def _current(self) -> dict[str, Any] | None:
+        for conversation in self._conversations:
+            if int(conversation.get("peer_id") or 0) == self._peer_id:
+                return conversation
+        return None
+
+    async def _load(self, mark: bool = True) -> None:
+        """Refresh the snapshot, mark the inbox read, and repaint both panes."""
+        db = self.app.db
+        try:
+            await db.refresh()
+            conversations = await db.dm_conversations(self._me_id)
+            unread = await db.unread_dm_count(self._me_id)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+
+        if mark and unread:
+            try:
+                await db.mark_dms_read(self._me_id)
+            except EnaidError:
+                pass
+            else:
+                self.changed = True
+                for conversation in conversations:
+                    conversation["unread"] = 0
+
+        self._conversations = conversations
+        if not self._peer_id and conversations:
+            self._peer_id = int(conversations[0].get("peer_id") or 0)
+        if not self.is_mounted:
+            return
+        await self._paint_inbox()
+
+    async def _paint_inbox(self) -> None:
+        listing = self.query_one("#inbox-list", VerticalScroll)
+        await listing.remove_children()
+        if not self._conversations:
+            await listing.mount(
+                Static(Text("no conversations yet", style=MUTED), classes="peer")
+            )
+        else:
+            await listing.mount_all(
+                [
+                    ConversationRow(
+                        conversation,
+                        int(conversation.get("peer_id") or 0) == self._peer_id,
+                    )
+                    for conversation in self._conversations
+                ]
+            )
+
+        thread = self.query_one("#dm-thread", VerticalScroll)
+        await thread.remove_children()
+        await thread.mount(
+            Static(self._thread_text(), id="dm-thread-body", classes="dm-thread")
+        )
+        thread.call_after_refresh(thread.scroll_end, animate=False)
+
+    def _thread_text(self) -> Text:
+        conversation = self._current()
+        if conversation is None:
+            return Text(
+                "select a conversation, or type a @handle and send the first message.",
+                style=MUTED,
+            )
+        username = sanitize_text(str(conversation.get("username") or "unknown"))
+        messages = conversation.get("messages") or []
+        out = Text()
+        out.append(f"@{username}", style=f"bold {TEXT}")
+        out.append(f"  //  {len(messages)} messages", style=MUTED)
+        for message in messages:
+            outgoing = int(message.get("sender_id") or 0) == self._me_id
+            out.append("\n\n")
+            out.append("me" if outgoing else f"@{username}", style=AMBER if outgoing else TEXT)
+            out.append(
+                f"  {sanitize_text(str(message.get('created_at') or ''))[:16]}",
+                style=MUTED,
+            )
+            out.append("\n  ")
+            out.append(sanitize_text(str(message.get("body") or "")), style=TEXT)
+        return out
+
+    def _note(self, message: str, ok: bool = False) -> None:
+        marker = "[+]" if ok else "[!]"
+        try:
+            self.query_one(".modal-hint", Static).update(
+                Text(f"{marker} {sanitize_text(message)}", style=TEXT)
+            )
+        except NoMatches:
+            pass
+
+    @on(ConversationRow.Chosen)
+    async def conversation_chosen(self, event: ConversationRow.Chosen) -> None:
+        event.stop()
+        conversation = event.conversation
+        self._peer_id = int(conversation.get("peer_id") or 0)
+        self.query_one("#dm-to", Input).value = "@" + str(
+            conversation.get("username") or ""
+        )
+        await self._paint_inbox()
+        self.query_one("#dm-body", Input).focus()
+
+    @on(Input.Submitted, "#dm-to")
+    def to_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.query_one("#dm-body", Input).focus()
+
+    @on(Input.Submitted, "#dm-body")
+    async def send_message(self, event: Input.Submitted) -> None:
+        event.stop()
+        handle = (
+            sanitize_text(self.query_one("#dm-to", Input).value)
+            .strip()
+            .lstrip("@")
+            .lower()
+        )
+        if not handle:
+            self._note("enter a @handle first")
+            return
+        try:
+            users = await self.app.db.all_users()
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        target = next(
+            (
+                user
+                for user in users
+                if str(user.get("username") or "").casefold() == handle
+            ),
+            None,
+        )
+        if target is None:
+            self._note("no such operator")
+            return
+        try:
+            await self.app.db.send_dm(self._me_id, int(target["id"]), event.value)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+
+        self.changed = True
+        self._peer_id = int(target["id"])
+        self.query_one("#dm-body", Input).value = ""
+        await self._load(mark=False)
+        self._note(f"sent to @{handle}", ok=True)
+
+    def _poll(self) -> None:
+        """Five-second heartbeat, so an open inbox keeps up with new messages."""
+        if self._busy or not self.is_mounted:
+            return
+        self._busy = True
+        self.run_worker(self._poll_once(), group="inbox-poll")
+
+    async def _poll_once(self) -> None:
+        try:
+            await self._load()
+        finally:
+            self._busy = False
+
+    def action_close(self) -> None:
+        self.dismiss(self.changed)
+
+
+# --------------------------------------------------------------- moderation
+
+
+class ModerationModal(ModalScreen[bool]):
+    """`[ MODERATION // OWNER ]`: ban, unban, and custom badge grants."""
+
+    BINDINGS = [Binding("escape", "close", "close", show=False)]
+
+    def __init__(self, me: dict[str, Any]) -> None:
+        super().__init__()
+        self.me = dict(me)
+        self.changed = False
+        self._pending_ban = ""
+
+    @property
+    def _me_id(self) -> int:
+        return int(self.me.get("id") or 0)
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="mod-modal", classes="modal"):
+            yield Static(
+                Text("ban & permanently lock", style=MUTED), classes="field-label"
+            )
+            yield Input(
+                placeholder="@username",
+                max_length=17,
+                id="mod-ban",
+                classes="compact-input",
+            )
+            yield ActionLabel(
+                "[ BAN & LOCK USER ]",
+                widget_id="mod-ban-go",
+                classes="github-button",
+            )
+            yield Static(
+                Text("banned usernames", style=MUTED), classes="field-label"
+            )
+            yield Static(Text("loading...", style=MUTED), id="mod-banned")
+            yield Input(
+                placeholder="@username to unban",
+                max_length=17,
+                id="mod-unban",
+                classes="compact-input",
+            )
+            yield ActionLabel(
+                "[ UNBAN USERNAME ]",
+                widget_id="mod-unban-go",
+                classes="github-button",
+            )
+            yield Static(
+                Text("custom badge  //  grant or remove", style=MUTED),
+                classes="field-label",
+            )
+            yield Input(
+                placeholder="@username",
+                max_length=17,
+                id="mod-badge-user",
+                classes="compact-input",
+            )
+            yield Input(
+                placeholder="lowercase tag: vip, bug-hunter",
+                max_length=24,
+                id="mod-badge-tag",
+                classes="compact-input",
+            )
+            with Horizontal(classes="mod-badge-actions"):
+                yield ActionLabel(
+                    "[ GRANT BADGE ]",
+                    widget_id="mod-badge-grant",
+                    classes="github-button",
+                )
+                yield ActionLabel(
+                    "[ REMOVE BADGE ]",
+                    widget_id="mod-badge-remove",
+                    classes="github-button",
+                )
+            yield Static(Text(""), id="mod-hint", classes="modal-hint")
+
+    def on_mount(self) -> None:
+        box = self.query_one("#mod-modal", VerticalScroll)
+        box.border_title = Text("[ MODERATION // OWNER ]")
+        box.styles.border_title_color = AMBER
+        self.query_one("#mod-ban", Input).focus()
+        self.run_worker(self._reload_banned(), group="mod")
+
+    def _handle(self, widget_id: str) -> str:
+        return (
+            sanitize_text(self.query_one(widget_id, Input).value)
+            .strip()
+            .lstrip("@")
+            .lower()
+        )
+
+    def _note(self, message: str, ok: bool = False) -> None:
+        marker = "[+]" if ok else "[!]"
+        self.query_one("#mod-hint", Static).update(
+            Text(f"{marker} {sanitize_text(message)}", style=TEXT)
+        )
+
+    async def _reload_banned(self) -> None:
+        try:
+            handles = await self.app.db.banned_usernames(self._me_id)
+        except EnaidError as exc:
+            self._note(str(exc))
+            handles = []
+        if not self.is_mounted:
+            return
+        body = Text()
+        if handles:
+            body.append(", ".join(f"@{handle}" for handle in handles), style=TEXT)
+        else:
+            body.append("none", style=MUTED)
+        self.query_one("#mod-banned", Static).update(body)
+
+    @on(ActionLabel.Pressed, "#mod-ban-go")
+    async def ban_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        handle = self._handle("#mod-ban")
+        if not handle:
+            self._note("enter a @username")
+            return
+        if self._pending_ban != handle:
+            # a permanent ban is destructive: the second press is the consent
+            self._pending_ban = handle
+            self._note(f"press again to permanently ban @{handle}")
+            return
+        self._pending_ban = ""
+        try:
+            user = await self.app.db.get_user(handle)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        if user is None:
+            self._note("no such operator")
+            return
+        try:
+            await self.app.db.ban_user(self._me_id, int(user["id"]))
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self.query_one("#mod-ban", Input).value = ""
+        self._note(f"banned @{handle} // handle locked for good", ok=True)
+        await self._reload_banned()
+
+    @on(ActionLabel.Pressed, "#mod-unban-go")
+    async def unban_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        handle = self._handle("#mod-unban")
+        if not handle:
+            self._note("enter a @username")
+            return
+        try:
+            lifted = await self.app.db.unban_username(self._me_id, handle)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self.query_one("#mod-unban", Input).value = ""
+        self._note(f"@{lifted} is no longer banned", ok=True)
+        await self._reload_banned()
+
+    @on(ActionLabel.Pressed, "#mod-badge-grant")
+    async def grant_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._change_badge(remove=False)
+
+    @on(ActionLabel.Pressed, "#mod-badge-remove")
+    async def remove_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._change_badge(remove=True)
+
+    async def _change_badge(self, remove: bool) -> None:
+        handle = self._handle("#mod-badge-user")
+        tag = self._handle("#mod-badge-tag")
+        if not handle or not tag:
+            self._note("enter a @username and a lowercase badge tag")
+            return
+        try:
+            user = await self.app.db.get_user(handle)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        if user is None:
+            self._note("no such operator")
+            return
+        try:
+            await self.app.db.grant_badge(
+                self._me_id, int(user["id"]), tag, remove=remove
+            )
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        action = "removed" if remove else "granted"
+        self._note(f"[{tag}] {action} for @{handle}", ok=True)
+
+    def action_close(self) -> None:
+        self.dismiss(self.changed)
 
 
 class NewPostModal(ModalScreen[dict[str, Any] | None]):

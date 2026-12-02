@@ -57,6 +57,27 @@ CREATE TABLE IF NOT EXISTS banned_usernames (
     banned_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Comments on a post. A reply belongs to one post and one author, and can
+-- be removed by that author or by an [owner].
+CREATE TABLE IF NOT EXISTS post_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- One row per private message. `is_read` flips when the recipient opens the
+-- inbox; the unread count is derived from it, never stored on the user row.
+CREATE TABLE IF NOT EXISTS direct_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS friendships (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -70,3 +91,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
 CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id);
 CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status);
+CREATE INDEX IF NOT EXISTS idx_post_replies_post ON post_replies (post_id, id);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient
+    ON direct_messages (recipient_id, is_read);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
+    ON direct_messages (sender_id, id);

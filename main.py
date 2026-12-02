@@ -35,7 +35,9 @@ from widgets import (
     FeedTabs,
     GitHubLoginModal,
     HEX_RE,
+    InboxModal,
     MUTED,
+    ModerationModal,
     filter_posts,
     search_posts,
     ConfirmDeleteModal,
@@ -43,6 +45,7 @@ from widgets import (
     NewPostModal,
     PeersPanel,
     ProfilePanel,
+    RepliesModal,
     SURFACE,
     TEXT,
     badges_text,
@@ -74,25 +77,34 @@ KEYBINDS = [
     ("b", "badges"),
     ("y", "yank"),
     ("d", "delete"),
+    ("r", "reply"),
+    ("i", "inbox"),
     ("tab", "filter"),
     ("q", "quit"),
 ]
 
-# Only the official account can pin a post, so its key appears only there.
-OWNER_KEYBIND = ("p", "pin")
-OWNER_KEYBIND_INDEX = 10  # straight after d:delete
+# Only the official account can pin or moderate, so these keys appear only
+# there -- inserted just before the tab/quit pair.
+OWNER_KEYBINDS = [("p", "pin"), ("x", "mod")]
+OWNER_KEYBIND_INDEX = 12
 
 
-def keybar_text(owner: bool = False) -> Text:
-    entries = list(KEYBINDS)
+def keybar_text(owner: bool = False, unread: int = 0) -> Text:
+    """The footer: every key, plus the unread inbox count when it is nonzero."""
+    entries: list[tuple[str, str]] = [
+        (keys, f"inbox ({unread})" if keys == "i" and unread > 0 else label)
+        for keys, label in KEYBINDS
+    ]
     if owner:
-        entries.insert(OWNER_KEYBIND_INDEX, OWNER_KEYBIND)
+        entries[OWNER_KEYBIND_INDEX:OWNER_KEYBIND_INDEX] = list(OWNER_KEYBINDS)
+
     bar = Text()
     for index, (keys, label) in enumerate(entries):
         if index:
             bar.append("  ", style=MUTED)
-        bar.append(keys, style=f"bold {TEXT}")
-        bar.append(":" + label, style=MUTED)
+        alert = keys == "i" and unread > 0
+        bar.append(keys, style=f"bold {AMBER}" if alert else f"bold {TEXT}")
+        bar.append(":" + label, style=AMBER if alert else MUTED)
     return bar
 
 
@@ -100,6 +112,7 @@ def _fingerprint(
     me: dict[str, Any],
     posts: list[dict[str, Any]],
     peers: list[dict[str, Any]],
+    unread: int = 0,
 ) -> tuple[Any, ...]:
     """One comparable value for a whole view of the world.
 
@@ -114,6 +127,7 @@ def _fingerprint(
         me["status"],
         me.get("is_owner", 0),
         tuple(me.get("badges") or ()),
+        int(unread or 0),
         tuple(
             (
                 post["id"],
@@ -121,6 +135,7 @@ def _fingerprint(
                 post["caption"],
                 int(post.get("yanks") or 0),
                 int(post.get("is_pinned") or 0),
+                int(post.get("reply_count") or 0),
             )
             for post in posts
         ),
@@ -318,6 +333,9 @@ class MainScreen(Screen):
         Binding("b", "badges", "badges", show=False),
         Binding("y", "yank_code", "yank", show=False),
         Binding("d", "delete_post", "delete", show=False),
+        Binding("r", "reply", "reply", show=False),
+        Binding("i", "inbox", "inbox", show=False),
+        Binding("x", "mod", "mod", show=False),
         Binding("p", "pin_post", "pin", show=False),
         Binding("u", "focus_users", "users", show=False),
         Binding("slash", "search", "search", show=False),
@@ -351,6 +369,8 @@ class MainScreen(Screen):
         self._search = ""
         # a directory pick pins [ PROFILE ] to that operator until `m`
         self._profile_user_id: int | None = None
+        # unread DMs, shown in the footer and refreshed on every sync tick
+        self._unread = 0
 
     @property
     def profile(self) -> ProfilePanel:
@@ -388,9 +408,7 @@ class MainScreen(Screen):
     async def on_mount(self) -> None:
         self._apply_compact(self._is_compact(self.app.size.width, self.app.size.height))
         self.query_one("#feed-search", Input).display = False
-        self.query_one("#keybar", Static).update(
-            keybar_text(is_owner(self.app.operator or {}))
-        )
+        self._set_keybar()
         self.set_focus(None)
         self.feed.set_filter(self._filter)
         await self._reload_all()
@@ -421,6 +439,21 @@ class MainScreen(Screen):
 
     # ------------------------------------------------------------------ data
 
+    def _set_keybar(self) -> None:
+        """Repaint the footer, including the unread inbox badge."""
+        try:
+            self.query_one("#keybar", Static).update(
+                keybar_text(is_owner(self.app.operator or {}), self._unread)
+            )
+        except NoMatches:
+            pass
+
+    async def _unread_count(self, me_id: int) -> int:
+        try:
+            return max(0, int(await self.app.db.unread_dm_count(int(me_id))))
+        except EnaidError:
+            return 0
+
     def _who_text(self, user: dict[str, Any]) -> Text:
         who = Text()
         who.append(f"@{user['username']}", style=f"bold {TEXT}")
@@ -450,14 +483,17 @@ class MainScreen(Screen):
         peers = await db.list_users(me["id"])
         self._posts = posts
         self._peers = peers
+        self._unread = await self._unread_count(me["id"])
         self.app.set_operator(me)
-        self._fingerprint = _fingerprint(me, posts, peers)
+        self._fingerprint = _fingerprint(me, posts, peers, self._unread)
         self.query_one("#who", Static).update(self._who_text(me))
         await self.feed.load(self._visible(posts), select_id=select_id)
         await self._load_peers(peers)
         await self._sync_profile()
         if flash:
             self.flash(flash)
+        else:
+            self._set_keybar()
 
     async def _reload_posts(self, flash: str | None = None) -> None:
         db = self.app.db
@@ -467,11 +503,14 @@ class MainScreen(Screen):
         await self._sync_profile()
         me = await db.get_user_by_id(self.app.operator["id"])
         if me is not None:
+            self._unread = await self._unread_count(me["id"])
             peers = await db.list_users(me["id"])
             self._peers = peers
-            self._fingerprint = _fingerprint(me, posts, peers)
+            self._fingerprint = _fingerprint(me, posts, peers, self._unread)
         if flash:
             self.flash(flash)
+        else:
+            self._set_keybar()
 
     async def _refresh_social(self) -> None:
         db = self.app.db
@@ -479,11 +518,14 @@ class MainScreen(Screen):
         if me is None:
             return
         self.app.set_operator(me)
+        self._unread = await self._unread_count(me["id"])
         peers = await db.list_users(me["id"])
         self._peers = peers
         await self._load_peers(peers)
         await self._sync_profile()
-        self._fingerprint = _fingerprint(me, await db.list_posts(), peers)
+        self._fingerprint = _fingerprint(
+            me, await db.list_posts(), peers, self._unread
+        )
 
     # --------------------------------------------------------------- live sync
 
@@ -506,8 +548,9 @@ class MainScreen(Screen):
                 return
             posts = await db.list_posts()
             peers = await db.list_users(me["id"])
+            unread = await self._unread_count(me["id"])
 
-            fingerprint = _fingerprint(me, posts, peers)
+            fingerprint = _fingerprint(me, posts, peers, unread)
             if fingerprint == self._fingerprint:
                 self._sync_error = None
                 return
@@ -518,11 +561,13 @@ class MainScreen(Screen):
             self._sync_error = None
             self._posts = posts
             self._peers = peers
+            self._unread = unread
             self.app.set_operator(me)
             self.query_one("#who", Static).update(self._who_text(me))
             await self.feed.load(self._visible(posts), select_id=select_id)
             await self._load_peers(peers)
             await self._sync_profile()
+            self._set_keybar()
         except EnaidError as exc:
             message = str(exc)
             if message != self._sync_error:
@@ -922,9 +967,52 @@ class MainScreen(Screen):
 
     def _restore_keybar(self) -> None:
         if self.is_mounted:
-            self.query_one("#keybar", Static).update(
-                keybar_text(is_owner(self.app.operator or {}))
+            self._set_keybar()
+
+    # ------------------------------------------------------------------- v0.3
+
+    def action_reply(self) -> None:
+        """`r`: open the selected post's [ REPLIES ] thread."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        self.app.push_screen(
+            RepliesModal(post, self.app.operator or {}), self._after_replies
+        )
+
+    def _after_replies(self, changed: bool | None) -> None:
+        if changed:
+            self.run_worker(self._reload_posts("replies updated"), group="replies")
+        else:
+            self._set_keybar()
+
+    def action_inbox(self) -> None:
+        """`i`: the two-pane private inbox."""
+        self.app.push_screen(InboxModal(self.app.operator or {}), self._after_inbox)
+
+    def _after_inbox(self, changed: bool | None) -> None:
+        self.run_worker(
+            self._reload_all(flash="inbox updated" if changed else None),
+            group="inbox",
+        )
+
+    def action_mod(self) -> None:
+        """`x`: the [owner]-only moderation console."""
+        if not is_owner(self.app.operator or {}):
+            self.flash("only an [owner] can open moderation")
+            return
+        self.app.push_screen(
+            ModerationModal(self.app.operator or {}), self._after_mod
+        )
+
+    def _after_mod(self, changed: bool | None) -> None:
+        if changed:
+            self.run_worker(
+                self._reload_all(flash="moderation updated"), group="mod"
             )
+        else:
+            self._set_keybar()
 
 
 class EnaidApp(App[None]):

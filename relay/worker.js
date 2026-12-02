@@ -51,6 +51,10 @@ const ACTIONS = new Set([
   "ban_user",
   "unban_username",
   "grant_badge",
+  "create_reply",
+  "delete_reply",
+  "send_dm",
+  "mark_dms_read",
 ]);
 
 const HANDLE_RE = /^[a-z0-9_-]{3,16}$/;
@@ -73,6 +77,10 @@ const MAX_AVATAR = 25000;
 const POSTS_LIMIT = 100;
 const USERS_LIMIT = 200;
 const FRIENDS_LIMIT = 400;
+const MAX_REPLY = 500;
+const MAX_DM = 1000;
+const REPLIES_LIMIT = 2000;
+const DM_LIMIT = 500;
 
 // ------------------------------------------------------------------- badges
 // Mirrors db.py. Badges are derived from live counters, never stored flags;
@@ -155,6 +163,8 @@ const LOGIN_LIMIT = { max: 5, window: 60 };
 const GITHUB_LOGIN_LIMIT = { max: 10, window: 60 };
 const POST_LIMIT = { max: 10, window: 600 };
 const YANK_LIMIT = { max: 60, window: 60 };
+const REPLY_RATE = { max: 30, window: 300 };
+const DM_RATE = { max: 30, window: 300 };
 const MAX_RATE_BUCKETS = 4096;
 
 // The official account: registering or logging in as this handle grants the
@@ -261,11 +271,31 @@ const SCHEMA = [
      username TEXT PRIMARY KEY,
      banned_at TEXT DEFAULT CURRENT_TIMESTAMP
    )`,
+  `CREATE TABLE IF NOT EXISTS post_replies (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     body TEXT NOT NULL,
+     created_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS direct_messages (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     body TEXT NOT NULL,
+     is_read INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL
+   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
      WHERE github_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id)`,
   `CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_post_replies_post ON post_replies (post_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient
+     ON direct_messages (recipient_id, is_read)`,
+  `CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
+     ON direct_messages (sender_id, id)`,
 ];
 
 // Columns added after the first release. Each runs once per isolate and fails
@@ -1299,29 +1329,81 @@ async function linkGithub(env, body) {
   });
 }
 
-async function getState(env) {
+/** Group flat DM rows into the two-pane inbox's conversation threads. */
+function dmConversations(messages, meId, users) {
+  const lookup = new Map(users.map((user) => [badgeCount(user.id), user]));
+  const threads = new Map();
+  for (const message of messages) {
+    const sender = badgeCount(message.sender_id);
+    const recipient = badgeCount(message.recipient_id);
+    if (sender !== meId && recipient !== meId) continue;
+    const peerId = sender === meId ? recipient : sender;
+    if (!threads.has(peerId)) {
+      threads.set(peerId, {
+        peer_id: peerId,
+        username: "",
+        accent_color: "#7bd88f",
+        unread: 0,
+        messages: [],
+        last_at: "",
+      });
+    }
+    const thread = threads.get(peerId);
+    thread.messages.push(message);
+    if (recipient === meId && badgeCount(message.is_read) === 0) {
+      thread.unread += 1;
+    }
+    thread.last_at = String(message.created_at || "");
+  }
+  for (const thread of threads.values()) {
+    const peer = lookup.get(thread.peer_id);
+    if (!peer) continue;
+    thread.username = String(peer.username || "");
+    thread.accent_color = String(peer.accent_color || "#7bd88f");
+  }
+  return [...threads.values()].sort((left, right) =>
+    String(right.last_at).localeCompare(String(left.last_at)),
+  );
+}
+
+async function getState(env, body = {}) {
   // every read is bounded: get_state is unauthenticated, so an unbounded
   // snapshot would be both a scraping target and a cheap way to flood Turso
-  const [users, posts, friendships, languages, given, received, friends, early] =
-    await runBatch(env, [
-      {
-        sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
-      },
-      {
-        sql: `SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT ${POSTS_LIMIT}`,
-      },
-      {
-        sql: `SELECT user_id, friend_id, status FROM friendships LIMIT ${FRIENDS_LIMIT}`,
-      },
-      { sql: BADGE_LANGUAGE_SQL },
-      { sql: BADGE_YANKS_GIVEN_SQL },
-      { sql: BADGE_YANKS_RECEIVED_SQL },
-      { sql: BADGE_FRIENDS_SQL },
-      {
-        // the community's first 25 spots: the official account never takes one
-        sql: `SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ${EARLY_USER_MAX}`,
-      },
-    ]);
+  const [
+    users,
+    posts,
+    friendships,
+    languages,
+    given,
+    received,
+    friends,
+    early,
+    replies,
+  ] = await runBatch(env, [
+    {
+      sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
+    },
+    {
+      sql: `SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT ${POSTS_LIMIT}`,
+    },
+    {
+      sql: `SELECT user_id, friend_id, status FROM friendships LIMIT ${FRIENDS_LIMIT}`,
+    },
+    { sql: BADGE_LANGUAGE_SQL },
+    { sql: BADGE_YANKS_GIVEN_SQL },
+    { sql: BADGE_YANKS_RECEIVED_SQL },
+    { sql: BADGE_FRIENDS_SQL },
+    {
+      // the community's first 25 spots: the official account never takes one
+      sql: `SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ${EARLY_USER_MAX}`,
+    },
+    {
+      sql: `SELECT r.*, u.username, u.accent_color
+              FROM post_replies r JOIN users u ON u.id = r.user_id
+             ORDER BY r.created_at ASC, r.id ASC
+             LIMIT ${REPLIES_LIMIT}`,
+    },
+  ]);
 
   const earlyIds = new Set(early.rows.map((row) => badgeCount(row.id)));
   const stats = statsFromRows(
@@ -1330,8 +1412,14 @@ async function getState(env) {
     received.rows,
     friends.rows,
   );
+  const repliesByPost = new Map();
+  for (const reply of replies.rows) {
+    const key = badgeCount(reply.post_id);
+    if (!repliesByPost.has(key)) repliesByPost.set(key, []);
+    repliesByPost.get(key).push(reply);
+  }
 
-  return json({
+  const state = {
     ok: true,
     users: users.rows.map((row) => {
       const badgeStats = stats.get(badgeCount(row.id)) || emptyStats();
@@ -1341,9 +1429,43 @@ async function getState(env) {
         badges: computeBadges(row, badgeStats, earlyIds),
       };
     }),
-    posts: posts.rows,
+    posts: posts.rows.map((post) => {
+      const thread = repliesByPost.get(badgeCount(post.id)) || [];
+      return { ...post, replies: thread, reply_count: thread.length };
+    }),
     friendships: friendships.rows,
-  });
+  };
+
+  // the inbox and the owner's ban list need a signed-in identity; the public
+  // feed above stays unauthenticated
+  const me = body?.token ? await currentUser(env, body.token) : null;
+  if (me) {
+    const [dms] = await runBatch(env, [
+      {
+        sql: `SELECT * FROM direct_messages
+               WHERE sender_id = ? OR recipient_id = ?
+               ORDER BY created_at ASC, id ASC
+               LIMIT ${DM_LIMIT}`,
+        args: [me.id, me.id],
+      },
+    ]);
+    const conversations = dmConversations(dms.rows, me.id, users.rows);
+    state.dm_conversations = conversations;
+    state.unread_dm_count = conversations.reduce(
+      (sum, thread) => sum + thread.unread,
+      0,
+    );
+    if (isOwnerRow(me.row)) {
+      const [banned] = await runBatch(env, [
+        { sql: "SELECT username FROM banned_usernames ORDER BY username" },
+      ]);
+      state.banned_usernames = banned.rows.map((row) =>
+        String(row.username || ""),
+      );
+    }
+  }
+
+  return json(state);
 }
 
 async function createPost(env, body) {
@@ -1656,6 +1778,16 @@ async function banUser(env, body) {
                OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
       args: [targetId, targetId],
     },
+    {
+      sql: `DELETE FROM post_replies
+            WHERE user_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
+      args: [targetId, targetId],
+    },
+    {
+      sql: "DELETE FROM direct_messages WHERE sender_id = ? OR recipient_id = ?",
+      args: [targetId, targetId],
+    },
     { sql: "DELETE FROM posts WHERE user_id = ?", args: [targetId] },
     {
       sql: "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
@@ -1717,8 +1849,21 @@ async function grantBadge(env, body) {
   const target = found.rows[0];
   if (!target) return fail("no such user", 404);
 
-  const extras = parseExtraBadges(target.extra_badges);
-  if (!extras.includes(name)) {
+  const remove =
+    body.remove === true || body.remove === 1 || body.remove === "1";
+  let extras = parseExtraBadges(target.extra_badges);
+  if (remove) {
+    if (!extras.includes(name)) {
+      return fail("that operator does not hold that badge", 404);
+    }
+    extras = extras.filter((item) => item !== name);
+    await runWrite(env, [
+      {
+        sql: "UPDATE users SET extra_badges = ? WHERE id = ?",
+        args: [extras.join(","), targetId],
+      },
+    ]);
+  } else if (!extras.includes(name)) {
     if (extras.length >= MAX_CUSTOM_BADGES) {
       return fail(`that operator already holds ${MAX_CUSTOM_BADGES} custom badges`);
     }
@@ -1735,6 +1880,131 @@ async function grantBadge(env, body) {
     { sql: "SELECT * FROM users WHERE id = ?", args: [targetId] },
   ]);
   return json({ ok: true, user: publicUser(again.rows[0]) });
+}
+
+/** Add one comment to a post: sanitized, filtered and rate-limited. */
+async function createReply(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`reply:${me.id}`, REPLY_RATE);
+  if (!limited.ok) return tooMany(limited, "replies");
+
+  const postId = Number(body.post_id);
+  if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
+
+  const replyBody = text(body.body);
+  if (!replyBody) return fail("a reply is required");
+  if (replyBody.length > MAX_REPLY) {
+    return fail(`a reply must be under ${MAX_REPLY} chars`);
+  }
+  const blocked = await blockedSubmission(env, replyBody);
+  if (blocked) return blocked;
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id FROM posts WHERE id = ?", args: [postId] },
+  ]);
+  if (!found.rows[0]) return fail("that post is already gone", 404);
+
+  const [inserted] = await runWrite(env, [
+    {
+      sql: `INSERT INTO post_replies (post_id, user_id, body, created_at)
+            VALUES (?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))`,
+      args: [postId, me.id, replyBody],
+    },
+  ]);
+  const [again] = await runBatch(env, [
+    {
+      sql: `SELECT r.*, u.username, u.accent_color
+              FROM post_replies r JOIN users u ON u.id = r.user_id
+             WHERE r.id = ?`,
+      args: [inserted.lastInsertRowId],
+    },
+  ]);
+  return json({ ok: true, reply: again.rows[0] || null });
+}
+
+/** Remove one reply: its author, or an [owner], and nobody else. */
+async function deleteReply(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const replyId = Number(body.reply_id);
+  if (!Number.isInteger(replyId) || replyId <= 0) return fail("reply_id is required");
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id, user_id FROM post_replies WHERE id = ?", args: [replyId] },
+  ]);
+  const reply = found.rows[0];
+  if (!reply) return fail("that reply is already gone", 404);
+  if (Number(reply.user_id) !== me.id && !isOwnerRow(me.row)) {
+    return fail("only the author or an [owner] can delete that reply", 403);
+  }
+
+  await runWrite(env, [
+    { sql: "DELETE FROM post_replies WHERE id = ?", args: [replyId] },
+  ]);
+  return json({ ok: true, deleted: replyId });
+}
+
+/** Send one private message: sanitized, filtered and rate-limited. */
+async function sendDm(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`dm:${me.id}`, DM_RATE);
+  if (!limited.ok) return tooMany(limited, "messages");
+
+  let recipientId = Number(body.recipient_id);
+  if (!Number.isInteger(recipientId) || recipientId <= 0) {
+    const handle = text(body.username).replace(/^@/, "").toLowerCase();
+    if (!handle) return fail("a recipient is required");
+    const [found] = await runBatch(env, [
+      {
+        sql: "SELECT id FROM users WHERE username = ? COLLATE NOCASE",
+        args: [handle],
+      },
+    ]);
+    recipientId = found.rows[0] ? badgeCount(found.rows[0].id) : 0;
+  }
+  if (!recipientId) return fail("no such operator", 404);
+  if (recipientId === me.id) return fail("you cannot message yourself");
+
+  const dmBody = text(body.body);
+  if (!dmBody) return fail("a message is required");
+  if (dmBody.length > MAX_DM) {
+    return fail(`a message must be under ${MAX_DM} chars`);
+  }
+  const blocked = await blockedSubmission(env, dmBody);
+  if (blocked) return blocked;
+
+  const [inserted] = await runWrite(env, [
+    {
+      sql: `INSERT INTO direct_messages
+              (sender_id, recipient_id, body, is_read, created_at)
+            VALUES (?, ?, ?, 0, strftime('%Y-%m-%d %H:%M', 'now'))`,
+      args: [me.id, recipientId, dmBody],
+    },
+  ]);
+  return json({
+    ok: true,
+    id: inserted.lastInsertRowId,
+    recipient_id: recipientId,
+  });
+}
+
+/** Mark the signed-in operator's received messages as read. */
+async function markDmsRead(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const [result] = await runWrite(env, [
+    {
+      sql: "UPDATE direct_messages SET is_read = 1 WHERE recipient_id = ? AND is_read = 0",
+      args: [me.id],
+    },
+  ]);
+  return json({ ok: true, marked: result.affected });
 }
 
 // -------------------------------------------------------------------- routes
@@ -1789,7 +2059,7 @@ export default {
         case "link_github":
           return await linkGithub(env, body);
         case "get_state":
-          return await getState(env);
+          return await getState(env, body);
         case "create_post":
           return await createPost(env, body);
         case "update_profile":
@@ -1808,6 +2078,14 @@ export default {
           return await unbanUsername(env, body);
         case "grant_badge":
           return await grantBadge(env, body);
+        case "create_reply":
+          return await createReply(env, body);
+        case "delete_reply":
+          return await deleteReply(env, body);
+        case "send_dm":
+          return await sendDm(env, body);
+        case "mark_dms_read":
+          return await markDmsRead(env, body);
         default:
           return fail("unknown action", 404);
       }
@@ -1825,6 +2103,9 @@ export {
   BADGE_ORDER,
   BADGE_PRIORITY,
   computeBadges,
+  createReply,
+  deleteReply,
+  dmConversations,
   getState,
   githubLogin,
   linkGithub,
@@ -1832,9 +2113,11 @@ export {
   hasBlockedContent,
   loginOrRegister,
   clearWordListCache,
+  markDmsRead,
   normalizeForFilter,
   parseExtraBadges,
   pinPost,
+  sendDm,
   unbanUsername,
   updateProfile,
 };

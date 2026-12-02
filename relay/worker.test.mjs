@@ -8,14 +8,18 @@ import {
   banUser,
   clearWordListCache,
   computeBadges,
+  createReply,
+  deleteReply,
   getState,
   githubLogin,
   hasBlockedContent,
   linkGithub,
   loginOrRegister,
+  markDmsRead,
   normalizeForFilter,
   parseExtraBadges,
   pinPost,
+  sendDm,
   unbanUsername,
   updateProfile,
 } from "./worker.js";
@@ -375,6 +379,10 @@ function tursoStub(handle) {
   const previous = globalThis.fetch;
   const writes = [];
   globalThis.fetch = async (url, init) => {
+    // an empty curated list keeps the loader quiet without reaching GitHub
+    if (String(url) === BLANKET_LIST || String(url) === STANDALONE_LIST) {
+      return new Response("", { status: 200 });
+    }
     if (String(url) === "https://api.github.com/user") {
       return new Response(JSON.stringify({ id: 4242, login: "HexWitch" }), {
         status: 200,
@@ -1082,6 +1090,307 @@ test("a blocked handle is refused with the clean message", async () => {
     assert.equal(data.code, "blocked");
     assert.equal(data.error, "Submission blocked by content filter.");
     assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ------------------------------------------------------------- post replies
+
+const meRow = (fields = {}) => ({
+  cols: USER_COLUMNS,
+  rows: [userRowCells({ id: 1, username: "hexwitch", ...fields })],
+});
+
+test("create_reply sanitizes and attaches a comment", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    if (sql.startsWith("SELECT id FROM posts")) {
+      return { cols: ["id"], rows: [[intCell(9)]] };
+    }
+    if (sql.startsWith("INSERT INTO post_replies")) return { write: true };
+    if (sql.includes("FROM post_replies r JOIN users")) {
+      return {
+        cols: ["id", "post_id", "user_id", "body", "username"],
+        rows: [
+          [
+            intCell(4),
+            intCell(9),
+            intCell(1),
+            textCell("nice bucket"),
+            textCell("hexwitch"),
+          ],
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await createReply(LINK_ENV, {
+      token: sessionToken(1),
+      post_id: 9,
+      body: "\x1b[31mnice\x1b[0m bucket",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.reply.body, "nice bucket");
+    const write = stub.writes.find((entry) =>
+      entry.sql.startsWith("INSERT INTO post_replies"),
+    );
+    assert.ok(write);
+    assert.equal(write.args[2], "nice bucket");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("create_reply refuses filtered text before writing", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    if (sql.startsWith("SELECT id FROM posts")) {
+      return { cols: ["id"], rows: [[intCell(9)]] };
+    }
+    return null;
+  });
+  clearWordListCache();
+  try {
+    const response = await createReply(
+      { ...LINK_ENV, ENAID_BLOCKED_TERMS: "meanie" },
+      { token: sessionToken(1), post_id: 9, body: "hey m3anie" },
+    );
+    const data = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(data.code, "blocked");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    clearWordListCache();
+    stub.restore();
+  }
+});
+
+test("create_reply rejects an empty or oversized body", async () => {
+  const stub = tursoStub((sql) =>
+    sql === "SELECT * FROM users WHERE id = ?" ? meRow() : null,
+  );
+  try {
+    const empty = await createReply(LINK_ENV, {
+      token: sessionToken(1),
+      post_id: 9,
+      body: "   ",
+    });
+    assert.equal(empty.status, 400);
+    const huge = await createReply(LINK_ENV, {
+      token: sessionToken(1),
+      post_id: 9,
+      body: "x".repeat(501),
+    });
+    assert.equal(huge.status, 400);
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("delete_reply is limited to the author or an [owner]", async () => {
+  let me = 2;
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: me, username: "hexwitch", is_owner: 0 })],
+      };
+    }
+    if (sql.startsWith("SELECT id, user_id FROM post_replies")) {
+      return { cols: ["id", "user_id"], rows: [[intCell(5), intCell(1)]] };
+    }
+    if (sql.startsWith("DELETE FROM post_replies")) return { write: true };
+    return null;
+  });
+  try {
+    const denied = await deleteReply(LINK_ENV, {
+      token: sessionToken(2),
+      reply_id: 5,
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(stub.writes.length, 0);
+
+    me = 1;
+    const allowed = await deleteReply(LINK_ENV, {
+      token: sessionToken(1),
+      reply_id: 5,
+    });
+    assert.equal(allowed.status, 200);
+    assert.ok(
+      stub.writes.some((entry) => entry.sql.startsWith("DELETE FROM post_replies")),
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+// -------------------------------------------------------- direct messages
+
+test("send_dm resolves a handle and stores an unread message", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    if (sql.includes("FROM users WHERE username = ?")) {
+      return { cols: ["id"], rows: [[intCell(2)]] };
+    }
+    if (sql.startsWith("INSERT INTO direct_messages")) {
+      return { write: true, affected: 1 };
+    }
+    return null;
+  });
+  try {
+    const response = await sendDm(LINK_ENV, {
+      token: sessionToken(1),
+      username: "@crt_kid",
+      body: "hello there",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.recipient_id, 2);
+    const write = stub.writes.find((entry) =>
+      entry.sql.startsWith("INSERT INTO direct_messages"),
+    );
+    assert.ok(write);
+    assert.deepEqual(write.args.slice(0, 3), ["1", "2", "hello there"]);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_dm refuses a self-message and filtered text", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    if (sql.includes("FROM users WHERE username = ?")) {
+      return { cols: ["id"], rows: [[intCell(2)]] };
+    }
+    return null;
+  });
+  clearWordListCache();
+  try {
+    const self = await sendDm(LINK_ENV, {
+      token: sessionToken(1),
+      recipient_id: 1,
+      body: "hi me",
+    });
+    assert.equal(self.status, 400);
+
+    const blocked = await sendDm(
+      { ...LINK_ENV, ENAID_BLOCKED_TERMS: "meanie" },
+      { token: sessionToken(1), username: "crt_kid", body: "hey meanie" },
+    );
+    assert.equal(blocked.status, 400);
+    assert.equal((await blocked.json()).code, "blocked");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    clearWordListCache();
+    stub.restore();
+  }
+});
+
+test("mark_dms_read reports how many messages it flipped", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    if (sql.startsWith("UPDATE direct_messages SET is_read = 1")) {
+      return { write: true, affected: 3 };
+    }
+    return null;
+  });
+  try {
+    const response = await markDmsRead(LINK_ENV, { token: sessionToken(1) });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.marked, 3);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_state attaches replies, conversations and the owner ban list", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meRow({ is_owner: 1, username: "orparton" });
+    }
+    if (sql.includes("FROM users ORDER BY username")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({ id: 1, username: "orparton", is_owner: 1 }),
+          userRowCells({ id: 2, username: "crt_kid" }),
+        ],
+      };
+    }
+    if (sql.includes("FROM posts ORDER BY")) {
+      return {
+        cols: ["id", "user_id", "caption", "code_snippet", "language", "created_at"],
+        rows: [
+          [
+            intCell(9),
+            intCell(2),
+            textCell("token bucket"),
+            textCell("pub struct Bucket;"),
+            textCell("rust"),
+            textCell("2026-01-01 10:00"),
+          ],
+        ],
+      };
+    }
+    if (sql.includes("FROM post_replies r JOIN users")) {
+      return {
+        cols: ["id", "post_id", "user_id", "body", "created_at", "username"],
+        rows: [
+          [
+            intCell(4),
+            intCell(9),
+            intCell(2),
+            textCell("nice"),
+            textCell("2026-01-01 10:05"),
+            textCell("crt_kid"),
+          ],
+        ],
+      };
+    }
+    if (sql.includes("FROM direct_messages")) {
+      return {
+        cols: ["id", "sender_id", "recipient_id", "body", "is_read", "created_at"],
+        rows: [
+          [
+            intCell(1),
+            intCell(2),
+            intCell(1),
+            textCell("ping"),
+            intCell(0),
+            textCell("2026-01-01 10:06"),
+          ],
+          [
+            intCell(2),
+            intCell(1),
+            intCell(2),
+            textCell("pong"),
+            intCell(1),
+            textCell("2026-01-01 10:07"),
+          ],
+        ],
+      };
+    }
+    if (sql.includes("FROM banned_usernames")) {
+      return { cols: ["username"], rows: [[textCell("hexwitch")]] };
+    }
+    return { cols: [], rows: [] };
+  });
+  try {
+    const response = await getState(LINK_ENV, { token: sessionToken(1) });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.posts[0].reply_count, 1);
+    assert.equal(data.posts[0].replies[0].body, "nice");
+    assert.equal(data.dm_conversations[0].peer_id, 2);
+    assert.equal(data.dm_conversations[0].username, "crt_kid");
+    assert.equal(data.dm_conversations[0].unread, 1);
+    assert.equal(data.unread_dm_count, 1);
+    assert.deepEqual(data.banned_usernames, ["hexwitch"]);
   } finally {
     stub.restore();
   }

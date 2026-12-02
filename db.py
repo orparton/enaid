@@ -45,6 +45,10 @@ STATUSES = ("online", "away", "offline")
 PASSCODE_MIN = 6
 PASSCODE_MAX = 128
 FEED_LIMIT = 60
+MAX_REPLY = 500
+MAX_DM = 1000
+REPLY_LIMIT = 2000
+DM_LIMIT = 500
 
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 DEFAULT_ACCENT = "#7bd88f"
@@ -95,6 +99,18 @@ _LEET_TABLE = str.maketrans(
     }
 )
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+# Terminal escapes and control characters never belong in a reply or a DM.
+# Mirrors ascii_anim.sanitize_text: SGR colour is not wanted here either, so
+# every escape sequence goes, leaving plain, single-font text.
+_UNSAFE_BODY = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[P^_X][^\x1b]*(?:\x1b\\)?"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[@-~]"
+    r"|\x1b"
+    r"|[\x00-\x08\x0b-\x1f\x7f]"
+)
 
 # ------------------------------------------------------------------- badges
 #
@@ -558,6 +574,77 @@ def check_blocked(*values: Any, env: dict[str, str] | None = None) -> None:
         raise EnaidError(BLOCKED_CONTENT_ERROR)
 
 
+def sanitize_body(value: Any) -> str:
+    """Strip terminal escapes and control characters from a reply or DM."""
+    return _UNSAFE_BODY.sub("", str(value or "")).strip()
+
+
+def clean_body(value: Any, limit: int, label: str) -> str:
+    """Sanitize one reply/message body and enforce its length ceiling."""
+    body = sanitize_body(value)
+    if not body:
+        raise EnaidError(f"a {label} is required")
+    if len(body) > limit:
+        raise EnaidError(f"a {label} must be under {limit} chars")
+    return body
+
+
+def build_dm_conversations(
+    messages: Sequence[dict[str, Any]],
+    me_id: int,
+    users: Any,
+) -> list[dict[str, Any]]:
+    """Group flat DM rows into the two-pane inbox's conversation threads."""
+    me = int(me_id)
+    if isinstance(users, dict):
+        lookup = {int(key): value for key, value in users.items()}
+    else:
+        lookup = {int(user.get("id") or 0): user for user in users}
+
+    threads: dict[int, dict[str, Any]] = {}
+    for message in messages:
+        sender = int(message.get("sender_id") or 0)
+        recipient = int(message.get("recipient_id") or 0)
+        if me not in (sender, recipient):
+            continue
+        peer_id = recipient if sender == me else sender
+        thread = threads.setdefault(
+            peer_id,
+            {
+                "peer_id": peer_id,
+                "username": "",
+                "accent_color": DEFAULT_ACCENT,
+                "unread": 0,
+                "messages": [],
+                "last_at": "",
+            },
+        )
+        thread["messages"].append(dict(message))
+        if recipient == me and int(message.get("is_read") or 0) == 0:
+            thread["unread"] += 1
+        thread["last_at"] = str(message.get("created_at") or "")
+
+    for peer_id, thread in threads.items():
+        peer = lookup.get(peer_id) or {}
+        if peer:
+            thread["username"] = str(peer.get("username") or "")
+            thread["accent_color"] = str(
+                peer.get("accent_color") or DEFAULT_ACCENT
+            )
+        thread["messages"].sort(
+            key=lambda message: (
+                str(message.get("created_at") or ""),
+                int(message.get("id") or 0),
+            )
+        )
+
+    return sorted(
+        threads.values(),
+        key=lambda thread: (thread["last_at"], thread["peer_id"]),
+        reverse=True,
+    )
+
+
 def _normalized_handle(username: Any) -> str:
     """The form a handle is stored and looked up in ``banned_usernames``."""
     return str(username or "").strip().lstrip("@").lower()
@@ -927,9 +1014,9 @@ class SQLiteBackend:
         return self._decorate([_public_user(row) for row in rows])
 
     async def grant_badge(
-        self, actor_id: int, user_id: int, badge: str
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
     ) -> dict[str, Any]:
-        """[owner]-only: append one custom lowercase badge to a user row."""
+        """[owner]-only: grant or remove one custom lowercase badge."""
         actor = self.conn.execute(
             "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
@@ -944,7 +1031,16 @@ class SQLiteBackend:
             raise EnaidError("no such user")
 
         extras = parse_extra_badges(target["extra_badges"])
-        if name not in extras:
+        if remove:
+            if name not in extras:
+                raise EnaidError("that operator does not hold that badge")
+            extras = [item for item in extras if item != name]
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET extra_badges = ? WHERE id = ?",
+                    (",".join(extras), int(user_id)),
+                )
+        elif name not in extras:
             if len(extras) >= MAX_CUSTOM_BADGES:
                 raise EnaidError(
                     f"that operator already holds {MAX_CUSTOM_BADGES} custom badges"
@@ -1211,22 +1307,156 @@ class SQLiteBackend:
 
     # ------------------------------------------------------------------ posts
 
+    def _replies_by_post(self) -> dict[int, list[dict[str, Any]]]:
+        """Every reply in the feed snapshot, grouped by post, oldest first."""
+        rows = self.conn.execute(
+            """SELECT r.*, u.username, u.accent_color, u.is_owner AS author_owner
+               FROM post_replies r
+               JOIN users u ON u.id = r.user_id
+               ORDER BY r.created_at ASC, r.id ASC
+               LIMIT ?""",
+            (REPLY_LIMIT,),
+        ).fetchall()
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            grouped.setdefault(int(row["post_id"]), []).append(dict(row))
+        return grouped
+
     async def list_posts(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """SELECT p.*, u.username, u.accent_color, u.is_owner AS author_owner,
-                      u.status AS author_status
+                      u.status AS author_status,
+                      (SELECT COUNT(*) FROM post_replies r
+                        WHERE r.post_id = p.id) AS reply_count
                FROM posts p
                JOIN users u ON u.id = p.user_id
                ORDER BY p.created_at DESC, p.id DESC"""
         ).fetchall()
         authors = {int(user["id"]): user for user in await self.all_users()}
+        replies = self._replies_by_post()
         posts: list[dict[str, Any]] = []
         for row in rows:
             post = dict(row)
             author = authors.get(int(post["user_id"]), {})
             post["author_badges"] = list(author.get("badges") or [])
+            post["replies"] = replies.get(int(post["id"]), [])
+            post["reply_count"] = max(
+                len(post["replies"]), int(post.get("reply_count") or 0)
+            )
             posts.append(post)
         return posts
+
+    async def list_replies(self, post_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT r.*, u.username, u.accent_color, u.is_owner AS author_owner
+               FROM post_replies r
+               JOIN users u ON u.id = r.user_id
+               WHERE r.post_id = ?
+               ORDER BY r.created_at ASC, r.id ASC
+               LIMIT ?""",
+            (int(post_id), REPLY_LIMIT),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        """Add one comment to a post after sanitizing and filtering it."""
+        body = clean_body(body, MAX_REPLY, "reply")
+        check_blocked(body)
+        found = self.conn.execute(
+            "SELECT id FROM posts WHERE id = ?", (int(post_id),)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO post_replies (post_id, user_id, body, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (int(post_id), int(user_id), body, _fmt(datetime.now())),
+            )
+        reply_id = int(cursor.lastrowid or 0)
+        for reply in await self.list_replies(int(post_id)):
+            if int(reply["id"]) == reply_id:
+                return reply
+        raise EnaidError("could not save that reply")
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        """Remove a reply: its author, or an [owner], and nobody else."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        owner_flag = 1 if actor is not None and int(actor["is_owner"] or 0) == 1 else 0
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM post_replies WHERE id = ? AND (user_id = ? OR ? = 1)",
+                (int(reply_id), int(actor_id), owner_flag),
+            )
+        if cursor.rowcount == 0:
+            raise EnaidError(
+                "that reply is gone, or only its author or an [owner] can delete it"
+            )
+
+    # -------------------------------------------------------- direct messages
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        """Send one private message after sanitizing and filtering it."""
+        body = clean_body(body, MAX_DM, "message")
+        check_blocked(body)
+        if int(sender_id) == int(recipient_id):
+            raise EnaidError("you cannot message yourself")
+        target = self.conn.execute(
+            "SELECT id FROM users WHERE id = ?", (int(recipient_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such operator")
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO direct_messages
+                     (sender_id, recipient_id, body, is_read, created_at)
+                   VALUES (?, ?, ?, 0, ?)""",
+                (int(sender_id), int(recipient_id), body, _fmt(datetime.now())),
+            )
+        return int(cursor.lastrowid or 0)
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        """Mark every message addressed to this operator as read."""
+        with self.conn:
+            cursor = self.conn.execute(
+                """UPDATE direct_messages SET is_read = 1
+                   WHERE recipient_id = ? AND is_read = 0""",
+                (int(user_id),),
+            )
+        return max(0, int(cursor.rowcount or 0))
+
+    def _dm_messages(self, user_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT * FROM direct_messages
+               WHERE sender_id = ? OR recipient_id = ?
+               ORDER BY created_at ASC, id ASC
+               LIMIT ?""",
+            (int(user_id), int(user_id), DM_LIMIT),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    async def dm_conversations(
+        self, user_id: int
+    ) -> list[dict[str, Any]]:
+        users = await self.all_users()
+        return build_dm_conversations(
+            self._dm_messages(int(user_id)), int(user_id), users
+        )
+
+    async def unread_dm_count(self, user_id: int) -> int:
+        row = self.conn.execute(
+            """SELECT COUNT(*) FROM direct_messages
+               WHERE recipient_id = ? AND is_read = 0""",
+            (int(user_id),),
+        ).fetchone()
+        return int(row[0] if row else 0)
 
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
@@ -1354,6 +1584,17 @@ class SQLiteBackend:
                       OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
                 (int(user_id), int(user_id)),
             )
+            self.conn.execute(
+                """DELETE FROM post_replies
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                """DELETE FROM direct_messages
+                   WHERE sender_id = ? OR recipient_id = ?""",
+                (int(user_id), int(user_id)),
+            )
             self.conn.execute("DELETE FROM posts WHERE user_id = ?", (int(user_id),))
             self.conn.execute(
                 "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
@@ -1379,6 +1620,18 @@ class SQLiteBackend:
         if cursor.rowcount == 0:
             raise EnaidError("that handle is not banned")
         return handle
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        """[owner]-only: every permanently locked handle, sorted."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can list banned usernames")
+        rows = self.conn.execute(
+            "SELECT username FROM banned_usernames ORDER BY username"
+        ).fetchall()
+        return [str(row["username"]) for row in rows]
 
     # ------------------------------------------------------------- friendships
 
@@ -1472,6 +1725,9 @@ class StateBackend:
         self._users: dict[int, dict[str, Any]] = {}
         self._posts: list[dict[str, Any]] = []
         self._links: dict[tuple[int, int], str] = {}
+        self._replies: dict[int, list[dict[str, Any]]] = {}
+        self._dms: list[dict[str, Any]] = []
+        self._unread: int | None = None
         self._loaded = False
         self._me_id: int | None = None
         self._token: str | None = None
@@ -1495,6 +1751,8 @@ class StateBackend:
         users: Sequence[dict[str, Any]],
         posts: Sequence[dict[str, Any]],
         links: Sequence[dict[str, Any]],
+        dms: Sequence[dict[str, Any]] | None = None,
+        unread: int | None = None,
     ) -> None:
         early_ids = early_member_ids(users)
         self._users = {}
@@ -1529,16 +1787,29 @@ class StateBackend:
             if int(post.get("is_pinned") or 0) == 1
         ]
         self._posts = []
+        self._replies = {}
         for post in window:
             row = dict(post)
             # a relay from before yank counts existed sends no column at all
             row["yanks"] = max(0, int(row.get("yanks") or 0))
             row["is_pinned"] = 1 if int(row.get("is_pinned") or 0) else 0
+            replies = row.get("replies")
+            row["replies"] = (
+                [dict(reply) for reply in replies if isinstance(reply, dict)]
+                if isinstance(replies, list)
+                else []
+            )
+            row["reply_count"] = max(
+                len(row["replies"]), int(row.get("reply_count") or 0)
+            )
+            self._replies[int(row["id"])] = row["replies"]
             self._posts.append(row)
         self._links = {
             (int(link["user_id"]), int(link["friend_id"])): str(link["status"])
             for link in links
         }
+        self._dms = [dict(message) for message in (dms or [])]
+        self._unread = None if unread is None else max(0, int(unread))
         self._loaded = True
 
     async def _ensure(self) -> None:
@@ -1584,6 +1855,28 @@ class StateBackend:
             rows.append(row)
         return rows
 
+    async def list_replies(self, post_id: int) -> list[dict[str, Any]]:
+        await self._ensure()
+        return [dict(reply) for reply in self._replies.get(int(post_id), [])]
+
+    async def dm_conversations(
+        self, user_id: int
+    ) -> list[dict[str, Any]]:
+        await self._ensure()
+        return build_dm_conversations(self._dms, int(user_id), self._users)
+
+    async def unread_dm_count(self, user_id: int) -> int:
+        await self._ensure()
+        me = int(user_id)
+        if self._unread is not None and me == int(self._me_id or 0):
+            return self._unread
+        return sum(
+            1
+            for message in self._dms
+            if int(message.get("recipient_id") or 0) == me
+            and int(message.get("is_read") or 0) == 0
+        )
+
     async def friend_count(self, user_id: int) -> int:
         await self._ensure()
         return sum(
@@ -1612,6 +1905,25 @@ class StateBackend:
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         raise NotImplementedError
 
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        raise NotImplementedError
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        raise NotImplementedError
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        raise NotImplementedError
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        raise NotImplementedError
+
     async def unban_username(self, actor_id: int, username: str) -> str:
         raise NotImplementedError
 
@@ -1624,7 +1936,7 @@ class StateBackend:
         raise NotImplementedError
 
     async def grant_badge(
-        self, actor_id: int, user_id: int, badge: str
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -1759,7 +2071,18 @@ class TursoBackend(StateBackend):
                 pass  # duplicate column: the database already has it
 
     async def refresh(self) -> None:
-        users, posts, links, languages, given, received, friends = await self._batch(
+        me = int(self._me_id or 0)
+        (
+            users,
+            posts,
+            links,
+            languages,
+            given,
+            received,
+            friends,
+            replies,
+            dms,
+        ) = await self._batch(
             [
                 ("SELECT * FROM users", ()),
                 (
@@ -1771,6 +2094,22 @@ class TursoBackend(StateBackend):
                 (BADGE_YANKS_GIVEN_SQL, ()),
                 (BADGE_YANKS_RECEIVED_SQL, ()),
                 (BADGE_FRIENDS_SQL, ()),
+                (
+                    """SELECT r.*, u.username, u.accent_color,
+                              u.is_owner AS author_owner
+                       FROM post_replies r
+                       JOIN users u ON u.id = r.user_id
+                       ORDER BY r.created_at ASC, r.id ASC
+                       LIMIT ?""",
+                    (REPLY_LIMIT,),
+                ),
+                (
+                    """SELECT * FROM direct_messages
+                       WHERE sender_id = ? OR recipient_id = ?
+                       ORDER BY created_at ASC, id ASC
+                       LIMIT ?""",
+                    (me, me, DM_LIMIT),
+                ),
             ]
         )
         stats = build_badge_stats(
@@ -1779,11 +2118,24 @@ class TursoBackend(StateBackend):
             received["rows"],
             friends["rows"],
         )
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for reply in replies["rows"]:
+            grouped.setdefault(int(reply.get("post_id") or 0), []).append(reply)
+        for post in posts["rows"]:
+            post_replies = grouped.get(int(post.get("id") or 0), [])
+            post["replies"] = post_replies
+            post["reply_count"] = len(post_replies)
+
         early_ids = early_member_ids(users["rows"])
         decorated = [
             decorate_user(user, stats, early_ids=early_ids) for user in users["rows"]
         ]
-        self._install(decorated, posts["rows"], links["rows"])
+        self._install(
+            decorated,
+            posts["rows"],
+            links["rows"],
+            dms=dms["rows"],
+        )
 
     # ------------------------------------------------------------------ users
 
@@ -1995,9 +2347,9 @@ class TursoBackend(StateBackend):
         return dict(user)
 
     async def grant_badge(
-        self, actor_id: int, user_id: int, badge: str
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
     ) -> dict[str, Any]:
-        """[owner]-only: append one custom lowercase badge to a user row."""
+        """[owner]-only: grant or remove one custom lowercase badge."""
         actor = await self.get_user_by_id(actor_id)
         if not is_owner(actor):
             raise EnaidError("only an [owner] can grant a badge")
@@ -2008,7 +2360,20 @@ class TursoBackend(StateBackend):
             raise EnaidError("no such user")
 
         extras = parse_extra_badges(target.get("extra_badges"))
-        if name not in extras:
+        if remove:
+            if name not in extras:
+                raise EnaidError("that operator does not hold that badge")
+            extras = [item for item in extras if item != name]
+            await self._write(
+                [
+                    (
+                        "UPDATE users SET extra_badges = ? WHERE id = ?",
+                        (",".join(extras), int(user_id)),
+                    )
+                ]
+            )
+            await self.refresh()
+        elif name not in extras:
             if len(extras) >= MAX_CUSTOM_BADGES:
                 raise EnaidError(
                     f"that operator already holds {MAX_CUSTOM_BADGES} custom badges"
@@ -2174,6 +2539,97 @@ class TursoBackend(StateBackend):
         await self.refresh()
         return bool(pinned)
 
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        """Add one comment to a post after sanitizing and filtering it."""
+        body = clean_body(body, MAX_REPLY, "reply")
+        check_blocked(body)
+        found = await self._batch(
+            [("SELECT id FROM posts WHERE id = ?", (int(post_id),))]
+        )
+        if not found[0]["rows"]:
+            raise EnaidError("that post is already gone")
+
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO post_replies (post_id, user_id, body, created_at)
+                       VALUES (?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (int(post_id), int(user_id), body),
+                )
+            ]
+        )
+        reply_id = int(inserted[0]["last_insert_rowid"] or 0)
+        await self.refresh()
+        for reply in self._replies.get(int(post_id), []):
+            if int(reply.get("id") or 0) == reply_id:
+                return dict(reply)
+        return {
+            "id": reply_id,
+            "post_id": int(post_id),
+            "user_id": int(user_id),
+            "body": body,
+        }
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        """Remove a reply: its author, or an [owner], and nobody else."""
+        actor = await self.get_user_by_id(actor_id)
+        owner_flag = 1 if is_owner(actor) else 0
+        result = await self._write(
+            [
+                (
+                    "DELETE FROM post_replies WHERE id = ? AND (user_id = ? OR ? = 1)",
+                    (int(reply_id), int(actor_id), owner_flag),
+                )
+            ]
+        )
+        if result[0]["affected"] == 0:
+            raise EnaidError(
+                "that reply is gone, or only its author or an [owner] can delete it"
+            )
+        await self.refresh()
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        """Send one private message after sanitizing and filtering it."""
+        body = clean_body(body, MAX_DM, "message")
+        check_blocked(body)
+        if int(sender_id) == int(recipient_id):
+            raise EnaidError("you cannot message yourself")
+        target = await self._batch(
+            [("SELECT id FROM users WHERE id = ?", (int(recipient_id),))]
+        )
+        if not target[0]["rows"]:
+            raise EnaidError("no such operator")
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO direct_messages
+                         (sender_id, recipient_id, body, is_read, created_at)
+                       VALUES (?, ?, ?, 0, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (int(sender_id), int(recipient_id), body),
+                )
+            ]
+        )
+        await self.refresh()
+        return int(inserted[0]["last_insert_rowid"] or 0)
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        """Mark every message addressed to this operator as read."""
+        result = await self._write(
+            [
+                (
+                    """UPDATE direct_messages SET is_read = 1
+                       WHERE recipient_id = ? AND is_read = 0""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        await self.refresh()
+        return max(0, int(result[0]["affected"] or 0))
+
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         """[owner] moderation: drop one account and everything it wrote."""
         actor = await self.get_user_by_id(actor_id)
@@ -2201,6 +2657,17 @@ class TursoBackend(StateBackend):
                           OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
                     (int(user_id), int(user_id)),
                 ),
+                (
+                    """DELETE FROM post_replies
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM direct_messages
+                       WHERE sender_id = ? OR recipient_id = ?""",
+                    (int(user_id), int(user_id)),
+                ),
                 ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
                 (
                     "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
@@ -2226,6 +2693,16 @@ class TursoBackend(StateBackend):
         if result[0]["affected"] == 0:
             raise EnaidError("that handle is not banned")
         return handle
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        """[owner]-only: every permanently locked handle, sorted."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can list banned usernames")
+        found = await self._batch(
+            [("SELECT username FROM banned_usernames ORDER BY username", ())]
+        )
+        return [str(row.get("username") or "") for row in found[0]["rows"]]
 
     # ------------------------------------------------------------- friendships
 
@@ -2316,10 +2793,23 @@ class RelayBackend(StateBackend):
 
     async def refresh(self) -> None:
         data = await self._call("get_state")
+        messages: list[dict[str, Any]] = []
+        for conversation in data.get("dm_conversations") or []:
+            if not isinstance(conversation, dict):
+                continue
+            peer_id = int(conversation.get("peer_id") or 0)
+            for message in conversation.get("messages") or []:
+                if not isinstance(message, dict):
+                    continue
+                row = dict(message)
+                row.setdefault("peer_id", peer_id)
+                messages.append(row)
         self._install(
             data.get("users") or [],
             data.get("posts") or [],
             data.get("friendships") or [],
+            dms=messages,
+            unread=int(data.get("unread_dm_count") or 0),
         )
 
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
@@ -2450,20 +2940,68 @@ class RelayBackend(StateBackend):
         return str(data.get("username") or _normalized_handle(username))
 
     async def grant_badge(
-        self, actor_id: int, user_id: int, badge: str
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
     ) -> dict[str, Any]:
-        """The worker re-checks is_owner, then awards one custom badge."""
+        """The worker re-checks is_owner, then grants or removes one badge."""
         self._require_self(actor_id)
         await self._call(
             "grant_badge",
             user_id=int(user_id),
             badge=normalize_granted_badge(badge),
+            remove=1 if remove else 0,
         )
         await self.refresh()
         user = self._users.get(int(user_id))
         if user is None:
             raise EnaidError("no such user")
         return dict(user)
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        """The worker sanitizes, filters and rate-limits the reply."""
+        self._require_self(user_id)
+        data = await self._call("create_reply", post_id=int(post_id), body=body)
+        await self.refresh()
+        reply = data.get("reply")
+        return dict(reply) if isinstance(reply, dict) else {}
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        """The worker re-checks author-or-[owner] against the signed token."""
+        self._require_self(actor_id)
+        await self._call("delete_reply", reply_id=int(reply_id))
+        await self.refresh()
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        """The worker sanitizes, filters and rate-limits the message."""
+        self._require_self(sender_id)
+        data = await self._call(
+            "send_dm", recipient_id=int(recipient_id), body=body
+        )
+        await self.refresh()
+        try:
+            return int(data.get("id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        """The worker only ever marks the signed-in operator's inbox."""
+        self._require_self(user_id)
+        data = await self._call("mark_dms_read")
+        await self.refresh()
+        try:
+            return max(0, int(data.get("marked") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        """The worker includes the locked handles in an owner's get_state."""
+        self._require_self(actor_id)
+        data = await self._call("get_state")
+        handles = data.get("banned_usernames")
+        return [str(handle) for handle in handles] if isinstance(handles, list) else []
 
     async def _accept_friend(self, me_id: int, other_id: int) -> None:
         self._require_self(me_id)
@@ -2561,9 +3099,43 @@ class Database:
         return await self.backend.unban_username(actor_id, username)
 
     async def grant_badge(
-        self, actor_id: int, user_id: int, badge: str
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
     ) -> dict[str, Any]:
-        return await self.backend.grant_badge(actor_id, user_id, badge)
+        return await self.backend.grant_badge(
+            actor_id, user_id, badge, remove=remove
+        )
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        return await self.backend.banned_usernames(actor_id)
+
+    # replies
+    async def list_replies(self, post_id: int) -> list[dict[str, Any]]:
+        return await self.backend.list_replies(post_id)
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        return await self.backend.create_reply(user_id, post_id, body)
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        await self.backend.delete_reply(actor_id, reply_id)
+
+    # direct messages
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        return await self.backend.send_dm(sender_id, recipient_id, body)
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        return await self.backend.mark_dms_read(user_id)
+
+    async def dm_conversations(
+        self, user_id: int
+    ) -> list[dict[str, Any]]:
+        return await self.backend.dm_conversations(user_id)
+
+    async def unread_dm_count(self, user_id: int) -> int:
+        return await self.backend.unread_dm_count(user_id)
 
     # friendships
     async def friend_count(self, user_id: int) -> int:

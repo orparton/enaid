@@ -91,7 +91,10 @@ to point at your own relay.
 | `b` | open the `[ BADGES ]` progress card |
 | `y` | yank the selected snippet to the clipboard (counts once per user) |
 | `d` | delete the selected post (author or `[owner]`; asks once) |
+| `r` | open the selected post's `[ REPLIES ]` thread and post a comment |
+| `i` | open the two-pane `[ INBOX // DMs ]` (shows an unread count when nonzero) |
 | `p` | pin/unpin the selected post (`[owner]` only) |
+| `x` | open the `[ MODERATION // OWNER ]` console (`[owner]` only) |
 | `tab` | cycle the feed filter |
 | `1`–`6` | jump to one filter |
 | `q` | quit |
@@ -214,7 +217,7 @@ Only needed if you forked the project; the public relay already exists.
 | `login_or_register` | `username`, `passcode` | none (registers or verifies) |
 | `github_login` | `access_token` | none — verified against `api.github.com` |
 | `link_github` | `access_token` | token — links github to the signed-in account |
-| `get_state` | — | none (read-only snapshot) |
+| `get_state` | optional `token` | none (read-only; a token adds that user's inbox and, for `[owner]`, the banned handles) |
 | `create_post` | `caption`, `code_snippet`, `language` | token |
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?`, `github_only?` | token |
 | `toggle_friend` | `target_id` | token |
@@ -223,7 +226,11 @@ Only needed if you forked the project; the public relay already exists.
 | `delete_post` | `post_id` | token — author, or `[owner]` |
 | `ban_user` | `user_id` | token — `[owner]`, never itself; records a permanent handle ban |
 | `unban_username` | `username` | token — `[owner]`; lifts a permanent handle ban |
-| `grant_badge` | `user_id`, `badge` | token — `[owner]`; custom lowercase badges only |
+| `grant_badge` | `user_id`, `badge`, `remove?` | token — `[owner]`; grants, or removes with `remove: 1` |
+| `create_reply` | `post_id`, `body` | token — max 500 chars, filtered |
+| `delete_reply` | `reply_id` | token — reply author, or `[owner]` |
+| `send_dm` | `recipient_id` or `username`, `body` | token — max 1,000 chars, filtered |
+| `mark_dms_read` | — | token — marks the caller's received messages read |
 
 A successful login returns an opaque session token, `<user id>.<expiry>.<hmac>`:
 signed with HMAC-SHA256 under `ENAID_SESSION_SECRET` and checked with
@@ -240,6 +247,15 @@ lowercased username in `banned_usernames` before the row disappears, so
 `login_or_register` and `github_login` both refuse it with `This username has
 been permanently banned.` (`403`, code `banned`). An `[owner]` can lift a
 mistaken ban with `unban_username`.
+
+Replies and private messages are first-class rows (`post_replies` and
+`direct_messages`). Every post in `get_state` carries its `replies` list and
+`reply_count`, which the feed renders as `[replies: N]`; `r` opens the thread,
+where `enter` posts and `d` removes a selected reply you wrote (an `[owner]`
+can remove anyone's). DMs are split into conversations by peer, with
+`unread_dm_count` and `is_read` driving the footer's `i:inbox (N)` badge; the
+inbox re-checks every 5 seconds while it is open. Both are sanitized for ANSI
+and control characters, length-limited, rate-limited, and filtered like posts.
 
 Submissions are filtered server-side before they reach the database. The relay
 fetches the two newline-delimited lists from `BurntRouter/filtered-word-lists`
