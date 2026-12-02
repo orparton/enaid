@@ -79,7 +79,7 @@ class ModerationConsoleTests(WaveTwoBase):
         with self.assertRaises(db.EnaidError) as caught:
             await self.backend.banned_usernames(self.member["id"])
         self.assertEqual(
-            str(caught.exception), "only an [owner] can list banned usernames"
+            str(caught.exception), "only an [owner] or [mod] can list banned usernames"
         )
 
     async def test_a_badge_can_be_granted_and_removed(self):

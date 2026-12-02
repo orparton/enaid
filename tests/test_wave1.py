@@ -82,7 +82,9 @@ class PinPostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(self.owner["is_owner"]), 1)
         with self.assertRaises(db.EnaidError) as caught:
             await self.backend.pin_post(self.member["id"], self.first)
-        self.assertEqual(str(caught.exception), "only an [owner] can pin a post")
+        self.assertEqual(
+            str(caught.exception), "only an [owner] or [mod] can pin a post"
+        )
         self.assertEqual(await self._pinned_ids(), [])
 
     async def test_the_owner_pins_a_post(self):

@@ -26,6 +26,7 @@ import worker, {
   passcodeNeedsRehash,
   pinPost,
   sendDm,
+  setMod,
   unbanUsername,
   updateProfile,
   verifyPasscode,
@@ -171,8 +172,10 @@ test("badges are lowercase, canonical order, extras last", () => {
     }),
     new Set([2]),
   );
-  // a non-owner earns every badge except [owner]
-  const expected = BADGE_ORDER.filter((name) => name !== "owner");
+  // identity flags are not earned: [owner] and [mod] need the row's flags
+  const expected = BADGE_ORDER.filter(
+    (name) => name !== "owner" && name !== "mod",
+  );
   assert.deepEqual(earned, [...expected, "vip", "bug-hunter"]);
   assert.ok(earned.every((name) => name === name.toLowerCase()));
 });
@@ -187,7 +190,7 @@ test("extras are lowercased, validated and never override earned badges", () => 
 
 test("priority covers every built-in badge", () => {
   assert.deepEqual(new Set(BADGE_PRIORITY), new Set(BADGE_ORDER));
-  assert.deepEqual(BADGE_PRIORITY.slice(0, 2), ["owner", "legend"]);
+  assert.deepEqual(BADGE_PRIORITY.slice(0, 2), ["owner", "mod"]);
 });
 
 // ------------------------------------------------------------------ linking
@@ -665,7 +668,7 @@ test("pin_post is refused for a non-owner session", async () => {
     const data = await response.json();
     assert.equal(response.status, 403);
     assert.equal(data.code, "forbidden");
-    assert.equal(data.error, "only an [owner] can pin a post");
+    assert.equal(data.error, "only an [owner] or [mod] can pin a post");
     assert.equal(state.writes.length, 0);
   } finally {
     stub.restore();
@@ -875,10 +878,12 @@ test("ban_user records the lowercase handle before deleting the account", async 
         rows: [userRowCells({ id: 1, username: "orparton", is_owner: 1 })],
       };
     }
-    if (sql.startsWith("SELECT id, username, is_owner FROM users")) {
+    if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
       return {
-        cols: ["id", "username", "is_owner"],
-        rows: [[intCell(7), textCell("HexWitch"), intCell(0)]],
+        cols: ["id", "username", "is_owner", "is_mod"],
+        rows: [
+          [intCell(7), textCell("HexWitch"), intCell(0), intCell(0)],
+        ],
       };
     }
     if (sql.startsWith("INSERT INTO banned_usernames")) return { write: true };
@@ -1015,7 +1020,10 @@ test("unban_username is [owner]-only", async () => {
     });
     const data = await response.json();
     assert.equal(response.status, 403);
-    assert.equal(data.error, "only an [owner] can unban a username");
+    assert.equal(
+      data.error,
+      "only an [owner] or [mod] can unban a username",
+    );
     assert.equal(stub.writes.length, 0);
   } finally {
     stub.restore();
@@ -1979,4 +1987,332 @@ test("OPTIONS preflight is rejected cleanly without CORS headers", async () => {
   const body = await response.json();
   assert.equal(body.ok, false);
   assert.equal(body.code, "method");
+});
+
+// -------------------------------------------------------------- [mod] role
+
+// USER_COLUMNS predates is_mod, so mod tests extend the row with the flag.
+const MOD_COLUMNS = [...USER_COLUMNS, "is_mod"];
+
+function modRowCells({
+  id = 7,
+  username = "hexwitch",
+  is_owner = 0,
+  is_mod = 0,
+} = {}) {
+  return [...userRowCells({ id, username, is_owner }), intCell(is_mod)];
+}
+
+function meModRow(fields = {}) {
+  return { cols: MOD_COLUMNS, rows: [modRowCells(fields)] };
+}
+
+/** A stub whose currentUser row and target row are resolved by user id. */
+function stubModRows(rows, extra) {
+  return tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      const rowsFor = rows[args[0]];
+      return rowsFor ? meModRow(rowsFor) : null;
+    }
+    return extra ? extra(sql, args) : null;
+  });
+}
+
+test("[owner] promotes and demotes a [mod]", async () => {
+  let flag = 0;
+  const stub = stubModRows(
+    {
+      "1": { id: 1, username: "orparton", is_owner: 1 },
+      get "7"() {
+        return { id: 7, username: "hexwitch", is_mod: flag };
+      },
+    },
+    (sql, args) => {
+      if (sql.startsWith("SELECT id, username, is_owner FROM users")) {
+        return {
+          cols: ["id", "username", "is_owner"],
+          rows: [[intCell(7), textCell("hexwitch"), intCell(0)]],
+        };
+      }
+      if (sql.startsWith("UPDATE users SET is_mod")) {
+        flag = Number(args[0]);
+        return { write: true };
+      }
+      return null;
+    },
+  );
+  try {
+    let response = await setMod(LINK_ENV, {
+      token: sessionToken(1),
+      user_id: 7,
+      is_mod: 1,
+    });
+    let data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.user.is_mod, 1);
+    assert.deepEqual(stub.writes[0].args, ["1", "7"]);
+
+    response = await setMod(LINK_ENV, {
+      token: sessionToken(1),
+      user_id: 7,
+      is_mod: 0,
+    });
+    data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.user.is_mod, 0);
+    assert.equal(flag, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("set_mod is refused for a regular session", async () => {
+  const stub = stubModRows({ "2": { id: 2, username: "alice" } });
+  try {
+    const response = await setMod(LINK_ENV, {
+      token: sessionToken(2),
+      user_id: 7,
+      is_mod: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.code, "forbidden");
+    assert.equal(data.error, "only an [owner] can change moderator status");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] cannot appoint another [mod]", async () => {
+  const stub = stubModRows({ "7": { id: 7, username: "hexwitch", is_mod: 1 } });
+  try {
+    const response = await setMod(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+      is_mod: 1,
+    });
+    assert.equal(response.status, 403);
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("set_mod refuses to appoint the [owner]", async () => {
+  const stub = stubModRows(
+    { "1": { id: 1, username: "orparton", is_owner: 1 } },
+    (sql) =>
+      sql.startsWith("SELECT id, username, is_owner FROM users")
+        ? {
+            cols: ["id", "username", "is_owner"],
+            rows: [[intCell(1), textCell("orparton"), intCell(1)]],
+          }
+        : null,
+  );
+  try {
+    const response = await setMod(LINK_ENV, {
+      token: sessionToken(1),
+      user_id: 1,
+      is_mod: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "the [owner] account cannot be a moderator");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] may delete any post and any reply", async () => {
+  const stub = stubModRows(
+    { "7": { id: 7, username: "hexwitch", is_mod: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT id, user_id FROM posts")) {
+        return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(3)]] };
+      }
+      if (sql.startsWith("SELECT id, user_id FROM post_replies")) {
+        return { cols: ["id", "user_id"], rows: [[intCell(4), intCell(3)]] };
+      }
+      if (sql.startsWith("DELETE")) return { write: true };
+      return null;
+    },
+  );
+  try {
+    const post = await deletePost(LINK_ENV, {
+      token: sessionToken(7),
+      post_id: 9,
+    });
+    assert.equal(post.status, 200);
+    const reply = await deleteReply(LINK_ENV, {
+      token: sessionToken(7),
+      reply_id: 4,
+    });
+    assert.equal(reply.status, 200);
+    assert.ok(stub.writes.some((write) => write.sql.includes("DELETE FROM posts")));
+    assert.ok(
+      stub.writes.some((write) => write.sql.includes("DELETE FROM post_replies")),
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] may pin a post", async () => {
+  const stub = stubModRows(
+    { "7": { id: 7, username: "hexwitch", is_mod: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT id, is_pinned FROM posts")) {
+        return { cols: ["id", "is_pinned"], rows: [[intCell(9), intCell(0)]] };
+      }
+      if (sql.startsWith("UPDATE posts")) return { write: true };
+      return null;
+    },
+  );
+  try {
+    const response = await pinPost(LINK_ENV, {
+      token: sessionToken(7),
+      post_id: 9,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.pinned, 1);
+    assert.ok(stub.writes.some((write) => write.sql.includes("is_pinned = 1")));
+  } finally {
+    stub.restore();
+  }
+});
+
+function stubBanTarget(target) {
+  return stubModRows(
+    {
+      "1": { id: 1, username: "orparton", is_owner: 1 },
+      "7": { id: 7, username: "hexwitch", is_mod: 1 },
+    },
+    (sql) => {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+        return {
+          cols: ["id", "username", "is_owner", "is_mod"],
+          rows: [[
+            intCell(target.id),
+            textCell(target.username),
+            intCell(target.is_owner),
+            intCell(target.is_mod),
+          ]],
+        };
+      }
+      if (sql.startsWith("INSERT INTO banned_usernames")) return { write: true };
+      if (sql.startsWith("DELETE")) return { write: true };
+      return null;
+    },
+  );
+}
+
+test("a [mod] may ban and unban a regular user", async () => {
+  const stub = stubBanTarget({
+    id: 3,
+    username: "crt_kid",
+    is_owner: 0,
+    is_mod: 0,
+  });
+  try {
+    const response = await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+    });
+    assert.equal(response.status, 200);
+    const recorded = stub.writes.find((write) =>
+      write.sql.includes("INSERT INTO banned_usernames"),
+    );
+    assert.ok(recorded);
+    assert.equal(recorded.args[0], "crt_kid");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] cannot ban the [owner]", async () => {
+  const stub = stubBanTarget({
+    id: 1,
+    username: "orparton",
+    is_owner: 1,
+    is_mod: 0,
+  });
+  try {
+    const response = await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "cannot ban the [owner] account");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] cannot ban another [mod]", async () => {
+  const stub = stubBanTarget({
+    id: 3,
+    username: "tty_wizard",
+    is_owner: 0,
+    is_mod: 1,
+  });
+  try {
+    const response = await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "a [mod] cannot ban another [mod]");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("the [owner] may still ban a [mod]", async () => {
+  const stub = stubBanTarget({
+    id: 3,
+    username: "tty_wizard",
+    is_owner: 0,
+    is_mod: 1,
+  });
+  try {
+    const response = await banUser(LINK_ENV, {
+      token: sessionToken(1),
+      user_id: 3,
+    });
+    assert.equal(response.status, 200);
+    assert.ok(stub.writes.some((write) => write.sql.includes("DELETE FROM users")));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("grant_badge stays [owner]-only for a [mod]", async () => {
+  const stub = stubModRows({ "7": { id: 7, username: "hexwitch", is_mod: 1 } });
+  try {
+    const response = await grantBadge(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+      badge: "vip",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "only an [owner] can grant a badge");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] is marked in the badge list and priority", () => {
+  assert.ok(computeBadges(operator({ id: 7, is_mod: 1 })).includes("mod"));
+  assert.ok(!computeBadges(operator({ id: 7 })).includes("mod"));
+  assert.equal(BADGE_ORDER.indexOf("mod"), BADGE_ORDER.indexOf("owner") + 1);
+  assert.equal(BADGE_PRIORITY.indexOf("mod"), BADGE_PRIORITY.indexOf("owner") + 1);
 });

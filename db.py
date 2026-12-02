@@ -153,6 +153,7 @@ _UNSAFE_BODY = re.compile(
 # badges an [owner] hands out live in users.extra_badges, comma-separated.
 BADGE_ORDER = (
     "owner",
+    "mod",
     "gh",
     "early",
     "coder",
@@ -170,6 +171,7 @@ BADGE_ORDER = (
 # Compact rows (feed headers, [ USERS ]) show the first three of these.
 BADGE_PRIORITY = (
     "owner",
+    "mod",
     "legend",
     "gh",
     "architect",
@@ -437,6 +439,8 @@ def compute_badges(
     owner = int(user.get("is_owner") or 0) == 1
     if owner:
         earned.add("owner")
+    if int(user.get("is_mod") or 0) == 1:
+        earned.add("mod")
     if int(user.get("github_id") or 0) > 0:
         earned.add("gh")
     if not owner and _early_member(user_id, early_ids):
@@ -485,6 +489,11 @@ def badge_progress(
     )
     progress: dict[str, tuple[int, int, str]] = {
         "owner": (1 if int(user.get("is_owner") or 0) == 1 else 0, 1, "official account"),
+        "mod": (
+            1 if int(user.get("is_mod") or 0) == 1 else 0,
+            1,
+            "community moderator (appointed by owner)",
+        ),
         "gh": (
             1 if int(user.get("github_id") or 0) > 0 else 0,
             1,
@@ -565,6 +574,12 @@ def owner_handle() -> str:
 def is_owner(user: dict[str, Any] | None) -> bool:
     """True for the official account, which may moderate the shared feed."""
     return int((user or {}).get("is_owner") or 0) == 1
+
+
+def is_moderator(user: dict[str, Any] | None) -> bool:
+    """True for the [owner] and for any operator the owner appointed as [mod]."""
+    row = user or {}
+    return is_owner(row) or int(row.get("is_mod") or 0) == 1
 
 
 # --------------------------------------------------------------- github auth
@@ -974,6 +989,10 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0"
             )
+        if columns and "is_mod" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN is_mod INTEGER DEFAULT 0"
+            )
         if columns and "github_id" not in columns:
             self.conn.execute("ALTER TABLE users ADD COLUMN github_id INTEGER")
         if columns and "github_login" not in columns:
@@ -1157,6 +1176,34 @@ class SQLiteBackend:
                     (",".join(extras), int(user_id)),
                 )
 
+        user = await self.get_user_by_id(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return user
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        """[owner]-only: appoint or dismiss one [mod]."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can change moderator status")
+
+        target = self.conn.execute(
+            "SELECT username, is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError("the [owner] account cannot be a moderator")
+
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET is_mod = ? WHERE id = ?",
+                (1 if is_mod else 0, int(user_id)),
+            )
         user = await self.get_user_by_id(int(user_id))
         if user is None:
             raise EnaidError("no such user")
@@ -1541,19 +1588,21 @@ class SQLiteBackend:
         raise EnaidError("could not save that reply")
 
     async def delete_reply(self, actor_id: int, reply_id: int) -> None:
-        """Remove a reply: its author, or an [owner], and nobody else."""
+        """Remove a reply: its author, a [mod] or an [owner]."""
         actor = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
-        owner_flag = 1 if actor is not None and int(actor["is_owner"] or 0) == 1 else 0
+        moderator_flag = (
+            1 if actor is not None and is_moderator(dict(actor)) else 0
+        )
         with self.conn:
             cursor = self.conn.execute(
                 "DELETE FROM post_replies WHERE id = ? AND (user_id = ? OR ? = 1)",
-                (int(reply_id), int(actor_id), owner_flag),
+                (int(reply_id), int(actor_id), moderator_flag),
             )
         if cursor.rowcount == 0:
             raise EnaidError(
-                "that reply is gone, or only its author or an [owner] can delete it"
+                "that reply is gone, or only its author or a moderator can delete it"
             )
 
     # -------------------------------------------------------- direct messages
@@ -1629,15 +1678,17 @@ class SQLiteBackend:
         return int(cursor.lastrowid or 0)
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
-        """Remove a post: its author, or an [owner], and nobody else."""
+        """Remove a post: its author, a [mod] or an [owner]."""
         actor = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(user_id),)
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(user_id),)
         ).fetchone()
-        owner_flag = 1 if actor is not None and int(actor["is_owner"] or 0) == 1 else 0
+        moderator_flag = (
+            1 if actor is not None and is_moderator(dict(actor)) else 0
+        )
         with self.conn:
             cursor = self.conn.execute(
                 "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
-                (int(post_id), int(user_id), owner_flag),
+                (int(post_id), int(user_id), moderator_flag),
             )
             if cursor.rowcount:
                 self.conn.execute(
@@ -1645,20 +1696,20 @@ class SQLiteBackend:
                 )
         if cursor.rowcount == 0:
             raise EnaidError(
-                "that post is gone, or only its author or an [owner] can delete it"
+                "that post is gone, or only its author or a moderator can delete it"
             )
 
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
-        """[owner]-only: toggle one post as the feed's single pinned post.
+        """[owner]/[mod]: toggle one post as the feed's single pinned post.
 
         Pinning always clears the previous pin first, so at most one post is
         ever pinned; pressing again on the pinned post unpins it.
         """
         actor = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
-        if actor is None or int(actor["is_owner"] or 0) != 1:
-            raise EnaidError("only an [owner] can pin a post")
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can pin a post")
 
         post_id = int(post_id)
         found = self.conn.execute(
@@ -1712,22 +1763,25 @@ class SQLiteBackend:
         return int((row["yanks"] if row else 0) or 0)
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
-        """[owner] moderation: drop one account and everything it wrote."""
+        """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
-        if actor is None or int(actor["is_owner"] or 0) != 1:
-            raise EnaidError("only an [owner] can ban a user")
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can ban a user")
         if int(actor_id) == int(user_id):
-            raise EnaidError("an [owner] cannot ban their own account")
+            raise EnaidError("you cannot ban your own account")
 
         target = self.conn.execute(
-            "SELECT username, is_owner FROM users WHERE id = ?", (int(user_id),)
+            "SELECT username, is_owner, is_mod FROM users WHERE id = ?",
+            (int(user_id),),
         ).fetchone()
         if target is None:
             raise EnaidError("no such user")
         if int(target["is_owner"] or 0) == 1:
             raise EnaidError("cannot ban the [owner] account")
+        if not is_owner(dict(actor)) and int(target["is_mod"] or 0) == 1:
+            raise EnaidError("a [mod] cannot ban another [mod]")
 
         with self.conn:
             # the handle outlives the row: record it before the account goes
@@ -1761,12 +1815,12 @@ class SQLiteBackend:
             self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
 
     async def unban_username(self, actor_id: int, username: str) -> str:
-        """[owner]-only: lift a permanent handle ban."""
+        """[owner]/[mod]: lift a permanent handle ban."""
         actor = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
-        if actor is None or int(actor["is_owner"] or 0) != 1:
-            raise EnaidError("only an [owner] can unban a username")
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can unban a username")
 
         handle = _normalized_handle(username)
         if not handle:
@@ -1780,12 +1834,12 @@ class SQLiteBackend:
         return handle
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
-        """[owner]-only: every permanently locked handle, sorted."""
+        """[owner]/[mod]: every permanently locked handle, sorted."""
         actor = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
-        if actor is None or int(actor["is_owner"] or 0) != 1:
-            raise EnaidError("only an [owner] can list banned usernames")
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can list banned usernames")
         rows = self.conn.execute(
             "SELECT username FROM banned_usernames ORDER BY username"
         ).fetchall()
@@ -2101,6 +2155,11 @@ class StateBackend:
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
     async def friend_action(self, me_id: int, other_id: int) -> str:
         if int(me_id) == int(other_id):
             return "self"
@@ -2219,6 +2278,7 @@ class TursoBackend(StateBackend):
         for ddl in (
             "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN is_mod INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN github_id INTEGER",
             "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0",
@@ -2567,6 +2627,34 @@ class TursoBackend(StateBackend):
             raise EnaidError("no such user")
         return updated
 
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        """[owner]-only: appoint or dismiss one [mod]."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can change moderator status")
+
+        target = await self.get_user_by_id(user_id)
+        if target is None:
+            raise EnaidError("no such user")
+        if is_owner(target):
+            raise EnaidError("the [owner] account cannot be a moderator")
+
+        await self._write(
+            [
+                (
+                    "UPDATE users SET is_mod = ? WHERE id = ?",
+                    (1 if is_mod else 0, int(user_id)),
+                )
+            ]
+        )
+        await self.refresh()
+        updated = await self.get_user_by_id(int(user_id))
+        if updated is None:
+            raise EnaidError("no such user")
+        return updated
+
     async def update_profile(
         self,
         user_id: int,
@@ -2678,7 +2766,11 @@ class TursoBackend(StateBackend):
             [
                 (
                     "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
-                    (int(post_id), int(user_id), 1 if is_owner(actor) else 0),
+                    (
+                        int(post_id),
+                        int(user_id),
+                        1 if is_moderator(actor) else 0,
+                    ),
                 ),
                 (
                     """DELETE FROM post_replies
@@ -2696,7 +2788,7 @@ class TursoBackend(StateBackend):
         )
         if result[0]["affected"] == 0:
             raise EnaidError(
-                "that post is gone, or only its author or an [owner] can delete it"
+                "that post is gone, or only its author or a moderator can delete it"
             )
         await self.refresh()
 
@@ -2731,10 +2823,10 @@ class TursoBackend(StateBackend):
         return count
 
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
-        """[owner]-only: toggle one post as the feed's single pinned post."""
+        """[owner]/[mod]: toggle one post as the feed's single pinned post."""
         actor = await self.get_user_by_id(actor_id)
-        if not is_owner(actor):
-            raise EnaidError("only an [owner] can pin a post")
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can pin a post")
 
         post_id = int(post_id)
         found = await self._batch(
@@ -2792,20 +2884,20 @@ class TursoBackend(StateBackend):
         }
 
     async def delete_reply(self, actor_id: int, reply_id: int) -> None:
-        """Remove a reply: its author, or an [owner], and nobody else."""
+        """Remove a reply: its author, a [mod] or an [owner]."""
         actor = await self.get_user_by_id(actor_id)
-        owner_flag = 1 if is_owner(actor) else 0
+        moderator_flag = 1 if is_moderator(actor) else 0
         result = await self._write(
             [
                 (
                     "DELETE FROM post_replies WHERE id = ? AND (user_id = ? OR ? = 1)",
-                    (int(reply_id), int(actor_id), owner_flag),
+                    (int(reply_id), int(actor_id), moderator_flag),
                 )
             ]
         )
         if result[0]["affected"] == 0:
             raise EnaidError(
-                "that reply is gone, or only its author or an [owner] can delete it"
+                "that reply is gone, or only its author or a moderator can delete it"
             )
         await self.refresh()
 
@@ -2850,17 +2942,19 @@ class TursoBackend(StateBackend):
         return max(0, int(result[0]["affected"] or 0))
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
-        """[owner] moderation: drop one account and everything it wrote."""
+        """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = await self.get_user_by_id(actor_id)
-        if not is_owner(actor):
-            raise EnaidError("only an [owner] can ban a user")
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can ban a user")
         if int(actor_id) == int(user_id):
-            raise EnaidError("an [owner] cannot ban their own account")
+            raise EnaidError("you cannot ban your own account")
         target = await self.get_user_by_id(user_id)
         if target is None:
             raise EnaidError("no such user")
         if is_owner(target):
             raise EnaidError("cannot ban the [owner] account")
+        if not is_owner(actor) and int(target.get("is_mod") or 0) == 1:
+            raise EnaidError("a [mod] cannot ban another [mod]")
 
         await self._write(
             [
@@ -2898,10 +2992,10 @@ class TursoBackend(StateBackend):
         await self.refresh()
 
     async def unban_username(self, actor_id: int, username: str) -> str:
-        """[owner]-only: lift a permanent handle ban."""
+        """[owner]/[mod]: lift a permanent handle ban."""
         actor = await self.get_user_by_id(actor_id)
-        if not is_owner(actor):
-            raise EnaidError("only an [owner] can unban a username")
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can unban a username")
 
         handle = _normalized_handle(username)
         if not handle:
@@ -2914,10 +3008,10 @@ class TursoBackend(StateBackend):
         return handle
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
-        """[owner]-only: every permanently locked handle, sorted."""
+        """[owner]/[mod]: every permanently locked handle, sorted."""
         actor = await self.get_user_by_id(actor_id)
-        if not is_owner(actor):
-            raise EnaidError("only an [owner] can list banned usernames")
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can list banned usernames")
         found = await self._batch(
             [("SELECT username FROM banned_usernames ORDER BY username", ())]
         )
@@ -3193,6 +3287,20 @@ class RelayBackend(StateBackend):
             raise EnaidError("no such user")
         return dict(user)
 
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        """The worker re-checks is_owner, then promotes or demotes one [mod]."""
+        self._require_self(actor_id)
+        await self._call(
+            "set_mod", user_id=int(user_id), is_mod=1 if is_mod else 0
+        )
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return dict(user)
+
     async def create_reply(
         self, user_id: int, post_id: int, body: str
     ) -> dict[str, Any]:
@@ -3344,6 +3452,11 @@ class Database:
         return await self.backend.grant_badge(
             actor_id, user_id, badge, remove=remove
         )
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        return await self.backend.set_mod(actor_id, user_id, is_mod=is_mod)
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
         return await self.backend.banned_usernames(actor_id)

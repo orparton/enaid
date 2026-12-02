@@ -24,7 +24,7 @@ from db import (
     Database,
     EnaidError,
     configure,
-    is_owner,
+    is_moderator,
 )
 from widgets import (
     AMBER,
@@ -96,20 +96,20 @@ KEYBINDS = [
     ("q", "quit"),
 ]
 
-# Only the official account can pin or moderate, so these keys appear only
-# there -- inserted just before the tab/quit pair.
-OWNER_KEYBINDS = [("p", "pin"), ("x", "mod")]
-OWNER_KEYBIND_INDEX = 12
+# Only the [owner] and appointed [mod]s can pin or moderate, so these keys
+# appear only there -- inserted just before the tab/quit pair.
+MOD_KEYBINDS = [("p", "pin"), ("x", "mod")]
+MOD_KEYBIND_INDEX = 12
 
 
-def keybar_text(owner: bool = False, unread: int = 0) -> Text:
+def keybar_text(moderator: bool = False, unread: int = 0) -> Text:
     """The footer: every key, plus the unread inbox count when it is nonzero."""
     entries: list[tuple[str, str]] = [
         (keys, f"inbox ({unread})" if keys == "i" and unread > 0 else label)
         for keys, label in KEYBINDS
     ]
-    if owner:
-        entries[OWNER_KEYBIND_INDEX:OWNER_KEYBIND_INDEX] = list(OWNER_KEYBINDS)
+    if moderator:
+        entries[MOD_KEYBIND_INDEX:MOD_KEYBIND_INDEX] = list(MOD_KEYBINDS)
 
     bar = Text()
     for index, (keys, label) in enumerate(entries):
@@ -139,6 +139,7 @@ def _fingerprint(
         me["accent_color"],
         me["status"],
         me.get("is_owner", 0),
+        me.get("is_mod", 0),
         tuple(me.get("badges") or ()),
         int(unread or 0),
         tuple(
@@ -466,7 +467,7 @@ class MainScreen(Screen):
         """Repaint the footer, including the unread inbox badge."""
         try:
             self.query_one("#keybar", Static).update(
-                keybar_text(is_owner(self.app.operator or {}), self._unread)
+                keybar_text(is_moderator(self.app.operator or {}), self._unread)
             )
         except NoMatches:
             pass
@@ -882,10 +883,10 @@ class MainScreen(Screen):
         if post is None:
             self.flash("no post selected")
             return
-        if post["user_id"] != self.app.operator["id"] and not is_owner(
+        if post["user_id"] != self.app.operator["id"] and not is_moderator(
             self.app.operator
         ):
-            self.flash("only the author or an [owner] can delete that post")
+            self.flash("only the author or a moderator can delete that post")
             return
         post_id = post["id"]
         self.app.push_screen(
@@ -940,9 +941,9 @@ class MainScreen(Screen):
     # ------------------------------------------------------------------- pinned
 
     async def action_pin_post(self) -> None:
-        """`p`: [owner]-only pin/unpin of the selected post."""
-        if not is_owner(self.app.operator):
-            self.flash("only an [owner] can pin a post")
+        """`p`: [owner]/[mod] pin/unpin of the selected post."""
+        if not is_moderator(self.app.operator):
+            self.flash("only an [owner] or [mod] can pin a post")
             return
         post = self.feed.current_post()
         if post is None:
@@ -1073,9 +1074,9 @@ class MainScreen(Screen):
         )
 
     def action_mod(self) -> None:
-        """`x`: the [owner]-only moderation console."""
-        if not is_owner(self.app.operator or {}):
-            self.flash("only an [owner] can open moderation")
+        """`x`: the moderation console, open to the [owner] and [mod]s."""
+        if not is_moderator(self.app.operator or {}):
+            self.flash("only an [owner] or [mod] can open moderation")
             return
         self.app.push_screen(
             ModerationModal(self.app.operator or {}), self._after_mod

@@ -10,6 +10,8 @@
 -- still verify and are upgraded on the next correct login.
 -- is_owner marks the official account (ENAID_OWNER_HANDLE, default orparton).
 -- It is set by the backend, never accepted from a client request.
+-- is_mod marks a community moderator the [owner] appointed; the backend sets
+-- it only through the owner-only set_mod action.
 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -20,6 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
     accent_color TEXT NOT NULL DEFAULT '#7bd88f',
     status TEXT NOT NULL DEFAULT 'offline',
     is_owner INTEGER NOT NULL DEFAULT 0,
+    is_mod INTEGER DEFAULT 0,
     -- the verified github account id, once an operator signs in with github
     github_id INTEGER,
     -- the verified github login, kept so the profile can show who is linked
@@ -60,7 +63,7 @@ CREATE TABLE IF NOT EXISTS banned_usernames (
 );
 
 -- Comments on a post. A reply belongs to one post and one author, and can
--- be removed by that author or by an [owner].
+-- be removed by that author, a [mod] or an [owner].
 CREATE TABLE IF NOT EXISTS post_replies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,

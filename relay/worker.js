@@ -24,9 +24,12 @@
  *   delete_account    {token}                       only the signed-in, non-[owner] row
  *   toggle_friend     {token, target_id}
  *   yank_post         {token, post_id}              -> {yanks}, once per user
- *   delete_post       {token, post_id}              author or [owner] only
- *   ban_user          {token, user_id}              [owner] only, never itself
+ *   delete_post       {token, post_id}              author, [mod] or [owner]
+ *   pin_post          {token, post_id}              [mod] or [owner]
+ *   ban_user          {token, user_id}              [mod] or [owner], never the owner
+ *   unban_username    {token, username}             [mod] or [owner]
  *   grant_badge       {token, user_id, badge}       [owner] only, custom badges
+ *   set_mod           {token, user_id, is_mod}      [owner] only, appoints a [mod]
  *
  * Every write is scoped to the caller's own row: the token is the identity, so
  * a request can never edit someone else's profile, or post as someone else.
@@ -53,6 +56,7 @@ const ACTIONS = new Set([
   "ban_user",
   "unban_username",
   "grant_badge",
+  "set_mod",
   "create_reply",
   "delete_reply",
   "send_dm",
@@ -126,6 +130,7 @@ const WEAK_PASSCODE_ERROR =
 // only custom badges an [owner] awards live in users.extra_badges.
 const BADGE_ORDER = [
   "owner",
+  "mod",
   "gh",
   "early",
   "coder",
@@ -141,6 +146,7 @@ const BADGE_ORDER = [
 ];
 const BADGE_PRIORITY = [
   "owner",
+  "mod",
   "legend",
   "gh",
   "architect",
@@ -280,6 +286,7 @@ const SCHEMA = [
      accent_color TEXT NOT NULL DEFAULT '#7bd88f',
      status TEXT NOT NULL DEFAULT 'offline',
      is_owner INTEGER NOT NULL DEFAULT 0,
+     is_mod INTEGER DEFAULT 0,
      github_id INTEGER,
      github_login TEXT NOT NULL DEFAULT '',
      github_only INTEGER DEFAULT 0,
@@ -345,6 +352,7 @@ const SCHEMA = [
 const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN is_mod INTEGER DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN github_id INTEGER`,
   `ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0`,
@@ -533,6 +541,15 @@ function isOwnerRow(row) {
   return Number(row?.is_owner || 0) === 1;
 }
 
+function isModRow(row) {
+  return Number(row?.is_mod || 0) === 1;
+}
+
+/** [owner] and appointed [mod]s may moderate; only the [owner] appoints mods. */
+function isModeratorRow(row) {
+  return isOwnerRow(row) || isModRow(row);
+}
+
 /** Whether passcode login is closed: an explicit lock, or an owner with github. */
 function githubOnlyLocked(row) {
   if (Number(row?.github_only || 0) === 1) return true;
@@ -577,6 +594,7 @@ function computeBadges(user, stats = {}, earlyIds = null) {
   const yanksReceived = badgeCount(stats.yanks_received);
 
   if (owner) earned.add("owner");
+  if (isModRow(user)) earned.add("mod");
   if (badgeCount(user?.github_id) > 0) earned.add("gh");
   const early = earlyIds instanceof Set
     ? earlyIds.has(id)
@@ -1595,7 +1613,7 @@ async function getState(env, body = {}, request = null) {
       (sum, thread) => sum + thread.unread,
       0,
     );
-    if (isOwnerRow(me.row)) {
+    if (isModeratorRow(me.row)) {
       const [banned] = await runBatch(env, [
         { sql: "SELECT username FROM banned_usernames ORDER BY username" },
       ]);
@@ -1821,8 +1839,8 @@ async function yankPost(env, body) {
 async function pinPost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
-  if (!isOwnerRow(me.row)) {
-    return fail("only an [owner] can pin a post", 403, "forbidden");
+  if (!isModeratorRow(me.row)) {
+    return fail("only an [owner] or [mod] can pin a post", 403, "forbidden");
   }
 
   const postId = Number(body.post_id);
@@ -1862,9 +1880,13 @@ async function deletePost(env, body) {
   const post = found.rows[0];
   if (!post) return fail("that post is already gone", 404);
 
-  // author, or the official account -- never anyone else
-  if (Number(post.user_id) !== me.id && !isOwnerRow(me.row)) {
-    return fail("only the author or an [owner] can delete that post", 403);
+  // author, an appointed [mod], or the official account -- never anyone else
+  if (Number(post.user_id) !== me.id && !isModeratorRow(me.row)) {
+    return fail(
+      "only the author, a [mod] or an [owner] can delete that post",
+      403,
+      "forbidden",
+    );
   }
 
   // the thread and dedup rows go with the post, so no orphan or count
@@ -1887,22 +1909,29 @@ async function deletePost(env, body) {
 async function banUser(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
-  if (!isOwnerRow(me.row)) {
-    return fail("only an [owner] can ban a user", 403, "forbidden");
+  if (!isModeratorRow(me.row)) {
+    return fail("only an [owner] or [mod] can ban a user", 403, "forbidden");
   }
 
   const targetId = Number(body.user_id ?? body.target_id);
   if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
   if (targetId === me.id) {
-    return fail("an [owner] cannot ban their own account", 403, "forbidden");
+    return fail("you cannot ban your own account", 403, "forbidden");
   }
 
   const [found] = await runBatch(env, [
-    { sql: "SELECT id, username, is_owner FROM users WHERE id = ?", args: [targetId] },
+    {
+      sql: "SELECT id, username, is_owner, is_mod FROM users WHERE id = ?",
+      args: [targetId],
+    },
   ]);
   const target = found.rows[0];
   if (!target) return fail("no such user", 404);
   if (isOwnerRow(target)) return fail("cannot ban the [owner] account", 403, "forbidden");
+  // a [mod] is a peer of the others: only the [owner] may remove one
+  if (!isOwnerRow(me.row) && isModRow(target)) {
+    return fail("a [mod] cannot ban another [mod]", 403, "forbidden");
+  }
 
   // yank rows first (the target's own presses and every press on its posts),
   // then the posts, the friendship edges both ways, and the account: no orphan
@@ -1947,8 +1976,8 @@ async function banUser(env, body) {
 async function unbanUsername(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
-  if (!isOwnerRow(me.row)) {
-    return fail("only an [owner] can unban a username", 403, "forbidden");
+  if (!isModeratorRow(me.row)) {
+    return fail("only an [owner] or [mod] can unban a username", 403, "forbidden");
   }
 
   const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
@@ -2024,6 +2053,48 @@ async function grantBadge(env, body) {
   return json({ ok: true, user: publicUser(again.rows[0]) });
 }
 
+/**
+ * [owner]-only: appoint or dismiss one [mod].
+ *
+ * The [owner] account itself is never a target: it already moderates through
+ * is_owner, and a second flag on it would blur which role granted what.
+ */
+async function setMod(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isOwnerRow(me.row)) {
+    return fail("only an [owner] can change moderator status", 403, "forbidden");
+  }
+
+  const targetId = Number(body.user_id ?? body.target_id);
+  if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
+  const promote = body.is_mod === true || body.is_mod === 1 || body.is_mod === "1";
+
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT id, username, is_owner FROM users WHERE id = ?",
+      args: [targetId],
+    },
+  ]);
+  const target = found.rows[0];
+  if (!target) return fail("no such user", 404);
+  if (isOwnerRow(target)) {
+    return fail("the [owner] account cannot be a moderator", 403, "forbidden");
+  }
+
+  await runWrite(env, [
+    {
+      sql: "UPDATE users SET is_mod = ? WHERE id = ?",
+      args: [promote ? 1 : 0, targetId],
+    },
+  ]);
+
+  const [again] = await runBatch(env, [
+    { sql: "SELECT * FROM users WHERE id = ?", args: [targetId] },
+  ]);
+  return json({ ok: true, user: publicUser(again.rows[0]) });
+}
+
 /** Add one comment to a post: sanitized, filtered and rate-limited. */
 async function createReply(env, body) {
   const me = await currentUser(env, body.token);
@@ -2079,8 +2150,12 @@ async function deleteReply(env, body) {
   ]);
   const reply = found.rows[0];
   if (!reply) return fail("that reply is already gone", 404);
-  if (Number(reply.user_id) !== me.id && !isOwnerRow(me.row)) {
-    return fail("only the author or an [owner] can delete that reply", 403);
+  if (Number(reply.user_id) !== me.id && !isModeratorRow(me.row)) {
+    return fail(
+      "only the author, a [mod] or an [owner] can delete that reply",
+      403,
+      "forbidden",
+    );
   }
 
   await runWrite(env, [
@@ -2269,6 +2344,8 @@ export default {
           return await unbanUsername(env, body);
         case "grant_badge":
           return await grantBadge(env, body);
+        case "set_mod":
+          return await setMod(env, body);
         case "create_reply":
           return await createReply(env, body);
         case "delete_reply":
@@ -2316,6 +2393,7 @@ export {
   parseExtraBadges,
   pinPost,
   sendDm,
+  setMod,
   unbanUsername,
   updateProfile,
 };

@@ -59,6 +59,7 @@ HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 # Every badge has its own hue, so a feed of tiered operators reads at a glance.
 BADGE_COLORS = {
     "owner": "#ffb000",
+    "mod": "#10b981",
     "gh": "#c9d1d9",
     "early": "#ff8c69",
     "coder": "#38bdf8",
@@ -199,6 +200,9 @@ def _progress_line(badge: str, user: dict[str, Any], stats: dict[str, Any]) -> s
     if badge == "early":
         # the rule itself is the description: the owner is not in the running
         return label
+    if badge == "mod":
+        # the appointment rule is the whole description, at every state
+        return label
     if badge in ("owner", "gh"):
         return "unlocked" if current >= target else label
     return f"{current}/{target} {label}"
@@ -291,7 +295,7 @@ def post_kind(post: dict[str, Any]) -> str:
 
 
 def pinned(post: dict[str, Any]) -> bool:
-    """Whether an [owner] pinned this post to the top of the feed."""
+    """Whether a moderator pinned this post to the top of the feed."""
     try:
         return int(post.get("is_pinned") or 0) == 1
     except (TypeError, ValueError):
@@ -1933,7 +1937,7 @@ class InboxModal(ModalScreen[bool]):
 
 
 class ModerationModal(ModalScreen[bool]):
-    """`[ MODERATION // OWNER ]`: ban, unban, and custom badge grants."""
+    """`[ MODERATION ]`: ban, unban, badge grants and [mod] appointments."""
 
     BINDINGS = [Binding("escape", "close", "close", show=False)]
 
@@ -1946,6 +1950,10 @@ class ModerationModal(ModalScreen[bool]):
     @property
     def _me_id(self) -> int:
         return int(self.me.get("id") or 0)
+
+    @property
+    def _is_owner(self) -> bool:
+        return is_owner(self.me)
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="mod-modal", classes="modal"):
@@ -1978,38 +1986,63 @@ class ModerationModal(ModalScreen[bool]):
                 widget_id="mod-unban-go",
                 classes="github-button",
             )
-            yield Static(
-                Text("custom badge  //  grant or remove", style=MUTED),
-                classes="field-label",
-            )
-            yield Input(
-                placeholder="@username",
-                max_length=17,
-                id="mod-badge-user",
-                classes="compact-input",
-            )
-            yield Input(
-                placeholder="lowercase tag: vip, bug-hunter",
-                max_length=24,
-                id="mod-badge-tag",
-                classes="compact-input",
-            )
-            with Horizontal(classes="mod-badge-actions"):
-                yield ActionLabel(
-                    "[ GRANT BADGE ]",
-                    widget_id="mod-badge-grant",
-                    classes="github-button",
+            if self._is_owner:
+                yield Static(
+                    Text("custom badge  //  grant or remove", style=MUTED),
+                    classes="field-label",
                 )
-                yield ActionLabel(
-                    "[ REMOVE BADGE ]",
-                    widget_id="mod-badge-remove",
-                    classes="github-button",
+                yield Input(
+                    placeholder="@username",
+                    max_length=17,
+                    id="mod-badge-user",
+                    classes="compact-input",
                 )
+                yield Input(
+                    placeholder="lowercase tag: vip, bug-hunter",
+                    max_length=24,
+                    id="mod-badge-tag",
+                    classes="compact-input",
+                )
+                with Horizontal(classes="mod-badge-actions"):
+                    yield ActionLabel(
+                        "[ GRANT BADGE ]",
+                        widget_id="mod-badge-grant",
+                        classes="github-button",
+                    )
+                    yield ActionLabel(
+                        "[ REMOVE BADGE ]",
+                        widget_id="mod-badge-remove",
+                        classes="github-button",
+                    )
+            if self._is_owner:
+                yield Static(
+                    Text("moderator  //  promote or demote", style=MUTED),
+                    classes="field-label",
+                )
+                yield Input(
+                    placeholder="@username",
+                    max_length=17,
+                    id="mod-promote",
+                    classes="compact-input",
+                )
+                with Horizontal(classes="mod-badge-actions"):
+                    yield ActionLabel(
+                        "[ PROMOTE MOD ]",
+                        widget_id="mod-promote-go",
+                        classes="github-button",
+                    )
+                    yield ActionLabel(
+                        "[ DEMOTE MOD ]",
+                        widget_id="mod-demote-go",
+                        classes="github-button",
+                    )
             yield Static(Text(""), id="mod-hint", classes="modal-hint")
 
     def on_mount(self) -> None:
         box = self.query_one("#mod-modal", VerticalScroll)
-        box.border_title = Text("[ MODERATION // OWNER ]")
+        box.border_title = Text(
+            "[ MODERATION // OWNER ]" if self._is_owner else "[ MODERATION // MOD ]"
+        )
         box.styles.border_title_color = AMBER
         self.query_one("#mod-ban", Input).focus()
         self.run_worker(self._reload_banned(), group="mod")
@@ -2125,6 +2158,47 @@ class ModerationModal(ModalScreen[bool]):
         self.changed = True
         action = "removed" if remove else "granted"
         self._note(f"[{tag}] {action} for @{handle}", ok=True)
+
+    @on(ActionLabel.Pressed, "#mod-promote-go")
+    async def promote_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._change_mod(True)
+
+    @on(ActionLabel.Pressed, "#mod-demote-go")
+    async def demote_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._change_mod(False)
+
+    async def _change_mod(self, promote: bool) -> None:
+        try:
+            self.query_one("#mod-promote", Input)
+        except NoMatches:
+            return  # only the [owner] sees the appointment controls
+        handle = self._handle("#mod-promote")
+        if not handle:
+            self._note("enter a @username")
+            return
+        try:
+            user = await self.app.db.get_user(handle)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        if user is None:
+            self._note("no such operator")
+            return
+        try:
+            await self.app.db.set_mod(self._me_id, int(user["id"]), is_mod=promote)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self.query_one("#mod-promote", Input).value = ""
+        self._note(
+            f"@{handle} is now a [mod]"
+            if promote
+            else f"@{handle} is no longer a [mod]",
+            ok=True,
+        )
 
     def action_close(self) -> None:
         self.dismiss(self.changed)

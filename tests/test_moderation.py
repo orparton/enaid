@@ -108,7 +108,7 @@ class BannedUsernameTests(ModerationBase):
         with self.assertRaises(db.EnaidError) as caught:
             await self.backend.unban_username(self.member["id"], "hexwitch")
         self.assertEqual(
-            str(caught.exception), "only an [owner] can unban a username"
+            str(caught.exception), "only an [owner] or [mod] can unban a username"
         )
         self.assertEqual(await self._banned_handles(), ["hexwitch"])
 

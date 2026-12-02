@@ -115,8 +115,8 @@ class ThresholdTests(unittest.TestCase):
                   yanks_received=1000, friends=3),
             early_ids={2},
         )
-        # a non-owner earns every badge except [owner]
-        expected = [name for name in BADGE_ORDER if name != "owner"]
+        # appointment is not activity: only the [owner]/[mod] flags award those
+        expected = [name for name in BADGE_ORDER if name not in ("owner", "mod")]
         self.assertEqual(earned, expected + ["vip", "bug-hunter"])
         self.assertTrue(all(name == name.lower() for name in earned))
 
@@ -126,9 +126,9 @@ class ThresholdTests(unittest.TestCase):
         )
         self.assertEqual(earned, ["vip", "bug-hunter", "ok_2"])
 
-    def test_priority_covers_every_builtin_and_starts_with_owner_legend(self):
+    def test_priority_covers_every_builtin_and_starts_with_owner_mod(self):
         self.assertEqual(set(BADGE_PRIORITY), set(BADGE_ORDER))
-        self.assertEqual(BADGE_PRIORITY[:2], ("owner", "legend"))
+        self.assertEqual(BADGE_PRIORITY[:2], ("owner", "mod"))
 
     def test_progress_counts_match_the_thresholds(self):
         progress = badge_progress(operator(id=7), stats(yanks_received=12))
@@ -174,6 +174,7 @@ class ColorRenderingTests(unittest.TestCase):
     def test_every_badge_has_its_own_documented_color(self):
         expected = {
             "owner": "#ffb000",
+            "mod": "#10b981",
             "gh": "#c9d1d9",
             "early": "#ff8c69",
             "coder": "#38bdf8",
