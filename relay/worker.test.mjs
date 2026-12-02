@@ -1949,3 +1949,34 @@ test("get_state caps posts, users, replies and DMs per sync", async () => {
     stub.restore();
   }
 });
+
+test("JSON responses carry security headers and grant no CORS origin", async () => {
+  const response = await worker.fetch(new Request("https://relay.test/"), {});
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(response.headers.get("x-frame-options"), "DENY");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("access-control-allow-origin"), null);
+});
+
+test("OPTIONS preflight is rejected cleanly without CORS headers", async () => {
+  const response = await worker.fetch(
+    new Request("https://relay.test/", {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://example.test",
+        "access-control-request-method": "POST",
+      },
+    }),
+    {},
+  );
+  assert.equal(response.status, 405);
+  assert.equal(response.headers.get("allow"), "POST");
+  assert.equal(response.headers.get("access-control-allow-origin"), null);
+  assert.equal(response.headers.get("access-control-allow-methods"), null);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  const body = await response.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.code, "method");
+});

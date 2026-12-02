@@ -355,11 +355,14 @@ const MIGRATIONS = [
 
 // --------------------------------------------------------------- utilities
 
-const CORS = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-methods": "POST, OPTIONS",
-  "access-control-allow-headers": "content-type",
-  "access-control-max-age": "86400",
+// The client is a native Python CLI, so the relay grants no cross-origin
+// browser access. Every JSON answer also refuses sniffing, framing, referrer
+// leaks and storage.
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
 };
 
 function json(body, status = 200, headers = {}) {
@@ -367,8 +370,8 @@ function json(body, status = 200, headers = {}) {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      ...CORS,
       ...headers,
+      ...SECURITY_HEADERS,
     },
   });
 }
@@ -2195,7 +2198,10 @@ async function deleteAccount(env, body) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS });
+      // No CORS headers, so a browser preflight has nothing to succeed against.
+      return fail("browser preflight is not supported", 405, "method", {
+        allow: "POST",
+      });
     }
     if (request.method === "GET") {
       return json({ ok: true, service: "enaid-relay", actions: [...ACTIONS] });
