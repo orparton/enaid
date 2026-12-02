@@ -61,7 +61,8 @@ _ESCAPE_RE = re.compile(
     r"|\x1b[ -/]*[@-~]"  # two-byte escape (ESC c, ESC 7, ESC =)
     r"|\x1b"  # a lone ESC
 )
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # keeps \t and \n
+# keeps \t and \n; strips C0, DEL and C1 (U+009B is an 8-bit CSI)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]")
 
 # One pass, because ESC is itself a control character: cleaning escapes first
 # and control characters second would strip the ESC out of the SGR sequences

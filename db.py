@@ -44,6 +44,11 @@ ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 STATUSES = ("online", "away", "offline")
 PASSCODE_MIN = 6
 PASSCODE_MAX = 128
+# Cloudflare Workers refuses PBKDF2 above 100,000 iterations, so this is the
+# strongest work factor both backends can share byte for byte.
+PBKDF2_ITERATIONS = 100_000
+PBKDF2_PREFIX = "pbkdf2_sha256"
+_PBKDF2_MAX_ITERATIONS = 1_000_000
 FEED_LIMIT = 60
 MAX_REPLY = 500
 MAX_DM = 1000
@@ -109,7 +114,8 @@ _UNSAFE_BODY = re.compile(
     r"|\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b[ -/]*[@-~]"
     r"|\x1b"
-    r"|[\x00-\x08\x0b-\x1f\x7f]"
+    # C0, DEL and the C1 range: U+009B is an 8-bit CSI, so it is an escape too
+    r"|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]"
 )
 
 # ------------------------------------------------------------------- badges
@@ -213,22 +219,60 @@ def _fmt(moment: datetime) -> str:
     return moment.strftime(TIME_FORMAT)
 
 
-def hash_passcode(passcode: str, salt: str | None = None) -> str:
-    """Salted SHA-256 in ``sha256$<salt>$<digest>`` form.
+def hash_passcode(
+    passcode: str,
+    salt: str | None = None,
+    iterations: int = PBKDF2_ITERATIONS,
+) -> str:
+    """PBKDF2-HMAC-SHA256 in ``pbkdf2_sha256$<iterations>$<salt>$<digest>``.
 
-    ``relay/worker.js`` builds the same string with WebCrypto, so a hash made
-    offline verifies over the relay and vice versa.
+    ``relay/worker.js`` derives the same bytes with WebCrypto, so a hash made
+    offline verifies over the relay and vice versa. The iteration count lives
+    in the string, which lets an old hash be verified and then upgraded.
     """
-    salt = salt or os.urandom(8).hex()
+    salt = salt or os.urandom(16).hex()
+    iterations = max(1, int(iterations))
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        passcode.encode("utf-8"),
+        bytes.fromhex(salt),
+        iterations,
+    ).hex()
+    return f"{PBKDF2_PREFIX}${iterations}${salt}${digest}"
+
+
+def _legacy_hash_passcode(passcode: str, salt: str) -> str:
+    """The pre-PBKDF2 ``sha256$<salt>$<digest>`` form, for old rows only."""
     digest = hashlib.sha256((salt + passcode).encode("utf-8")).hexdigest()
     return f"sha256${salt}${digest}"
 
 
 def verify_passcode(passcode: str, stored: str) -> bool:
     parts = (stored or "").split("$")
-    if len(parts) != 3 or parts[0] != "sha256" or not parts[1]:
-        return False
-    return hmac.compare_digest(hash_passcode(passcode, parts[1]), stored)
+    if len(parts) == 4 and parts[0] == PBKDF2_PREFIX:
+        try:
+            iterations = int(parts[1])
+            bytes.fromhex(parts[2])
+        except (TypeError, ValueError):
+            return False
+        if not 1 <= iterations <= _PBKDF2_MAX_ITERATIONS:
+            return False
+        candidate = hash_passcode(passcode, parts[2], iterations)
+        return hmac.compare_digest(candidate, stored)
+    if len(parts) == 3 and parts[0] == "sha256" and parts[1]:
+        return hmac.compare_digest(_legacy_hash_passcode(passcode, parts[1]), stored)
+    return False
+
+
+def passcode_needs_rehash(stored: str) -> bool:
+    """Whether a stored hash is legacy or weaker than today's work factor."""
+    parts = (stored or "").split("$")
+    if len(parts) != 4 or parts[0] != PBKDF2_PREFIX:
+        return True
+    try:
+        return int(parts[1]) < PBKDF2_ITERATIONS
+    except (TypeError, ValueError):
+        return True
 
 
 def validate_new_user(username: str, passcode: str) -> None:
@@ -849,6 +893,24 @@ class SQLiteBackend:
         self._conn = sqlite3.connect(self.path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+        self._restrict_file_permissions()
+
+    def _restrict_file_permissions(self) -> None:
+        """Keep the local feed, DMs and hashes readable only by this user.
+
+        SQLite creates the database with the process umask, which is commonly
+        world-readable (0644). A shared machine must not let another local
+        account open enaid.db and read private messages.
+        """
+        if os.name != "posix":
+            return
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            candidate = Path(f"{self.path}{suffix}")
+            try:
+                if candidate.exists():
+                    os.chmod(candidate, 0o600)
+            except OSError:
+                pass  # best effort: a filesystem may not support modes
 
     async def initialize(self) -> None:
         await self.connect()
@@ -1106,6 +1168,13 @@ class SQLiteBackend:
                 )
         elif not verify_passcode(passcode, row["passcode_hash"]):
             raise AuthError("passcode rejected for that handle")
+        elif passcode_needs_rehash(row["passcode_hash"]):
+            # transparently upgrade a legacy SHA-256 hash on a correct login
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                    (hash_passcode(passcode), row["id"]),
+                )
 
         with self.conn:
             self.conn.execute(
@@ -1273,6 +1342,9 @@ class SQLiteBackend:
         github_only: int | None = None,
     ) -> None:
         check_blocked(bio, status)
+        accent_color = sanitize_body(accent_color).strip().lower()
+        if not ACCENT_RE.fullmatch(accent_color):
+            raise EnaidError("accent must be a hex color like #7bd88f")
         if github_only is not None and int(github_only):
             target = self.conn.execute(
                 "SELECT github_id FROM users WHERE id = ?", (int(user_id),)
@@ -2201,6 +2273,16 @@ class TursoBackend(StateBackend):
             raise AuthError("passcode rejected for that handle")
         else:
             user_id = int(row["id"])
+            if passcode_needs_rehash(str(row["passcode_hash"])):
+                # transparently upgrade a legacy SHA-256 hash on a correct login
+                await self._write(
+                    [
+                        (
+                            "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                            (hash_passcode(passcode), user_id),
+                        )
+                    ]
+                )
 
         if not user_id:
             raise EnaidError("could not open that operator")
@@ -2405,6 +2487,9 @@ class TursoBackend(StateBackend):
         github_only: int | None = None,
     ) -> None:
         check_blocked(bio, status)
+        accent_color = sanitize_body(accent_color).strip().lower()
+        if not ACCENT_RE.fullmatch(accent_color):
+            raise EnaidError("accent must be a hex color like #7bd88f")
         if github_only is not None and int(github_only):
             target = await self._batch(
                 [("SELECT github_id FROM users WHERE id = ?", (int(user_id),))]
@@ -2466,6 +2551,12 @@ class TursoBackend(StateBackend):
                 (
                     "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
                     (int(post_id), int(user_id), 1 if is_owner(actor) else 0),
+                ),
+                (
+                    """DELETE FROM post_replies
+                       WHERE post_id = ?
+                         AND NOT EXISTS (SELECT 1 FROM posts WHERE id = ?)""",
+                    (int(post_id), int(post_id)),
                 ),
                 (
                     """DELETE FROM post_yanks

@@ -40,8 +40,12 @@ The login modal asks for a handle and a passcode:
 
 - an **unknown** `@handle` is registered with that passcode,
 - an **existing** `@handle` is verified against it,
-- the passcode is stored only as a salted SHA-256 hash (`sha256$<salt>$<digest>`),
-  never in the clear, and is never returned to any client.
+- the passcode is stored only as PBKDF2-HMAC-SHA256
+  (`pbkdf2_sha256$<iterations>$<salt>$<digest>`), never in the clear and never
+  returned to any client. Older `sha256$...` rows still verify and are
+  upgraded to PBKDF2 on the next correct login.
+- the local `enaid.db` is created `0600`, so private messages are not readable
+  by other accounts on a shared machine.
 
 The same screen offers **`[ LOGIN WITH GITHUB ]`** (click it, `Tab` to it and
 press `enter`, or `ctrl+g`). That runs GitHub's OAuth **device flow**: the

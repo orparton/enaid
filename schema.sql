@@ -5,7 +5,9 @@
 --   * direct turso  -> executed over /v2/pipeline when the tables are missing
 --   * relay worker  -> executes the same statements once per isolate
 --
--- Passcodes are never stored: only "sha256$<salt>$<digest>".
+-- Passcodes are never stored: only PBKDF2-HMAC-SHA256
+-- ("pbkdf2_sha256$<iterations>$<salt>$<digest>"). Legacy "sha256$..." rows
+-- still verify and are upgraded on the next correct login.
 -- is_owner marks the official account (ENAID_OWNER_HANDLE, default orparton).
 -- It is set by the backend, never accepted from a client request.
 

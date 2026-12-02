@@ -2,26 +2,32 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 
-import {
+import worker, {
   BADGE_ORDER,
   BADGE_PRIORITY,
   banUser,
   clearWordListCache,
   computeBadges,
+  createPost,
   createReply,
+  deletePost,
   deleteReply,
   getState,
   githubLogin,
+  grantBadge,
   hasBlockedContent,
+  hashPasscode,
   linkGithub,
   loginOrRegister,
   markDmsRead,
   normalizeForFilter,
   parseExtraBadges,
+  passcodeNeedsRehash,
   pinPost,
   sendDm,
   unbanUsername,
   updateProfile,
+  verifyPasscode,
 } from "./worker.js";
 
 // The relay fetches its curated word lists at runtime. Tests never touch the
@@ -378,6 +384,7 @@ function userRowCells({
 function tursoStub(handle) {
   const previous = globalThis.fetch;
   const writes = [];
+  const reads = [];
   globalThis.fetch = async (url, init) => {
     // an empty curated list keeps the loader quiet without reaching GitHub
     if (String(url) === BLANKET_LIST || String(url) === STANDALONE_LIST) {
@@ -402,6 +409,7 @@ function tursoStub(handle) {
         writes.push({ sql, args });
         return okResult([], [], result.affected || 0);
       }
+      reads.push({ sql, args });
       return okResult(result.cols || [], result.rows || []);
     });
     return new Response(JSON.stringify({ results }), {
@@ -409,7 +417,7 @@ function tursoStub(handle) {
       headers: { "content-type": "application/json" },
     });
   };
-  return { writes, restore: () => (globalThis.fetch = previous) };
+  return { writes, reads, restore: () => (globalThis.fetch = previous) };
 }
 
 test("passcode login is refused for a github-only account", async () => {
@@ -1391,6 +1399,342 @@ test("get_state attaches replies, conversations and the owner ban list", async (
     assert.equal(data.dm_conversations[0].unread, 1);
     assert.equal(data.unread_dm_count, 1);
     assert.deepEqual(data.banned_usernames, ["hexwitch"]);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ------------------------------------------------------------ red team
+
+const LEGACY_HASH =
+  "sha256$aabbccdd$f7ac917f3a7a4c76d1f8ac993c64cd6b6933d0d2ab6962afc16a037e1fbd1ed3";
+const PBKDF2_VECTOR =
+  "pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$dad25bfe100d04da04b032cb5d789e4a7d7488896fc64e220a6d0284df815470";
+
+test("get_state reads only the caller's DMs and counts only their unread", async () => {
+  const stub = tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meRow({ id: 2, username: "alice" });
+    }
+    if (sql.includes("FROM users ORDER BY")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({ id: 2, username: "alice" }),
+          userRowCells({ id: 3, username: "bob" }),
+        ],
+      };
+    }
+    if (sql.includes("FROM direct_messages")) {
+      return {
+        cols: ["id", "sender_id", "recipient_id", "body", "is_read", "created_at"],
+        rows: [
+          [
+            intCell(1),
+            intCell(3),
+            intCell(2),
+            textCell("for alice"),
+            intCell(0),
+            textCell("2026-01-01 10:00"),
+          ],
+          [
+            intCell(2),
+            intCell(2),
+            intCell(3),
+            textCell("from alice"),
+            intCell(1),
+            textCell("2026-01-01 10:01"),
+          ],
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await getState(LINK_ENV, { token: sessionToken(2) });
+    const data = await response.json();
+    const read = stub.reads.find((entry) => entry.sql.includes("FROM direct_messages"));
+    assert.ok(read, "the inbox query ran");
+    assert.match(read.sql, /WHERE sender_id = \? OR recipient_id = \?/);
+    assert.deepEqual(read.args, ["2", "2"]);
+    assert.equal(data.unread_dm_count, 1);
+    assert.equal(data.dm_conversations.length, 1);
+    assert.equal(data.dm_conversations[0].peer_id, 3);
+    assert.deepEqual(
+      data.dm_conversations[0].messages.map((message) => message.body),
+      ["for alice", "from alice"],
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("operator A cannot delete operator B's post or reply", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meRow({ id: 2, username: "alice", is_owner: 0 });
+    }
+    if (sql.startsWith("SELECT id, user_id FROM posts")) {
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(3)]] };
+    }
+    if (sql.startsWith("SELECT id, user_id FROM post_replies")) {
+      return { cols: ["id", "user_id"], rows: [[intCell(4), intCell(3)]] };
+    }
+    return null;
+  });
+  try {
+    const post = await deletePost(LINK_ENV, {
+      token: sessionToken(2),
+      post_id: 9,
+    });
+    assert.equal(post.status, 403);
+    const reply = await deleteReply(LINK_ENV, {
+      token: sessionToken(2),
+      reply_id: 4,
+    });
+    assert.equal(reply.status, 403);
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a non-owner session is refused every [owner] action", async () => {
+  const stub = tursoStub((sql) =>
+    sql === "SELECT * FROM users WHERE id = ?"
+      ? meRow({ id: 2, username: "alice", is_owner: 0 })
+      : null,
+  );
+  try {
+    const attempts = [
+      [pinPost, { post_id: 9 }],
+      [banUser, { user_id: 3 }],
+      [unbanUsername, { username: "bob" }],
+      [grantBadge, { user_id: 3, badge: "vip" }],
+    ];
+    for (const [action, payload] of attempts) {
+      const response = await action(LINK_ENV, {
+        token: sessionToken(2),
+        ...payload,
+      });
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).code, "forbidden");
+    }
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("expired and forged session tokens are rejected before any database read", async () => {
+  const previous = globalThis.fetch;
+  let touched = false;
+  globalThis.fetch = async () => {
+    touched = true;
+    throw new Error("should not reach the database");
+  };
+  const expires = Math.floor(Date.now() / 1000) - 10;
+  const payload = `2.${expires}`;
+  const signature = createHmac("sha256", LINK_ENV.ENAID_SESSION_SECRET)
+    .update(payload)
+    .digest("hex");
+  try {
+    for (const token of [
+      `${payload}.${signature}`,
+      `${Math.floor(Date.now() / 1000) + 60}.${"0".repeat(64)}`,
+    ]) {
+      const response = await deletePost(LINK_ENV, { token, post_id: 1 });
+      assert.equal(response.status, 401);
+      assert.equal((await response.json()).code, "auth");
+    }
+    assert.equal(touched, false);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
+test("passcode hashing is PBKDF2 and interoperates with the Python client", async () => {
+  assert.equal(
+    await hashPasscode("secret1", "00112233445566778899aabbccddeeff"),
+    PBKDF2_VECTOR,
+  );
+  assert.equal(await verifyPasscode("secret1", PBKDF2_VECTOR), true);
+  assert.equal(await verifyPasscode("wrong", PBKDF2_VECTOR), false);
+  assert.equal(await verifyPasscode("secret1", LEGACY_HASH), true);
+  assert.equal(await verifyPasscode("wrong", LEGACY_HASH), false);
+  assert.equal(passcodeNeedsRehash(LEGACY_HASH), true);
+  assert.equal(passcodeNeedsRehash(PBKDF2_VECTOR), false);
+});
+
+test("a correct passcode login upgrades a legacy SHA-256 hash", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames WHERE username = ?")) {
+      return { cols: ["username"], rows: [] };
+    }
+    if (sql.includes("FROM users WHERE username = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            id: 7,
+            username: "hexwitch",
+            passcode_hash: LEGACY_HASH,
+          }),
+        ],
+      };
+    }
+    if (sql.startsWith("UPDATE users")) return { write: true };
+    return null;
+  });
+  try {
+    const response = await loginOrRegister(LINK_ENV, {
+      username: "hexwitch",
+      passcode: "secret1",
+    });
+    assert.equal(response.status, 200);
+    const upgrade = stub.writes.find((entry) =>
+      entry.sql.startsWith("UPDATE users SET passcode_hash"),
+    );
+    assert.ok(upgrade, "the legacy hash was rewritten");
+    assert.match(upgrade.args[0], /^pbkdf2_sha256\$100000\$/);
+    assert.equal(await verifyPasscode("secret1", upgrade.args[0]), true);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("reply and DM bodies cannot smuggle 8-bit CSI or C1 controls", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    if (sql.startsWith("SELECT id FROM posts")) {
+      return { cols: ["id"], rows: [[intCell(9)]] };
+    }
+    if (sql.startsWith("INSERT INTO post_replies")) return { write: true };
+    if (sql.includes("FROM post_replies r JOIN users")) {
+      return {
+        cols: ["id", "post_id", "user_id", "body", "username"],
+        rows: [
+          [
+            intCell(1),
+            intCell(9),
+            intCell(1),
+            textCell("hi2J4~there"),
+            textCell("hexwitch"),
+          ],
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await createReply(LINK_ENV, {
+      token: sessionToken(1),
+      post_id: 9,
+      body: "hi\u009b2J\u009d4~there",
+    });
+    assert.equal(response.status, 200);
+    const write = stub.writes.find((entry) =>
+      entry.sql.startsWith("INSERT INTO post_replies"),
+    );
+    assert.ok(write);
+    assert.equal(write.args[2], "hi2J4~there");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("post, reply and DM writes are rate limited per account", async () => {
+  const stub = tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: Number(args[0]), username: "ratelimit" })],
+      };
+    }
+    if (sql.startsWith("INSERT INTO posts")) return { write: true };
+    if (sql.startsWith("INSERT INTO post_replies")) return { write: true };
+    if (sql.startsWith("INSERT INTO direct_messages")) return { write: true };
+    if (sql.startsWith("SELECT id FROM posts")) {
+      return { cols: ["id"], rows: [[intCell(9)]] };
+    }
+    if (sql.includes("FROM post_replies r JOIN users")) {
+      return {
+        cols: ["id", "post_id", "user_id", "body", "username"],
+        rows: [
+          [
+            intCell(1),
+            intCell(9),
+            intCell(101),
+            textCell("hello"),
+            textCell("ratelimit"),
+          ],
+        ],
+      };
+    }
+    return null;
+  });
+  const exhaustion = async (action, userId, payload, attempts) => {
+    let last = null;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      last = await action(LINK_ENV, { token: sessionToken(userId), ...payload });
+    }
+    assert.equal(last.status, 429);
+    assert.equal((await last.json()).code, "rate_limited");
+  };
+  try {
+    await exhaustion(
+      createPost,
+      101,
+      { caption: "hello", code_snippet: "print(1)", language: "python" },
+      11,
+    );
+    await exhaustion(createReply, 101, { post_id: 9, body: "hello" }, 31);
+    await exhaustion(sendDm, 102, { recipient_id: 3, body: "hello" }, 31);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("passcode login is throttled per client IP", async () => {
+  const hash = await hashPasscode("secret1");
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames WHERE username = ?")) {
+      return { cols: ["username"], rows: [] };
+    }
+    if (sql.includes("FROM users WHERE username = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 7, passcode_hash: hash })],
+      };
+    }
+    return null;
+  });
+  const ip = "203.0.113.77";
+  try {
+    const statuses = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const response = await worker.fetch(
+        new Request("https://relay.test/", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": ip,
+          },
+          body: JSON.stringify({
+            action: "login_or_register",
+            username: "hexwitch",
+            passcode: "secret1",
+          }),
+        }),
+        LINK_ENV,
+      );
+      statuses.push(response.status);
+      if (attempt === 5) {
+        assert.equal(response.status, 429);
+        assert.equal((await response.json()).code, "rate_limited");
+      }
+    }
+    assert.deepEqual(statuses.slice(0, 5), [200, 200, 200, 200, 200]);
   } finally {
     stub.restore();
   }

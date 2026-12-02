@@ -992,7 +992,7 @@ class PostCard(Vertical):
                 self.animation,
                 rows=14,
                 classes="post-art",
-                accent=self.post["accent_color"],
+                accent=self._accent(),
             )
         elif self.plain:
             # random: no lexer, no line numbers, no language tag
@@ -1027,12 +1027,17 @@ class PostCard(Vertical):
         viewport = feed.content_region
         return self.region.y < viewport.bottom and self.region.bottom > viewport.y
 
+    def _accent(self) -> str:
+        """A server-supplied colour is only used when it is a real hex colour."""
+        accent = str(self.post.get("accent_color") or "")
+        return accent if HEX_RE.match(accent) else MUTED
+
     def _header(self) -> Text:
         header = Text()
         header.append("> " if self.selected else "  ", style=AMBER)
         header.append(
             f"@{sanitize_text(self.post['username'])}",
-            style=f"bold {self.post['accent_color']}",
+            style=f"bold {self._accent()}",
         )
         header.append_text(
             badges_text(

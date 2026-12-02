@@ -81,6 +81,13 @@ const MAX_REPLY = 500;
 const MAX_DM = 1000;
 const REPLIES_LIMIT = 2000;
 const DM_LIMIT = 500;
+// Cloudflare's runtime refuses PBKDF2 above 100,000 iterations, so this is the
+// strongest work factor it and the Python client can share byte for byte.
+const PBKDF2_ITERATIONS = 100000;
+const PBKDF2_PREFIX = "pbkdf2_sha256";
+// workerd refuses to derive above 100,000, so a stored hash that asks for
+// more is treated as invalid rather than throwing a 500 at login time
+const PBKDF2_MAX_ITERATIONS = 100000;
 
 // ------------------------------------------------------------------- badges
 // Mirrors db.py. Badges are derived from live counters, never stored flags;
@@ -343,8 +350,10 @@ function fail(message, status = 400, code = "error", headers = {}) {
 // so art looks the same whichever side cleaned it.
 // One pass: ESC is a control character too, so cleaning escapes and then
 // control characters would strip the ESC out of the SGR we just preserved.
+// The final class covers C0, DEL and C1; U+009B is an 8-bit CSI, so it is an
+// escape sequence even without a leading ESC.
 const UNSAFE_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f]/g;
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]/g;
 const SGR_RE = /^\x1b\[[0-9;]*m$/;
 
 function sanitizeAnsi(value) {
@@ -397,20 +406,74 @@ async function sha256(input) {
 }
 
 /** Must match db.hash_passcode() byte for byte. */
-async function hashPasscode(passcode, salt) {
+async function pbkdf2Digest(passcode, saltHex, iterations) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(passcode),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: hexToBytes(saltHex),
+      iterations,
+      hash: "SHA-256",
+    },
+    key,
+    256,
+  );
+  return hex(new Uint8Array(bits));
+}
+
+async function hashPasscode(passcode, salt, iterations = PBKDF2_ITERATIONS) {
+  const actualSalt = salt || randomHex(16);
+  const rounds = Math.max(1, Number(iterations) || PBKDF2_ITERATIONS);
+  const digest = await pbkdf2Digest(passcode, actualSalt, rounds);
+  return `${PBKDF2_PREFIX}$${rounds}$${actualSalt}$${digest}`;
+}
+
+/** The pre-PBKDF2 form, verified only so an old row can be upgraded. */
+async function legacyHashPasscode(passcode, salt) {
   const digest = await sha256(salt + passcode);
   return `sha256$${salt}$${digest}`;
 }
 
 async function verifyPasscode(passcode, stored) {
   const parts = typeof stored === "string" ? stored.split("$") : [];
-  if (parts.length !== 3 || parts[0] !== "sha256" || !parts[1]) return false;
-  const candidate = await hashPasscode(passcode, parts[1]);
-  return constantTimeEqual(candidate, stored);
+  if (parts.length === 4 && parts[0] === PBKDF2_PREFIX) {
+    const iterations = Number(parts[1]);
+    if (
+      !Number.isInteger(iterations) ||
+      iterations < 1 ||
+      iterations > PBKDF2_MAX_ITERATIONS ||
+      !/^[0-9a-f]{16,128}$/.test(parts[2]) ||
+      !/^[0-9a-f]{64}$/.test(parts[3])
+    ) {
+      return false;
+    }
+    const candidate = await hashPasscode(passcode, parts[2], iterations);
+    return constantTimeEqual(candidate, stored);
+  }
+  if (parts.length === 3 && parts[0] === "sha256" && parts[1]) {
+    const candidate = await legacyHashPasscode(passcode, parts[1]);
+    return constantTimeEqual(candidate, stored);
+  }
+  return false;
+}
+
+function passcodeNeedsRehash(stored) {
+  const parts = typeof stored === "string" ? stored.split("$") : [];
+  if (parts.length !== 4 || parts[0] !== PBKDF2_PREFIX) return true;
+  const iterations = Number(parts[1]);
+  return !Number.isInteger(iterations) || iterations < PBKDF2_ITERATIONS;
 }
 
 function sessionSecret(env) {
-  const secret = env.ENAID_SESSION_SECRET || env.TURSO_AUTH_TOKEN || "";
+  // Never fall back to the database credential: a token-signing key and a
+  // database key are different trust boundaries and must be different secrets.
+  const secret = env.ENAID_SESSION_SECRET || "";
   if (!secret) throw new Error("relay is missing ENAID_SESSION_SECRET");
   return secret;
 }
@@ -602,7 +665,20 @@ function rateLimit(key, { max, window }) {
         const newest = bucket[bucket.length - 1] || 0;
         if (now - newest >= window) rateBuckets.delete(bucketKey);
       }
-      if (rateBuckets.size >= MAX_RATE_BUCKETS) rateBuckets.clear();
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+        // evict the least recently used bucket instead of clearing the map:
+        // clearing would hand an attacker a clean slate at will
+        let oldestKey = null;
+        let oldestAt = Infinity;
+        for (const [bucketKey, bucket] of rateBuckets) {
+          const newest = bucket[bucket.length - 1] || 0;
+          if (newest < oldestAt) {
+            oldestAt = newest;
+            oldestKey = bucketKey;
+          }
+        }
+        if (oldestKey !== null) rateBuckets.delete(oldestKey);
+      }
     }
     hits = [];
     rateBuckets.set(key, hits);
@@ -1047,9 +1123,10 @@ async function loginOrRegister(env, body) {
     return fail(GITHUB_LOCK_ERROR, 403, "locked");
   }
   const official = username.toLowerCase() === ownerHandle(env);
+  let upgradedHash = null;
 
   if (!row) {
-    const hash = await hashPasscode(passcode, randomHex(8));
+    const hash = await hashPasscode(passcode, randomHex(16));
     const [inserted] = await runWrite(env, [
       {
         sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner)
@@ -1070,13 +1147,16 @@ async function loginOrRegister(env, body) {
     row = again.rows[0];
   } else if (!row.passcode_hash) {
     // a handle without a passcode is claimable, once
-    const hash = await hashPasscode(passcode, randomHex(8));
+    const hash = await hashPasscode(passcode, randomHex(16));
     await runWrite(env, [
       { sql: "UPDATE users SET passcode_hash = ? WHERE id = ?", args: [hash, row.id] },
     ]);
     row.passcode_hash = hash;
   } else if (!(await verifyPasscode(passcode, row.passcode_hash))) {
     return fail("passcode rejected for that handle", 403, "auth");
+  } else if (passcodeNeedsRehash(row.passcode_hash)) {
+    // upgrade a legacy single-SHA-256 hash now that the passcode is proven
+    upgradedHash = await hashPasscode(passcode, randomHex(16));
   }
 
   if (!row) return fail("could not open that operator", 500);
@@ -1084,6 +1164,12 @@ async function loginOrRegister(env, body) {
   const writes = [
     { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
   ];
+  if (upgradedHash) {
+    writes.push({
+      sql: "UPDATE users SET passcode_hash = ? WHERE id = ?",
+      args: [upgradedHash, row.id],
+    });
+  }
   if (official) {
     // an older row for the official handle is promoted on sight
     writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
@@ -1221,7 +1307,7 @@ async function githubLogin(env, body, request) {
           // one nobody knows, so only github opens this row again
           args: [
             profile.handle,
-            await hashPasscode(randomHex(24), randomHex(8)),
+            await hashPasscode(randomHex(24), randomHex(16)),
             "",
             NEW_AVATAR,
             "#7bd88f",
@@ -1727,8 +1813,10 @@ async function deletePost(env, body) {
     return fail("only the author or an [owner] can delete that post", 403);
   }
 
-  // the dedup rows go with the post, so no count survives a deleted id
+  // the thread and dedup rows go with the post, so no orphan or count
+  // survives a deleted id
   await runWrite(env, [
+    { sql: "DELETE FROM post_replies WHERE post_id = ?", args: [postId] },
     { sql: "DELETE FROM post_yanks WHERE post_id = ?", args: [postId] },
     { sql: "DELETE FROM posts WHERE id = ?", args: [postId] },
   ]);
@@ -2103,15 +2191,21 @@ export {
   BADGE_ORDER,
   BADGE_PRIORITY,
   computeBadges,
+  createPost,
   createReply,
+  deletePost,
   deleteReply,
   dmConversations,
   getState,
   githubLogin,
+  grantBadge,
   linkGithub,
   banUser,
   hasBlockedContent,
+  hashPasscode,
   loginOrRegister,
+  passcodeNeedsRehash,
+  verifyPasscode,
   clearWordListCache,
   markDmsRead,
   normalizeForFilter,
