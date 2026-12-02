@@ -301,3 +301,133 @@ class LoginHardeningTests(SecurityBase):
         with self.assertRaises(db.EnaidError) as caught:
             await self.backend.login_or_register("carol", "secret4")
         self.assertEqual(str(caught.exception), db.GITHUB_LOCK_ERROR)
+
+
+class SelfInteractionTests(SecurityBase):
+    """Actions aimed at yourself must never move counters or badges."""
+
+    async def test_yanking_your_own_post_is_refused_and_never_counts(self):
+        post_id = await self.backend.add_post(
+            self.alice["id"], "my own snippet", "print(1)", "python"
+        )
+        with self.assertRaises(db.EnaidError) as caught:
+            await self.backend.yank_post(self.alice["id"], int(post_id))
+        self.assertEqual(str(caught.exception), "you cannot yank your own post")
+
+        posts = await self.backend.list_posts()
+        self.assertEqual(int(posts[0]["yanks"]), 0)
+        stats = self.backend._badge_stats()[self.alice["id"]]
+        self.assertEqual(stats["yanks_given"], 0)
+        self.assertEqual(stats["yanks_received"], 0)
+        stored = await self.backend.get_user_by_id(self.alice["id"])
+        self.assertNotIn("yanker", stored["badges"])
+        self.assertNotIn("yanked", stored["badges"])
+
+    async def test_a_yank_from_another_operator_still_counts(self):
+        post_id = await self.backend.add_post(
+            self.bob["id"], "bob's snippet", "print(2)", "python"
+        )
+        self.assertEqual(
+            await self.backend.yank_post(self.alice["id"], int(post_id)), 1
+        )
+        stats = self.backend._badge_stats()
+        self.assertEqual(stats[self.alice["id"]]["yanks_given"], 1)
+        self.assertEqual(stats[self.bob["id"]]["yanks_received"], 1)
+
+    async def test_a_legacy_self_yank_row_never_counts_toward_badges(self):
+        post_id = await self.backend.add_post(
+            self.alice["id"], "pre-guard snippet", "print(3)", "python"
+        )
+        # a row that a client could write before the guard existed
+        with self.backend.conn:
+            self.backend.conn.execute(
+                "INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)",
+                (self.alice["id"], int(post_id)),
+            )
+        stats = self.backend._badge_stats()[self.alice["id"]]
+        self.assertEqual(stats["yanks_given"], 0)
+        self.assertEqual(stats["yanks_received"], 0)
+
+    async def test_you_cannot_friend_yourself(self):
+        self.assertEqual(
+            await self.backend.friend_action(self.alice["id"], self.alice["id"]),
+            "self",
+        )
+        row = self.backend.conn.execute(
+            """SELECT COUNT(*) FROM friendships
+               WHERE user_id = ? OR friend_id = ?""",
+            (self.alice["id"], self.alice["id"]),
+        ).fetchone()
+        self.assertEqual(int(row[0]), 0)
+
+    async def test_a_demoted_mod_loses_its_powers_before_any_refresh(self):
+        post_id = await self.backend.add_post(
+            self.bob["id"], "target", "print(4)", "python"
+        )
+        await self.backend.set_mod(self.owner["id"], self.alice["id"], True)
+        self.assertTrue(await self.backend.pin_post(self.alice["id"], int(post_id)))
+
+        await self.backend.set_mod(self.owner["id"], self.alice["id"], False)
+        with self.assertRaises(db.EnaidError) as caught:
+            await self.backend.pin_post(self.alice["id"], int(post_id))
+        self.assertEqual(
+            str(caught.exception), "only an [owner] or [mod] can pin a post"
+        )
+
+
+class TursoLiveRoleTests(unittest.IsolatedAsyncioTestCase):
+    """Direct-Turso mode reads roles from the database, not its snapshot."""
+
+    def _backend(self, live_rows, stale_rows=None):
+        backend = db.TursoBackend("libsql://example.turso.io", "token")
+        # a snapshot that disagrees with the database, as after another
+        # machine promotes or dismisses this operator
+        backend._users = dict(stale_rows or {})
+
+        async def fake_batch(batch):
+            results = []
+            for sql, args in batch:
+                if "FROM users WHERE id = ?" in sql:
+                    row = live_rows.get(int(args[0]))
+                    results.append(
+                        {
+                            "rows": [row] if row else [],
+                            "affected": 0,
+                            "last_insert_rowid": None,
+                        }
+                    )
+                elif "FROM posts WHERE id = ?" in sql:
+                    results.append(
+                        {
+                            "rows": [{"id": int(args[0]), "is_pinned": 0}],
+                            "affected": 0,
+                            "last_insert_rowid": None,
+                        }
+                    )
+                else:
+                    results.append(
+                        {"rows": [], "affected": 1, "last_insert_rowid": None}
+                    )
+            return results
+
+        backend._batch = fake_batch  # type: ignore[method-assign]
+        self.addAsyncCleanup(backend.close)
+        return backend
+
+    async def test_a_stale_cached_mod_flag_cannot_pin(self):
+        backend = self._backend(
+            {7: {"id": 7, "is_owner": 0, "is_mod": 0}},
+            {7: {"id": 7, "is_owner": 0, "is_mod": 1}},
+        )
+        with self.assertRaises(db.EnaidError) as caught:
+            await backend.pin_post(7, 3)
+        self.assertEqual(
+            str(caught.exception), "only an [owner] or [mod] can pin a post"
+        )
+
+    async def test_a_fresh_owner_flag_is_honored_over_a_cold_snapshot(self):
+        backend = self._backend(
+            {7: {"id": 7, "is_owner": 1, "is_mod": 0}},
+            {7: {"id": 7, "is_owner": 0, "is_mod": 0}},
+        )
+        self.assertTrue(await backend.pin_post(7, 3))

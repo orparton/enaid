@@ -186,11 +186,18 @@ const BADGE_LANGUAGE_SQL = `
                   THEN 1 ELSE 0 END) AS program
     FROM posts
    GROUP BY user_id`;
+// Yanks on your own post are refused by yankPost, and these counts also ignore
+// any such row written before that guard, so [yanker]/[yanked]/[legend] only
+// ever measure other operators' presses.
 const BADGE_YANKS_GIVEN_SQL = `
-  SELECT user_id, COUNT(*) AS total FROM post_yanks GROUP BY user_id`;
+  SELECT y.user_id AS user_id, COUNT(*) AS total
+    FROM post_yanks y JOIN posts p ON p.id = y.post_id
+   WHERE y.user_id <> p.user_id
+   GROUP BY y.user_id`;
 const BADGE_YANKS_RECEIVED_SQL = `
   SELECT p.user_id AS user_id, COUNT(*) AS total
     FROM post_yanks y JOIN posts p ON p.id = y.post_id
+   WHERE y.user_id <> p.user_id
    GROUP BY p.user_id`;
 const BADGE_FRIENDS_SQL = `
   SELECT user_id, COUNT(*) AS total
@@ -1807,9 +1814,14 @@ async function yankPost(env, body) {
   if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
 
   const [found] = await runBatch(env, [
-    { sql: "SELECT id FROM posts WHERE id = ?", args: [postId] },
+    { sql: "SELECT id, user_id FROM posts WHERE id = ?", args: [postId] },
   ]);
-  if (!found.rows[0]) return fail("that post is already gone", 404);
+  const post = found.rows[0];
+  if (!post) return fail("that post is already gone", 404);
+  // your own press would inflate your [yanker] and your own [yanked] badges
+  if (Number(post.user_id) === me.id) {
+    return fail("you cannot yank your own post", 403, "forbidden");
+  }
 
   const results = await runWrite(env, [
     {
@@ -1819,7 +1831,9 @@ async function yankPost(env, body) {
     },
     {
       sql: `UPDATE posts
-            SET yanks = (SELECT COUNT(*) FROM post_yanks WHERE post_id = posts.id)
+            SET yanks = (SELECT COUNT(*) FROM post_yanks y
+                          WHERE y.post_id = posts.id
+                            AND y.user_id <> posts.user_id)
             WHERE id = ?`,
       args: [postId],
     },
@@ -2394,6 +2408,8 @@ export {
   pinPost,
   sendDm,
   setMod,
+  toggleFriend,
   unbanUsername,
   updateProfile,
+  yankPost,
 };

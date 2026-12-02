@@ -215,12 +215,19 @@ BADGE_LANGUAGE_SQL = """
       FROM posts
      GROUP BY user_id
 """
+# Yanks on your own post are refused by every writer, and these counts also
+# ignore any such row written before that guard, so [yanker]/[yanked]/[legend]
+# only ever measure other operators' presses.
 BADGE_YANKS_GIVEN_SQL = """
-    SELECT user_id, COUNT(*) AS total FROM post_yanks GROUP BY user_id
+    SELECT y.user_id AS user_id, COUNT(*) AS total
+      FROM post_yanks y JOIN posts p ON p.id = y.post_id
+     WHERE y.user_id <> p.user_id
+     GROUP BY y.user_id
 """
 BADGE_YANKS_RECEIVED_SQL = """
     SELECT p.user_id AS user_id, COUNT(*) AS total
       FROM post_yanks y JOIN posts p ON p.id = y.post_id
+     WHERE y.user_id <> p.user_id
      GROUP BY p.user_id
 """
 BADGE_FRIENDS_SQL = """
@@ -1740,10 +1747,12 @@ class SQLiteBackend:
         """
         post_id = int(post_id)
         found = self.conn.execute(
-            "SELECT id FROM posts WHERE id = ?", (post_id,)
+            "SELECT id, user_id FROM posts WHERE id = ?", (post_id,)
         ).fetchone()
         if found is None:
             raise EnaidError("that post is already gone")
+        if int(found["user_id"]) == int(user_id):
+            raise EnaidError("you cannot yank your own post")
 
         with self.conn:
             self.conn.execute(
@@ -1753,7 +1762,9 @@ class SQLiteBackend:
             )
             self.conn.execute(
                 """UPDATE posts
-                   SET yanks = (SELECT COUNT(*) FROM post_yanks WHERE post_id = posts.id)
+                   SET yanks = (SELECT COUNT(*) FROM post_yanks y
+                                 WHERE y.post_id = posts.id
+                                   AND y.user_id <> posts.user_id)
                    WHERE id = ?""",
                 (post_id,),
             )
@@ -2264,6 +2275,20 @@ class TursoBackend(StateBackend):
         """Multi-statement mutation, wrapped so Turso applies it atomically."""
         results = await self._batch([("BEGIN", ())] + list(statements) + [("COMMIT", ())])
         return results[1:-1]
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        """Read one operator straight from the database, never from a snapshot.
+
+        ``is_owner`` and ``is_mod`` decide every privileged action, so they are
+        always the stored values: a [mod] dismissed on another machine loses
+        its powers on the very next request instead of keeping them until this
+        client's next ``refresh()``.
+        """
+        found = await self._batch(
+            [("SELECT * FROM users WHERE id = ?", (int(user_id),))]
+        )
+        rows = found[0]["rows"]
+        return dict(rows[0]) if rows else None
 
     # ----------------------------------------------------------------- schema
 
@@ -2796,10 +2821,13 @@ class TursoBackend(StateBackend):
         """Count one yank per operator, then return the post's total."""
         post_id = int(post_id)
         found = await self._batch(
-            [("SELECT id FROM posts WHERE id = ?", (post_id,))]
+            [("SELECT id, user_id FROM posts WHERE id = ?", (post_id,))]
         )
-        if not found[0]["rows"]:
+        rows = found[0]["rows"]
+        if not rows:
             raise EnaidError("that post is already gone")
+        if int(rows[0].get("user_id") or 0) == int(user_id):
+            raise EnaidError("you cannot yank your own post")
 
         results = await self._write(
             [
@@ -2810,7 +2838,9 @@ class TursoBackend(StateBackend):
                 ),
                 (
                     """UPDATE posts
-                       SET yanks = (SELECT COUNT(*) FROM post_yanks WHERE post_id = posts.id)
+                       SET yanks = (SELECT COUNT(*) FROM post_yanks y
+                                     WHERE y.post_id = posts.id
+                                       AND y.user_id <> posts.user_id)
                        WHERE id = ?""",
                     (post_id,),
                 ),

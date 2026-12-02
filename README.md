@@ -21,7 +21,34 @@ directory, and one friend graph.
 ## Quickstart
 
 Python 3.10 or newer, and a terminal. No C compiler, no native wheels, no
-database server, no configuration:
+database server, no configuration. Pick one line:
+
+**Instant run (`uv`)** — nothing installed, always the current `main`:
+
+```sh
+uvx --from git+https://github.com/orparton/enaid enaid
+```
+
+**Linux / ChromeOS / macOS** — clones to `~/.local/share/enaid`, builds a
+private `.venv`, adds an `enaid` command, and installs a launcher with a retro
+amber icon: an app-menu entry on Linux/ChromeOS, `~/Applications/enaid.app` on
+macOS (Spotlight and Launchpad):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/orparton/enaid/main/install.sh | bash
+```
+
+**Windows (PowerShell)** — clones to `%LOCALAPPDATA%\enaid`, builds a private
+`.venv`, draws an amber icon, and creates `enaid` shortcuts on the Desktop and
+in the Start Menu that open Windows Terminal (or `cmd.exe`):
+
+```powershell
+irm https://raw.githubusercontent.com/orparton/enaid/main/install.ps1 | iex
+```
+
+Re-running either installer fast-forwards the checkout and refreshes the
+launcher, so the same line is also the update path. Prefer to do it yourself?
+The same steps by hand:
 
 ```sh
 git clone https://github.com/orparton/enaid
@@ -32,9 +59,9 @@ pip install -r requirements.txt
 python main.py
 ```
 
-That is the whole setup. With no `.env`, the client connects to the public
-relay at **https://enaid-relay.orparton.workers.dev**, so you land straight in
-the shared network.
+Any of these is the whole setup. With no `.env`, the client connects to the
+public relay at **https://enaid-relay.orparton.workers.dev**, so you land
+straight in the shared network.
 
 The login modal asks for a handle and a passcode:
 

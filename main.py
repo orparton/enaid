@@ -918,6 +918,14 @@ class MainScreen(Screen):
         self.app.copy_to_clipboard(code)
         lines = len(code.splitlines())
 
+        # your own snippet still lands on the clipboard, but it never counts as
+        # a yank for you or toward your own [yanked] badge
+        if int(post["user_id"]) == int(self.app.operator["id"]):
+            self.flash(
+                f"your own post // {lines} lines -> clipboard (not counted)"
+            )
+            return
+
         # optimistic badge first: one bump per post per session, then the
         # backend's dedup table decides what the stored number really is
         post_id = int(post["id"])

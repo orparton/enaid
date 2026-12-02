@@ -27,9 +27,11 @@ import worker, {
   pinPost,
   sendDm,
   setMod,
+  toggleFriend,
   unbanUsername,
   updateProfile,
   verifyPasscode,
+  yankPost,
 } from "./worker.js";
 
 // The relay fetches its curated word lists at runtime. Tests never touch the
@@ -779,11 +781,11 @@ test("get_state enriches every user with lowercase badges", async () => {
             [[int(3), int(0), int(0), int(0), int(4)]],
           );
         }
-        if (sql.includes("FROM post_yanks GROUP BY")) {
-          return ok(["user_id", "total"], [[int(3), int(10)]]);
-        }
-        if (sql.includes("JOIN posts p")) {
+        if (sql.includes("GROUP BY p.user_id")) {
           return ok(["user_id", "total"], [[int(3), int(1000)]]);
+        }
+        if (sql.includes("FROM post_yanks y JOIN posts p")) {
+          return ok(["user_id", "total"], [[int(3), int(10)]]);
         }
         if (sql.includes("status = 'accepted'")) {
           return ok(["user_id", "total"], [[int(3), int(3)]]);
@@ -2315,4 +2317,121 @@ test("a [mod] is marked in the badge list and priority", () => {
   assert.ok(!computeBadges(operator({ id: 7 })).includes("mod"));
   assert.equal(BADGE_ORDER.indexOf("mod"), BADGE_ORDER.indexOf("owner") + 1);
   assert.equal(BADGE_PRIORITY.indexOf("mod"), BADGE_PRIORITY.indexOf("owner") + 1);
+});
+
+// -------------------------------------------------- self-interaction guards
+
+test("yank_post refuses your own post and never writes a yank", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meModRow({ id: 5, username: "alice" });
+    }
+    if (sql.startsWith("SELECT id, user_id FROM posts")) {
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(5)]] };
+    }
+    return null;
+  });
+  try {
+    const response = await yankPost(LINK_ENV, {
+      token: sessionToken(5),
+      post_id: 9,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.code, "forbidden");
+    assert.equal(data.error, "you cannot yank your own post");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("yank_post counts another operator's post and excludes self rows", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meModRow({ id: 5, username: "alice" });
+    }
+    if (sql.startsWith("SELECT id, user_id FROM posts")) {
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(6)]] };
+    }
+    if (sql.startsWith("SELECT yanks FROM posts")) {
+      return { cols: ["yanks"], rows: [[intCell(1)]] };
+    }
+    if (sql.startsWith("INSERT INTO post_yanks")) return { write: true };
+    if (sql.startsWith("UPDATE posts")) return { write: true };
+    return null;
+  });
+  try {
+    const response = await yankPost(LINK_ENV, {
+      token: sessionToken(5),
+      post_id: 9,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.yanks, 1);
+    const insert = stub.writes.find((write) =>
+      write.sql.includes("INSERT INTO post_yanks"),
+    );
+    assert.ok(insert, "the yank is recorded");
+    const recount = stub.writes.find((write) =>
+      write.sql.includes("UPDATE posts"),
+    );
+    assert.match(recount.sql, /y\.user_id <> posts\.user_id/);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("toggle_friend answers \"self\" without writing a friendship", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meModRow({ id: 5, username: "alice" });
+    }
+    return null;
+  });
+  try {
+    const response = await toggleFriend(LINK_ENV, {
+      token: sessionToken(5),
+      target_id: 5,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.result, "self");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a demoted [mod] loses its powers on the very next request", async () => {
+  let isMod = 1;
+  const stub = tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      // the role is re-read from the row on every call, never taken from the
+      // session token or a cached user snapshot
+      return meModRow({ id: 7, username: "hexwitch", is_mod: isMod });
+    }
+    if (sql.startsWith("SELECT id, is_pinned FROM posts")) {
+      return { cols: ["id", "is_pinned"], rows: [[intCell(Number(args[0])), intCell(0)]] };
+    }
+    if (sql.startsWith("UPDATE posts")) {
+      return { write: true };
+    }
+    return null;
+  });
+  try {
+    const token = sessionToken(7);
+    let response = await pinPost(LINK_ENV, { token, post_id: 3 });
+    assert.equal(response.status, 200);
+    const writesWhileMod = stub.writes.length;
+
+    isMod = 0; // the [owner] dismissed this operator on another machine
+    response = await pinPost(LINK_ENV, { token, post_id: 3 });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "only an [owner] or [mod] can pin a post");
+    assert.equal(stub.writes.length, writesWhileMod, "nothing was written");
+  } finally {
+    stub.restore();
+  }
 });
