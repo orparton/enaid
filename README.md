@@ -81,13 +81,17 @@ to point at your own relay.
 | key | action |
 | --- | --- |
 | `j` / `k` | move the feed cursor |
+| `u` | focus the `[ USERS ]` directory (again to go back to the feed) |
+| `/` | live feed search by keyword, `[language]` or `@handle` (`esc` clears) |
+| `enter` | on `[ USERS ]`: load that operator into `[ PROFILE ]` |
 | `n` | new post |
 | `e` | edit your profile |
-| `f` | friend the selected post's author |
+| `f` | friend the selected post's author, or the `[ USERS ]` selection |
 | `m` | pin your own profile (or follow the feed again) |
 | `b` | open the `[ BADGES ]` progress card |
 | `y` | yank the selected snippet to the clipboard (counts once per user) |
 | `d` | delete the selected post (author or `[owner]`; asks once) |
+| `p` | pin/unpin the selected post (`[owner]` only) |
 | `tab` | cycle the feed filter |
 | `1`–`6` | jump to one filter |
 | `q` | quit |
@@ -215,6 +219,7 @@ Only needed if you forked the project; the public relay already exists.
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?`, `github_only?` | token |
 | `toggle_friend` | `target_id` | token |
 | `yank_post` | `post_id` | token — returns the post's `yanks` total |
+| `pin_post` | `post_id` | token — `[owner]`; pins or unpins, only one post at a time |
 | `delete_post` | `post_id` | token — author, or `[owner]` |
 | `ban_user` | `user_id` | token — `[owner]`, never itself |
 | `grant_badge` | `user_id`, `badge` | token — `[owner]`; custom lowercase badges only |

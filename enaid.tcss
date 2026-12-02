@@ -151,6 +151,17 @@ Screen {
     text-overflow: ellipsis;
 }
 
+.peer.selected {
+    background: #141414;
+    color: #ffb000;
+}
+
+/* `u` hands the keyboard to the directory, so it needs a focus edge */
+#peers:focus,
+#peers-dock:focus {
+    border: solid #ffb000;
+}
+
 /* ------------------------------------------------------------------- feed */
 
 /* the filter strip sits above the feed border, one line tall */
@@ -160,6 +171,20 @@ Screen {
     padding: 0 1;
     background: #141414;
     color: #4a4a4a;
+}
+
+/* `/` opens this one-line bar directly above the feed border */
+#feed-search {
+    width: 1fr;
+    height: 1;
+    border: none;
+    background: #141414;
+    color: #d4d4d4;
+    padding: 0 1;
+}
+
+#feed:focus {
+    border: solid #ffb000;
 }
 
 #feed {

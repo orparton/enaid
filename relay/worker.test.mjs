@@ -11,6 +11,7 @@ import {
   linkGithub,
   loginOrRegister,
   parseExtraBadges,
+  pinPost,
   updateProfile,
 } from "./worker.js";
 
@@ -526,6 +527,145 @@ test("github_login auto-locks the [owner] account", async () => {
       stub.writes.some((write) => write.sql.includes("github_only = 1")),
       "the owner row is locked on github sign-in",
     );
+  } finally {
+    stub.restore();
+  }
+});
+
+// ---------------------------------------------------------------- pinning
+
+/** Stub a pin request: `pinned` is the post's current state in the fake db. */
+function stubPin({ isOwner = true, pinned = 0, missing = false } = {}) {
+  let current = pinned;
+  const stub = tursoStub((sql, args) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            id: isOwner ? 1 : 7,
+            username: isOwner ? "orparton" : "hexwitch",
+            is_owner: isOwner ? 1 : 0,
+          }),
+        ],
+      };
+    }
+    if (sql.includes("FROM posts WHERE id = ?")) {
+      if (missing) return { cols: ["id", "is_pinned"], rows: [] };
+      return {
+        cols: ["id", "is_pinned"],
+        rows: [[intCell(Number(args[0])), intCell(current)]],
+      };
+    }
+    if (sql.startsWith("UPDATE posts SET is_pinned = 0 WHERE is_pinned = 1")) {
+      current = 0;
+      return { write: true };
+    }
+    if (sql.startsWith("UPDATE posts SET is_pinned = 1")) {
+      current = 1;
+      return { write: true };
+    }
+    if (sql.startsWith("UPDATE posts SET is_pinned = 0 WHERE id = ?")) {
+      current = 0;
+      return { write: true };
+    }
+    return null;
+  });
+  return {
+    state: {
+      get pinned() {
+        return current;
+      },
+      get writes() {
+        return stub.writes.map((write) => write.sql);
+      },
+    },
+    stub,
+  };
+}
+
+test("pin_post is refused for a non-owner session", async () => {
+  const { state, stub } = stubPin({ isOwner: false });
+  try {
+    const response = await pinPost(LINK_ENV, {
+      token: sessionToken(7),
+      post_id: 3,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.code, "forbidden");
+    assert.equal(data.error, "only an [owner] can pin a post");
+    assert.equal(state.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("pin_post refuses a forged session before touching turso", async () => {
+  const previous = globalThis.fetch;
+  let touched = false;
+  globalThis.fetch = async () => {
+    touched = true;
+    throw new Error("should not reach the network");
+  };
+  try {
+    const response = await pinPost(LINK_ENV, { post_id: 3 });
+    const data = await response.json();
+    assert.equal(response.status, 401);
+    assert.equal(data.code, "auth");
+    assert.equal(touched, false);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
+test("pin_post unpins the previous post before pinning the new one", async () => {
+  const { state, stub } = stubPin();
+  try {
+    const response = await pinPost(LINK_ENV, {
+      token: sessionToken(1),
+      post_id: 9,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.pinned, 1);
+    assert.equal(state.pinned, 1);
+    const clear = state.writes.find((sql) =>
+      sql.includes("is_pinned = 0 WHERE is_pinned = 1"),
+    );
+    const pin = state.writes.find((sql) => sql.includes("is_pinned = 1 WHERE id"));
+    assert.ok(clear, "every other pin is cleared first");
+    assert.ok(pin, "the requested post is pinned");
+    assert.ok(
+      state.writes.indexOf(clear) < state.writes.indexOf(pin),
+      "the clear runs before the pin",
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("pin_post toggles the pinned post back off", async () => {
+  const { state, stub } = stubPin({ pinned: 0 });
+  try {
+    const first = await pinPost(LINK_ENV, { token: sessionToken(1), post_id: 4 });
+    assert.equal((await first.json()).pinned, 1);
+    const second = await pinPost(LINK_ENV, { token: sessionToken(1), post_id: 4 });
+    assert.equal((await second.json()).pinned, 0);
+    assert.equal(state.pinned, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("pin_post reports a post that is already gone", async () => {
+  const { stub } = stubPin({ missing: true });
+  try {
+    const response = await pinPost(LINK_ENV, {
+      token: sessionToken(1),
+      post_id: 999,
+    });
+    assert.equal(response.status, 404);
   } finally {
     stub.restore();
   }

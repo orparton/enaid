@@ -46,6 +46,7 @@ const ACTIONS = new Set([
   "update_profile",
   "toggle_friend",
   "yank_post",
+  "pin_post",
   "delete_post",
   "ban_user",
   "grant_badge",
@@ -205,7 +206,8 @@ const SCHEMA = [
      code_snippet TEXT NOT NULL,
      language TEXT NOT NULL,
      created_at TEXT NOT NULL,
-     yanks INTEGER NOT NULL DEFAULT 0
+     yanks INTEGER NOT NULL DEFAULT 0,
+     is_pinned INTEGER DEFAULT 0
    )`,
   `CREATE TABLE IF NOT EXISTS post_yanks (
      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -236,6 +238,7 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -1256,6 +1259,43 @@ async function yankPost(env, body) {
   return json({ ok: true, post_id: postId, yanks: Number(row?.yanks || 0) });
 }
 
+/**
+ * [owner]-only: toggle the feed's single pinned post.
+ *
+ * Pinning clears every other pin first, so `posts` can never carry two pinned
+ * rows; pressing the action again on the pinned post unpins it.
+ */
+async function pinPost(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isOwnerRow(me.row)) {
+    return fail("only an [owner] can pin a post", 403, "forbidden");
+  }
+
+  const postId = Number(body.post_id);
+  if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id, is_pinned FROM posts WHERE id = ?", args: [postId] },
+  ]);
+  const post = found.rows[0];
+  if (!post) return fail("that post is already gone", 404);
+
+  const pinned = badgeCount(post.is_pinned) === 1 ? 0 : 1;
+  if (pinned) {
+    await runWrite(env, [
+      { sql: "UPDATE posts SET is_pinned = 0 WHERE is_pinned = 1" },
+      { sql: "UPDATE posts SET is_pinned = 1 WHERE id = ?", args: [postId] },
+    ]);
+  } else {
+    await runWrite(env, [
+      { sql: "UPDATE posts SET is_pinned = 0 WHERE id = ?", args: [postId] },
+    ]);
+  }
+
+  return json({ ok: true, post_id: postId, pinned });
+}
+
 async function deletePost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
@@ -1440,6 +1480,8 @@ export default {
           return await toggleFriend(env, body);
         case "yank_post":
           return await yankPost(env, body);
+        case "pin_post":
+          return await pinPost(env, body);
         case "delete_post":
           return await deletePost(env, body);
         case "ban_user":
@@ -1468,5 +1510,6 @@ export {
   linkGithub,
   loginOrRegister,
   parseExtraBadges,
+  pinPost,
   updateProfile,
 };

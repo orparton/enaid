@@ -280,6 +280,22 @@ def post_kind(post: dict[str, Any]) -> str:
     return "program"
 
 
+def pinned(post: dict[str, Any]) -> bool:
+    """Whether an [owner] pinned this post to the top of the feed."""
+    try:
+        return int(post.get("is_pinned") or 0) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def pinned_first(posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lift the pinned post (at most one) above the rest, order intact."""
+    top = [post for post in posts if pinned(post)]
+    if not top:
+        return list(posts)
+    return top + [post for post in posts if not pinned(post)]
+
+
 def filter_posts(
     posts: list[dict[str, Any]],
     name: str,
@@ -290,14 +306,15 @@ def filter_posts(
 
     ``all`` keeps the backend's newest-first order, ``top`` re-sorts by the
     persisted yank count, and ``friends`` is accepted friends plus your own
-    posts. An unknown name falls back to ``all`` rather than showing nothing.
+    posts. Whatever the filter, a pinned post that survives it sits on top.
+    An unknown name falls back to ``all`` rather than showing nothing.
     """
     if name not in FILTERS:
         name = "all"
     if name == "all":
-        return list(posts)
+        return pinned_first(list(posts))
     if name == "top":
-        return sorted(
+        ordered = sorted(
             posts,
             key=lambda post: (
                 int(post.get("yanks") or 0),
@@ -306,10 +323,48 @@ def filter_posts(
             ),
             reverse=True,
         )
+        return pinned_first(ordered)
     if name == "friends":
         people = {int(uid) for uid in friend_ids} | {int(me_id)}
-        return [post for post in posts if int(post["user_id"]) in people]
-    return [post for post in posts if post_kind(post) == name]
+        return pinned_first(
+            [post for post in posts if int(post["user_id"]) in people]
+        )
+    return pinned_first([post for post in posts if post_kind(post) == name])
+
+
+def search_posts(
+    posts: list[dict[str, Any]], query: str
+) -> list[dict[str, Any]]:
+    """Live `/` filter: keywords, `[language]` tags, or `@handle`.
+
+    Every whitespace-separated term must match somewhere in the post, so the
+    filter narrows as the operator types. ``@name`` only looks at the author's
+    handle; a bare word may match the author, the language tag, the caption or
+    the snippet. An empty query keeps the feed as it was.
+    """
+    terms = [term for term in sanitize_text(query).lower().split() if term]
+    if not terms:
+        return list(posts)
+
+    found: list[dict[str, Any]] = []
+    for post in posts:
+        author = sanitize_text(post.get("username") or "").lower()
+        language = sanitize_text(post.get("language") or "").lower()
+        kind = post_kind(post)
+        body = sanitize_text(
+            f"{post.get('caption') or ''}\n{post.get('code_snippet') or ''}"
+        ).lower()
+        for term in terms:
+            if term.startswith("@"):
+                if term[1:] not in author:
+                    break
+            elif term in (language, kind) or term in author or term in body:
+                continue
+            else:
+                break
+        else:
+            found.append(post)
+    return found
 
 
 def frames_from_file(raw: str) -> tuple[tuple[tuple[str, ...], ...], str]:
@@ -764,38 +819,134 @@ class ProfilePanel(VerticalScroll):
             self._timer.resume()
 
 
+def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
+    """One directory row: cursor, status, handle, badges, tag."""
+    online = peer["status"] == "online"
+    line = Text()
+    line.append("> " if selected else "  ", style=AMBER)
+    line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
+    line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
+    line.append_text(badges_text(peer, limit=COMPACT_BADGES))
+    status_text = short_status(peer["status"])
+    if status_text:
+        line.append("  ")
+        line.append(status_text, style=MUTED)
+    line.append("  ")
+    line.append(peer["tag"], style=TEXT if peer["tag"] == "[=]" else MUTED)
+    return line
+
+
+class PeerRow(Static):
+    """One clickable row of the [ USERS ] directory."""
+
+    def __init__(self, peer: dict[str, Any], selected: bool = False) -> None:
+        super().__init__(peer_line(peer, selected), classes="peer")
+        self.peer = peer
+        self.selected = selected
+        self.set_class(selected, "selected")
+
+    def set_selected(self, selected: bool) -> None:
+        if selected == self.selected:
+            return
+        self.selected = selected
+        self.set_class(selected, "selected")
+        self.update(peer_line(self.peer, selected))
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        panel = self.parent
+        if isinstance(panel, PeersPanel):
+            panel.activate(self.peer)
+
+
 class PeersPanel(VerticalScroll):
-    """Directory of registered users and friendship state."""
+    """Directory of registered users and friendship state.
+
+    It takes focus with `u`: j/k (or the arrows) walk the rows, enter loads
+    that operator into [ PROFILE ], and `f` sends or accepts a request with
+    them. Clicking a row does what enter does.
+    """
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "down", show=False),
+        Binding("down", "cursor_down", "down", show=False),
+        Binding("k", "cursor_up", "up", show=False),
+        Binding("up", "cursor_up", "up", show=False),
+        Binding("enter", "open_peer", "open", show=False),
+    ]
+
+    class Activated(Message):
+        """The operator asked for one directory row's profile."""
+
+        def __init__(self, peer: dict[str, Any]) -> None:
+            super().__init__()
+            self.peer = peer
 
     def __init__(self, widget_id: str = "peers") -> None:
         super().__init__(id=widget_id)
+        self._peers: list[dict[str, Any]] = []
+        self._rows: list[PeerRow] = []
+        self._index = 0
 
     def on_mount(self) -> None:
         self.border_title = Text("[ USERS ]")
 
+    def current_peer(self) -> dict[str, Any] | None:
+        if 0 <= self._index < len(self._peers):
+            return self._peers[self._index]
+        return None
+
     async def load(self, peers: list[dict[str, Any]]) -> None:
+        self._peers = list(peers)
         await self.remove_children()
+        self._rows = []
         if not peers:
+            self._index = 0
             await self.mount(
                 Static(Text("no other users registered", style=MUTED), classes="peer")
             )
             return
 
-        rows: list[Static] = []
-        for peer in peers:
-            online = peer["status"] == "online"
-            line = Text()
-            line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
-            line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
-            line.append_text(badges_text(peer, limit=COMPACT_BADGES))
-            status_text = short_status(peer["status"])
-            if status_text:
-                line.append("  ")
-                line.append(status_text, style=MUTED)
-            line.append("  ")
-            line.append(peer["tag"], style=TEXT if peer["tag"] == "[=]" else MUTED)
-            rows.append(Static(line, classes="peer"))
-        await self.mount_all(rows)
+        self._index = max(0, min(self._index, len(self._peers) - 1))
+        self._rows = [
+            PeerRow(peer, index == self._index)
+            for index, peer in enumerate(self._peers)
+        ]
+        await self.mount_all(self._rows)
+
+    def select(self, index: int) -> None:
+        """Move the row cursor without leaving the panel."""
+        if not self._peers:
+            return
+        index = max(0, min(len(self._peers) - 1, int(index)))
+        self._index = index
+        for row_index, row in enumerate(self._rows):
+            row.set_selected(row_index == index)
+        if self._rows:
+            self._rows[index].scroll_visible(animate=False)
+
+    def step(self, delta: int) -> None:
+        self.select(self._index + delta)
+
+    def activate(self, peer: dict[str, Any]) -> None:
+        """Select one row, take focus, and hand it to the screen."""
+        for index, candidate in enumerate(self._peers):
+            if int(candidate.get("id") or 0) == int(peer.get("id") or 0):
+                self.select(index)
+                break
+        self.focus()
+        self.post_message(self.Activated(peer))
+
+    def action_cursor_down(self) -> None:
+        self.step(1)
+
+    def action_cursor_up(self) -> None:
+        self.step(-1)
+
+    def action_open_peer(self) -> None:
+        peer = self.current_peer()
+        if peer is not None:
+            self.activate(peer)
 
 
 class PostCard(Vertical):
@@ -874,6 +1025,8 @@ class PostCard(Vertical):
                 limit=COMPACT_BADGES,
             )
         )
+        if pinned(self.post):
+            header.append("  [pinned]", style=f"bold {AMBER}")
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
         header.append(f"  {yank_badge(self.post)}", style=MUTED)
         header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)

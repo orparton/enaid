@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS posts (
     code_snippet TEXT NOT NULL,
     language TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    yanks INTEGER NOT NULL DEFAULT 0
+    yanks INTEGER NOT NULL DEFAULT 0,
+    -- 1 for the one post an [owner] pinned to the top of the feed
+    is_pinned INTEGER DEFAULT 0
 );
 
 -- One row per (operator, post): the first yank bumps posts.yanks, every

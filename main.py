@@ -37,6 +37,7 @@ from widgets import (
     HEX_RE,
     MUTED,
     filter_posts,
+    search_posts,
     ConfirmDeleteModal,
     EditProfileModal,
     NewPostModal,
@@ -64,6 +65,8 @@ SYNC_SECONDS = 5
 
 KEYBINDS = [
     ("j/k", "scroll"),
+    ("u", "users"),
+    ("/", "search"),
     ("n", "new-post"),
     ("e", "edit-profile"),
     ("f", "friend"),
@@ -75,10 +78,17 @@ KEYBINDS = [
     ("q", "quit"),
 ]
 
+# Only the official account can pin a post, so its key appears only there.
+OWNER_KEYBIND = ("p", "pin")
+OWNER_KEYBIND_INDEX = 10  # straight after d:delete
 
-def keybar_text() -> Text:
+
+def keybar_text(owner: bool = False) -> Text:
+    entries = list(KEYBINDS)
+    if owner:
+        entries.insert(OWNER_KEYBIND_INDEX, OWNER_KEYBIND)
     bar = Text()
-    for index, (keys, label) in enumerate(KEYBINDS):
+    for index, (keys, label) in enumerate(entries):
         if index:
             bar.append("  ", style=MUTED)
         bar.append(keys, style=f"bold {TEXT}")
@@ -105,7 +115,13 @@ def _fingerprint(
         me.get("is_owner", 0),
         tuple(me.get("badges") or ()),
         tuple(
-            (post["id"], post["created_at"], post["caption"], int(post.get("yanks") or 0))
+            (
+                post["id"],
+                post["created_at"],
+                post["caption"],
+                int(post.get("yanks") or 0),
+                int(post.get("is_pinned") or 0),
+            )
             for post in posts
         ),
         tuple(
@@ -302,6 +318,10 @@ class MainScreen(Screen):
         Binding("b", "badges", "badges", show=False),
         Binding("y", "yank_code", "yank", show=False),
         Binding("d", "delete_post", "delete", show=False),
+        Binding("p", "pin_post", "pin", show=False),
+        Binding("u", "focus_users", "users", show=False),
+        Binding("slash", "search", "search", show=False),
+        Binding("escape", "clear_search", "clear", show=False),
         Binding("tab", "cycle_filter", "filter", show=False),
         Binding("1", "pick_filter('all')", "all", show=False),
         Binding("2", "pick_filter('program')", "program", show=False),
@@ -326,6 +346,11 @@ class MainScreen(Screen):
         # posts this session already counted, so a repeat `y` copies without
         # bumping the badge a second time
         self._yanked: set[int] = set()
+        # the last snapshot the feed was built from, so `/` can narrow it live
+        self._posts: list[dict[str, Any]] = []
+        self._search = ""
+        # a directory pick pins [ PROFILE ] to that operator until `m`
+        self._profile_user_id: int | None = None
 
     @property
     def profile(self) -> ProfilePanel:
@@ -351,12 +376,21 @@ class MainScreen(Screen):
                 yield PeersPanel()
             with Vertical(id="right"):
                 yield FeedTabs()
+                yield Input(
+                    placeholder="search posts  //  word, [language], @handle   esc clears",
+                    id="feed-search",
+                    classes="compact-input",
+                )
                 yield FeedPanel()
                 yield PeersPanel(widget_id="peers-dock")
         yield Static(keybar_text(), id="keybar")
 
     async def on_mount(self) -> None:
         self._apply_compact(self._is_compact(self.app.size.width, self.app.size.height))
+        self.query_one("#feed-search", Input).display = False
+        self.query_one("#keybar", Static).update(
+            keybar_text(is_owner(self.app.operator or {}))
+        )
         self.set_focus(None)
         self.feed.set_filter(self._filter)
         await self._reload_all()
@@ -395,12 +429,15 @@ class MainScreen(Screen):
         return who
 
     def _visible(self, posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The posts the active filter shows, in the order it wants them."""
+        """The posts the active filter and live search show, in order."""
         me = self.app.operator or {}
         friends = [
             int(peer["id"]) for peer in self._peers if peer.get("tag") == "[=]"
         ]
-        return filter_posts(posts, self._filter, int(me.get("id") or 0), friends)
+        visible = filter_posts(
+            posts, self._filter, int(me.get("id") or 0), friends
+        )
+        return search_posts(visible, self._search)
 
     async def _reload_all(
         self, select_id: int | None = None, flash: str | None = None
@@ -411,6 +448,7 @@ class MainScreen(Screen):
             return
         posts = await db.list_posts()
         peers = await db.list_users(me["id"])
+        self._posts = posts
         self._peers = peers
         self.app.set_operator(me)
         self._fingerprint = _fingerprint(me, posts, peers)
@@ -424,6 +462,7 @@ class MainScreen(Screen):
     async def _reload_posts(self, flash: str | None = None) -> None:
         db = self.app.db
         posts = await db.list_posts()
+        self._posts = posts
         await self.feed.load(self._visible(posts))
         await self._sync_profile()
         me = await db.get_user_by_id(self.app.operator["id"])
@@ -477,6 +516,7 @@ class MainScreen(Screen):
             select_id = selected["id"] if selected else None
             self._fingerprint = fingerprint
             self._sync_error = None
+            self._posts = posts
             self._peers = peers
             self.app.set_operator(me)
             self.query_one("#who", Static).update(self._who_text(me))
@@ -503,7 +543,10 @@ class MainScreen(Screen):
             post = self.feed.current_post()
 
         db = self.app.db
-        if self._pinned_self or post is None:
+        if self._profile_user_id is not None:
+            # a directory pick outranks both the feed cursor and `m`
+            user = await db.get_user_by_id(self._profile_user_id)
+        elif self._pinned_self or post is None:
             user = await db.get_user_by_id(self.app.operator["id"])
         else:
             user = await db.get_user_by_id(post["user_id"])
@@ -513,7 +556,7 @@ class MainScreen(Screen):
 
     @on(FeedPanel.SelectionChanged)
     async def feed_selection_changed(self, event: FeedPanel.SelectionChanged) -> None:
-        if not self._pinned_self:
+        if self._profile_user_id is None and not self._pinned_self:
             await self._sync_profile(event.post)
 
     # --------------------------------------------------------------- actions
@@ -557,6 +600,7 @@ class MainScreen(Screen):
         except EnaidError as exc:
             self.flash(f"filter: {exc}")
             return
+        self._posts = posts
         visible = self._visible(posts)
         await self.feed.load(visible)
         await self._sync_profile()
@@ -632,23 +676,47 @@ class MainScreen(Screen):
         select_id = selected["id"] if selected else None
         await self._reload_all(select_id=select_id, flash="profile updated")
 
+    def _focused_peer(self) -> dict[str, Any] | None:
+        """The [ USERS ] row keys act on, while that panel has focus."""
+        try:
+            panel = self._peer_panel()
+        except NoMatches:
+            return None
+        if not panel.has_focus:
+            return None
+        return panel.current_peer()
+
     async def action_friend(self) -> None:
+        """`f`: friend the directory's selection, or the selected post's author."""
+        peer = self._focused_peer()
+        if peer is not None:
+            await self._friend_with(
+                int(peer["id"]), str(peer["username"]), "that user is you"
+            )
+            return
+
         post = self.feed.current_post()
         if post is None:
             self.flash("no post selected")
             return
-        if post["user_id"] == self.app.operator["id"]:
-            self.flash("that post is yours")
+        await self._friend_with(
+            int(post["user_id"]), str(post["username"]), "that post is yours"
+        )
+
+    async def _friend_with(
+        self, user_id: int, handle: str, own_message: str
+    ) -> None:
+        if user_id == int(self.app.operator["id"]):
+            self.flash(own_message)
             return
 
         try:
             result = await self.app.db.friend_action(
-                self.app.operator["id"], post["user_id"]
+                self.app.operator["id"], user_id
             )
         except EnaidError as exc:
             self.flash(f"friend: {exc}")
             return
-        handle = post["username"]
         messages = {
             "sent": f"friend request sent to @{handle}",
             "accepted": f"friend request from @{handle} accepted",
@@ -674,7 +742,12 @@ class MainScreen(Screen):
         self.app.push_screen(BadgesModal(user, friends))
 
     async def action_my_profile(self) -> None:
-        self._pinned_self = not self._pinned_self
+        if self._profile_user_id is not None:
+            # `m` is the way back from a directory pick
+            self._profile_user_id = None
+            self._pinned_self = True
+        else:
+            self._pinned_self = not self._pinned_self
         await self._sync_profile()
         if self._pinned_self:
             self.flash(f"profile pinned to @{self.app.operator['username']}")
@@ -746,6 +819,95 @@ class MainScreen(Screen):
             return
         self.feed.update_yanks(post_id, count)
 
+    # ------------------------------------------------------------------- pinned
+
+    async def action_pin_post(self) -> None:
+        """`p`: [owner]-only pin/unpin of the selected post."""
+        if not is_owner(self.app.operator):
+            self.flash("only an [owner] can pin a post")
+            return
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        try:
+            pinned = await self.app.db.pin_post(
+                self.app.operator["id"], post["id"]
+            )
+        except EnaidError as exc:
+            self.flash(f"pin: {exc}")
+            return
+        await self._reload_posts(
+            "post pinned to the top" if pinned else "post unpinned"
+        )
+
+    # -------------------------------------------------------------------- users
+
+    def _peer_panel(self) -> PeersPanel:
+        """Whichever directory is on screen: the dock replaces it when compact."""
+        return self.query_one("#peers-dock" if self._compact else "#peers", PeersPanel)
+
+    def action_focus_users(self) -> None:
+        """`u`: move focus between the feed and the user directory."""
+        try:
+            panel = self._peer_panel()
+        except NoMatches:
+            return
+        if panel.has_focus:
+            self.feed.focus()
+            self.flash("feed focused")
+            return
+        panel.focus()
+        peer = panel.current_peer()
+        if peer is not None:
+            self.flash(f"users focused // @{peer['username']}")
+        else:
+            self.flash("users focused")
+
+    @on(PeersPanel.Activated)
+    async def peer_activated(self, event: PeersPanel.Activated) -> None:
+        """Enter (or a click) on a directory row loads that operator."""
+        event.stop()
+        self._profile_user_id = int(event.peer["id"])
+        self._pinned_self = False
+        await self._sync_profile()
+        self.flash(f"profile // @{event.peer['username']}")
+
+    # ------------------------------------------------------------------- search
+
+    def action_search(self) -> None:
+        """`/`: open the compact live-search bar above the feed."""
+        search = self.query_one("#feed-search", Input)
+        search.display = True
+        search.focus()
+
+    @on(Input.Changed, "#feed-search")
+    async def feed_search_changed(self, event: Input.Changed) -> None:
+        """Every keystroke narrows the feed; no backend round trip needed."""
+        event.stop()
+        if event.value == self._search:
+            return
+        self._search = event.value
+        await self.feed.load(self._visible(self._posts))
+
+    @on(Input.Submitted, "#feed-search")
+    def feed_search_submitted(self, event: Input.Submitted) -> None:
+        """Enter keeps the term and gives the keyboard back to the feed."""
+        event.stop()
+        self.query_one("#feed-search", Input).display = False
+        self.set_focus(self.feed)
+
+    async def action_clear_search(self) -> None:
+        """`esc`: drop the term, close the bar, and show the whole feed again."""
+        search = self.query_one("#feed-search", Input)
+        if not self._search and not search.display:
+            return
+        self._search = ""
+        search.value = ""
+        search.display = False
+        self.set_focus(self.feed)
+        await self.feed.load(self._visible(self._posts))
+
     def action_quit_app(self) -> None:
         self.app.exit()
 
@@ -760,7 +922,9 @@ class MainScreen(Screen):
 
     def _restore_keybar(self) -> None:
         if self.is_mounted:
-            self.query_one("#keybar", Static).update(keybar_text())
+            self.query_one("#keybar", Static).update(
+                keybar_text(is_owner(self.app.operator or {}))
+            )
 
 
 class EnaidApp(App[None]):

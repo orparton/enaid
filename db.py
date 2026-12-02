@@ -732,6 +732,10 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0"
             )
+        if post_columns and "is_pinned" not in post_columns:
+            self.conn.execute(
+                "ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0"
+            )
         for statement in schema_statements():
             self.conn.execute(statement)
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
@@ -1167,6 +1171,38 @@ class SQLiteBackend:
                 "that post is gone, or only its author or an [owner] can delete it"
             )
 
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        """[owner]-only: toggle one post as the feed's single pinned post.
+
+        Pinning always clears the previous pin first, so at most one post is
+        ever pinned; pressing again on the pinned post unpins it.
+        """
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can pin a post")
+
+        post_id = int(post_id)
+        found = self.conn.execute(
+            "SELECT is_pinned FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+
+        pinned = 0 if int(found["is_pinned"] or 0) == 1 else 1
+        with self.conn:
+            if pinned:
+                self.conn.execute("UPDATE posts SET is_pinned = 0 WHERE is_pinned = 1")
+                self.conn.execute(
+                    "UPDATE posts SET is_pinned = 1 WHERE id = ?", (post_id,)
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE posts SET is_pinned = 0 WHERE id = ?", (post_id,)
+                )
+        return bool(pinned)
+
     async def yank_post(self, user_id: int, post_id: int) -> int:
         """Count one yank per operator, then return the post's total.
 
@@ -1371,11 +1407,19 @@ class StateBackend:
             key=lambda post: (str(post["created_at"]), int(post["id"])),
             reverse=True,
         )
+        # the pinned post stays in the snapshot even when it is old enough to
+        # fall past the newest-N window on a busy feed
+        window = ordered[:FEED_LIMIT] + [
+            post
+            for post in ordered[FEED_LIMIT:]
+            if int(post.get("is_pinned") or 0) == 1
+        ]
         self._posts = []
-        for post in ordered[:FEED_LIMIT]:
+        for post in window:
             row = dict(post)
             # a relay from before yank counts existed sends no column at all
             row["yanks"] = max(0, int(row.get("yanks") or 0))
+            row["is_pinned"] = 1 if int(row.get("is_pinned") or 0) else 0
             self._posts.append(row)
         self._links = {
             (int(link["user_id"]), int(link["friend_id"])): str(link["status"])
@@ -1449,6 +1493,9 @@ class StateBackend:
         raise NotImplementedError
 
     async def yank_post(self, user_id: int, post_id: int) -> int:
+        raise NotImplementedError
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
         raise NotImplementedError
 
     async def github_login(self, access_token: str) -> dict[str, Any]:
@@ -1587,6 +1634,7 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -1960,6 +2008,34 @@ class TursoBackend(StateBackend):
         self._set_yanks(post_id, count)
         return count
 
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        """[owner]-only: toggle one post as the feed's single pinned post."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can pin a post")
+
+        post_id = int(post_id)
+        found = await self._batch(
+            [("SELECT id, is_pinned FROM posts WHERE id = ?", (post_id,))]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("that post is already gone")
+
+        pinned = 0 if int(rows[0].get("is_pinned") or 0) == 1 else 1
+        if pinned:
+            statements = [
+                ("UPDATE posts SET is_pinned = 0 WHERE is_pinned = 1", ()),
+                ("UPDATE posts SET is_pinned = 1 WHERE id = ?", (post_id,)),
+            ]
+        else:
+            statements = [
+                ("UPDATE posts SET is_pinned = 0 WHERE id = ?", (post_id,)),
+            ]
+        await self._write(statements)
+        await self.refresh()
+        return bool(pinned)
+
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         """[owner] moderation: drop one account and everything it wrote."""
         actor = await self.get_user_by_id(actor_id)
@@ -2193,6 +2269,13 @@ class RelayBackend(StateBackend):
         self._set_yanks(int(post_id), count)
         return count
 
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        """The worker re-checks is_owner, then toggles the single pinned post."""
+        self._require_self(actor_id)
+        data = await self._call("pin_post", post_id=int(post_id))
+        await self.refresh()
+        return bool(int(data.get("pinned") or 0))
+
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         """The worker re-checks is_owner against the signed token."""
         self._require_self(actor_id)
@@ -2300,6 +2383,9 @@ class Database:
 
     async def yank_post(self, user_id: int, post_id: int) -> int:
         return await self.backend.yank_post(user_id, post_id)
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        return await self.backend.pin_post(actor_id, post_id)
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         await self.backend.ban_user(actor_id, user_id)
