@@ -73,6 +73,29 @@ GITHUB_LOCK_ERROR = (
     "Account is locked to GitHub login. Use [ login with github ]."
 )
 
+# Moderation. Handles an [owner] banned are locked forever; submissions are
+# checked against ENAID_BLOCKED_TERMS, a comma-separated list the operator
+# controls. No word list is stored in this repository: the relay layers the
+# curated BurntRouter/filtered-word-lists tier on top, and talking to the
+# database directly uses the operator's own terms here.
+BANNED_USERNAME_ERROR = "This username has been permanently banned."
+BLOCKED_CONTENT_ERROR = "Submission blocked by content filter."
+BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS"
+_LEET_TABLE = str.maketrans(
+    {
+        "@": "a",
+        "4": "a",
+        "3": "e",
+        "1": "i",
+        "!": "i",
+        "0": "o",
+        "$": "s",
+        "5": "s",
+        "7": "t",
+    }
+)
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
 # ------------------------------------------------------------------- badges
 #
 # A badge is earned from live activity, never stored as a flag: the lists in
@@ -491,6 +514,55 @@ def github_only_locked(row: dict[str, Any] | None) -> bool:
     return int(row.get("is_owner") or 0) == 1 and int(row.get("github_id") or 0) > 0
 
 
+# -------------------------------------------------------- content moderation
+
+
+def normalize_for_filter(value: Any) -> str:
+    """Fold one input down to what a blocked-term match looks at.
+
+    Lowercase, common leetspeak mapped back to letters and separators removed,
+    so ``b@d-w0rd``, ``b4dw0rd`` and ``badword`` all land on the same compact
+    string. Deliberately lossy: a filter wants recall, not spelling.
+    """
+    return _NON_ALNUM.sub("", str(value or "").lower().translate(_LEET_TABLE))
+
+
+def blocked_terms(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    """The operator's blocked terms, from ``ENAID_BLOCKED_TERMS``."""
+    source = os.environ if env is None else env
+    raw = str(source.get(BLOCKED_TERMS_ENV) or "")
+    return tuple(
+        term
+        for term in (normalize_for_filter(piece) for piece in raw.split(","))
+        if term
+    )
+
+
+def has_blocked_content(
+    values: Sequence[Any], env: dict[str, str] | None = None
+) -> bool:
+    """Whether any value carries a blocked term in plain or disguised form."""
+    terms = blocked_terms(env)
+    if not terms:
+        return False
+    for value in values:
+        haystack = normalize_for_filter(value)
+        if haystack and any(term in haystack for term in terms):
+            return True
+    return False
+
+
+def check_blocked(*values: Any, env: dict[str, str] | None = None) -> None:
+    """Raise the clean, retryable error when a submission is filtered."""
+    if has_blocked_content(values, env):
+        raise EnaidError(BLOCKED_CONTENT_ERROR)
+
+
+def _normalized_handle(username: Any) -> str:
+    """The form a handle is stored and looked up in ``banned_usernames``."""
+    return str(username or "").strip().lstrip("@").lower()
+
+
 def _github_token(access_token: Any) -> str:
     token = access_token.strip() if isinstance(access_token, str) else ""
     if not token or len(token) > GITHUB_TOKEN_MAX:
@@ -889,10 +961,22 @@ class SQLiteBackend:
             raise EnaidError("no such user")
         return user
 
+    def _username_banned(self, username: str) -> bool:
+        """Whether an [owner] ever banned this handle for good."""
+        row = self.conn.execute(
+            "SELECT 1 FROM banned_usernames WHERE username = ?",
+            (_normalized_handle(username),),
+        ).fetchone()
+        return row is not None
+
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
         """Verify an existing handle, or register an unknown one."""
         username = username.strip().lstrip("@")
+        # a banned handle is refused before shape checks, so casing never slips
+        if self._username_banned(username):
+            raise EnaidError(BANNED_USERNAME_ERROR)
         validate_new_user(username, passcode)
+        check_blocked(username)
 
         row = self.conn.execute(
             "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)
@@ -947,6 +1031,9 @@ class SQLiteBackend:
     async def github_login(self, access_token: str) -> dict[str, Any]:
         """Open (or create) the operator a verified github account belongs to."""
         github_id, handle = await github_profile(access_token)
+        if self._username_banned(handle):
+            raise EnaidError(BANNED_USERNAME_ERROR)
+        check_blocked(handle)
 
         row = self.conn.execute(
             "SELECT * FROM users WHERE github_id = ?", (github_id,)
@@ -1089,6 +1176,7 @@ class SQLiteBackend:
         status: str,
         github_only: int | None = None,
     ) -> None:
+        check_blocked(bio, status)
         if github_only is not None and int(github_only):
             target = self.conn.execute(
                 "SELECT github_id FROM users WHERE id = ?", (int(user_id),)
@@ -1143,6 +1231,7 @@ class SQLiteBackend:
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
+        check_blocked(caption, code_snippet)
         with self.conn:
             cursor = self.conn.execute(
                 """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
@@ -1245,7 +1334,7 @@ class SQLiteBackend:
             raise EnaidError("an [owner] cannot ban their own account")
 
         target = self.conn.execute(
-            "SELECT is_owner FROM users WHERE id = ?", (int(user_id),)
+            "SELECT username, is_owner FROM users WHERE id = ?", (int(user_id),)
         ).fetchone()
         if target is None:
             raise EnaidError("no such user")
@@ -1253,6 +1342,12 @@ class SQLiteBackend:
             raise EnaidError("cannot ban the [owner] account")
 
         with self.conn:
+            # the handle outlives the row: record it before the account goes
+            self.conn.execute(
+                """INSERT INTO banned_usernames (username) VALUES (?)
+                   ON CONFLICT(username) DO NOTHING""",
+                (_normalized_handle(target["username"]),),
+            )
             self.conn.execute(
                 """DELETE FROM post_yanks
                    WHERE user_id = ?
@@ -1265,6 +1360,25 @@ class SQLiteBackend:
                 (int(user_id), int(user_id)),
             )
             self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        """[owner]-only: lift a permanent handle ban."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can unban a username")
+
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM banned_usernames WHERE username = ?", (handle,)
+            )
+        if cursor.rowcount == 0:
+            raise EnaidError("that handle is not banned")
+        return handle
 
     # ------------------------------------------------------------- friendships
 
@@ -1498,6 +1612,9 @@ class StateBackend:
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         raise NotImplementedError
 
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        raise NotImplementedError
+
     async def github_login(self, access_token: str) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -1670,9 +1787,25 @@ class TursoBackend(StateBackend):
 
     # ------------------------------------------------------------------ users
 
+    async def _username_banned(self, username: str) -> bool:
+        """Whether an [owner] ever banned this handle for good."""
+        found = await self._batch(
+            [
+                (
+                    "SELECT username FROM banned_usernames WHERE username = ?",
+                    (_normalized_handle(username),),
+                )
+            ]
+        )
+        return bool(found[0]["rows"])
+
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
         username = username.strip().lstrip("@")
+        # a banned handle is refused before shape checks, so casing never slips
+        if await self._username_banned(username):
+            raise EnaidError(BANNED_USERNAME_ERROR)
         validate_new_user(username, passcode)
+        check_blocked(username)
 
         found = await self._batch(
             [("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,))]
@@ -1739,6 +1872,9 @@ class TursoBackend(StateBackend):
     async def github_login(self, access_token: str) -> dict[str, Any]:
         """Verify the github token here, then link or create the row in Turso."""
         github_id, handle = await github_profile(access_token)
+        if await self._username_banned(handle):
+            raise EnaidError(BANNED_USERNAME_ERROR)
+        check_blocked(handle)
 
         found = await self._batch(
             [("SELECT * FROM users WHERE github_id = ?", (github_id,))]
@@ -1903,6 +2039,7 @@ class TursoBackend(StateBackend):
         status: str,
         github_only: int | None = None,
     ) -> None:
+        check_blocked(bio, status)
         if github_only is not None and int(github_only):
             target = await self._batch(
                 [("SELECT github_id FROM users WHERE id = ?", (int(user_id),))]
@@ -1944,6 +2081,7 @@ class TursoBackend(StateBackend):
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
+        check_blocked(caption, code_snippet)
         inserted = await self._write(
             [
                 (
@@ -2051,6 +2189,12 @@ class TursoBackend(StateBackend):
 
         await self._write(
             [
+                # the handle outlives the row: record it before the account goes
+                (
+                    """INSERT INTO banned_usernames (username) VALUES (?)
+                       ON CONFLICT(username) DO NOTHING""",
+                    (_normalized_handle(target.get("username")),),
+                ),
                 (
                     """DELETE FROM post_yanks
                        WHERE user_id = ?
@@ -2066,6 +2210,22 @@ class TursoBackend(StateBackend):
             ]
         )
         await self.refresh()
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        """[owner]-only: lift a permanent handle ban."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can unban a username")
+
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        result = await self._write(
+            [("DELETE FROM banned_usernames WHERE username = ?", (handle,))]
+        )
+        if result[0]["affected"] == 0:
+            raise EnaidError("that handle is not banned")
+        return handle
 
     # ------------------------------------------------------------- friendships
 
@@ -2282,6 +2442,13 @@ class RelayBackend(StateBackend):
         await self._call("ban_user", user_id=int(user_id))
         await self.refresh()
 
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        """The worker re-checks is_owner, then lifts one handle ban."""
+        self._require_self(actor_id)
+        data = await self._call("unban_username", username=_normalized_handle(username))
+        await self.refresh()
+        return str(data.get("username") or _normalized_handle(username))
+
     async def grant_badge(
         self, actor_id: int, user_id: int, badge: str
     ) -> dict[str, Any]:
@@ -2389,6 +2556,9 @@ class Database:
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         await self.backend.ban_user(actor_id, user_id)
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        return await self.backend.unban_username(actor_id, username)
 
     async def grant_badge(
         self, actor_id: int, user_id: int, badge: str

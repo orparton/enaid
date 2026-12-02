@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS post_yanks (
     PRIMARY KEY (user_id, post_id)
 );
 
+-- Handles an [owner] banned for good. The row outlives the account: banned
+-- operators may never register the same handle again, by passcode or github.
+CREATE TABLE IF NOT EXISTS banned_usernames (
+    username TEXT PRIMARY KEY,
+    banned_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS friendships (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

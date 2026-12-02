@@ -49,6 +49,7 @@ const ACTIONS = new Set([
   "pin_post",
   "delete_post",
   "ban_user",
+  "unban_username",
   "grant_badge",
 ]);
 
@@ -168,6 +169,40 @@ const GITHUB_TOKEN_MAX = 255;
 const GITHUB_LOCK_ERROR =
   "Account is locked to GitHub login. Use [ login with github ].";
 
+// Moderation. A banned handle is locked forever. Every submission is checked
+// against two curated lists fetched at runtime from BurntRouter/filtered-word
+// lists 0.1.1 -- no word list is stored in this repository -- plus the
+// operator's own comma-separated ENAID_BLOCKED_TERMS.
+const BANNED_USERNAME_ERROR = "This username has been permanently banned.";
+const BLOCKED_CONTENT_ERROR = "Submission blocked by content filter.";
+const BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS";
+
+const BLANKET_LIST_URL =
+  "https://raw.githubusercontent.com/BurntRouter/filtered-word-lists/master/worldfilter_blanketbanned";
+const STANDALONE_LIST_URL =
+  "https://raw.githubusercontent.com/BurntRouter/filtered-word-lists/master/wordfilter_onlyifstandalone";
+const WORD_LIST_VERSION = "0.1.1";
+const WORD_LIST_TTL_MS = 24 * 60 * 60 * 1000;
+// after a failed fetch, wait a little before trying GitHub again
+const WORD_LIST_RETRY_MS = 60 * 1000;
+const WORD_LIST_TIMEOUT_MS = 8000;
+const WORD_LIST_CACHE_KEY =
+  "https://enaid-filter-cache.workers.dev/filtered-word-lists/0.1.1";
+
+// what this isolate has loaded: { blanket, standalone, loadedAt, ttl }
+let wordLists = null;
+const LEET_MAP = {
+  "@": "a",
+  "4": "a",
+  "3": "e",
+  "1": "i",
+  "!": "i",
+  "0": "o",
+  $: "s",
+  "5": "s",
+  "7": "t",
+};
+
 // Starter portrait for a freshly registered handle (edit it with `e`).
 const NEW_AVATAR = [
   "      .------------------.",
@@ -220,6 +255,11 @@ const SCHEMA = [
      status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
      PRIMARY KEY (user_id, friend_id),
      CHECK (user_id != friend_id)
+   )`,
+  // handles an [owner] banned for good: the row outlives the account
+  `CREATE TABLE IF NOT EXISTS banned_usernames (
+     username TEXT PRIMARY KEY,
+     banned_at TEXT DEFAULT CURRENT_TIMESTAMP
    )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
      WHERE github_id IS NOT NULL`,
@@ -709,6 +749,238 @@ function publicUser(row) {
   return rest;
 }
 
+// --------------------------------------------------------- content moderation
+
+/** Lowercase and fold leetspeak back to letters: `b@d` -> `bad`. */
+function foldLeet(value) {
+  const lowered = String(value ?? "").toLowerCase();
+  let mapped = "";
+  for (const character of lowered) mapped += LEET_MAP[character] ?? character;
+  return mapped;
+}
+
+/**
+ * Fold one submission down to what a blocked-term match looks at: lowercase,
+ * leetspeak mapped back to letters and separators removed, so `b@d-w0rd` and
+ * `badword` land on the same compact string. Lossy on purpose: this is the
+ * substring tier, whose curated list is chosen to be safe to match anywhere.
+ */
+function normalizeForFilter(value) {
+  return foldLeet(value).replace(/[^a-z0-9]+/g, "");
+}
+
+/**
+ * The words of one submission, split on non-alphanumeric separators before
+ * folding, so punctuation stays a boundary (`!!rape!!` -> `rape`) instead of
+ * being read as the letter `i`.
+ */
+function tokensForFilter(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .map((token) => {
+      let mapped = "";
+      for (const character of token) mapped += LEET_MAP[character] ?? character;
+      return mapped;
+    })
+    .filter(Boolean);
+}
+
+/** Blanket terms: safe to match anywhere inside the compact submission. */
+function parseBlanketList(text) {
+  const terms = new Set();
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const term = normalizeForFilter(trimmed);
+    if (term) terms.add(term);
+  }
+  return [...terms];
+}
+
+/** Standalone terms: single words, matched only against a whole token. */
+function parseStandaloneList(text) {
+  const terms = new Set();
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    // a multi-word entry cannot equal a single token, so it can never match
+    const plain = trimmed.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+    if (!plain || /[^A-Za-z0-9]/.test(plain)) continue;
+    terms.add(foldLeet(plain));
+  }
+  return [...terms];
+}
+
+/**
+ * A term the standalone list declares unsafe inside other words is matched only
+ * as a whole word even when the blanket list carries it too: both lists ship
+ * `nig`, which would otherwise flag `night`, and `Rape` next to `grape`.
+ */
+function splitTiers(blanket, standalone) {
+  const words = new Set(standalone);
+  return {
+    blanket: blanket.filter((term) => !words.has(term)),
+    standalone: [...words],
+  };
+}
+
+/** The operator's comma-separated terms, merged into the blanket tier. */
+function envBlockedTerms(env) {
+  return String(env?.[BLOCKED_TERMS_ENV] ?? "")
+    .split(",")
+    .map(normalizeForFilter)
+    .filter(Boolean);
+}
+
+function cacheApi() {
+  try {
+    return typeof caches !== "undefined" && caches.default ? caches.default : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+async function fetchWordList(url) {
+  const init = { cf: { cacheEverything: true, cacheTtl: 86400 } };
+  if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) {
+    init.signal = AbortSignal.timeout(WORD_LIST_TIMEOUT_MS);
+  }
+  const response = await fetch(url, init);
+  if (!response.ok) throw new Error(`word list ${url} answered ${response.status}`);
+  return response.text();
+}
+
+async function readCachedWordLists() {
+  const cache = cacheApi();
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(WORD_LIST_CACHE_KEY);
+    if (!hit) return null;
+    const stored = await hit.json();
+    if (!Array.isArray(stored?.blanket) || !Array.isArray(stored?.standalone)) {
+      return null;
+    }
+    return { blanket: stored.blanket, standalone: stored.standalone };
+  } catch (error) {
+    return null;
+  }
+}
+
+async function writeCachedWordLists(lists) {
+  const cache = cacheApi();
+  if (!cache) return;
+  try {
+    await cache.put(
+      WORD_LIST_CACHE_KEY,
+      new Response(JSON.stringify({ version: WORD_LIST_VERSION, ...lists }), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": `public, max-age=${WORD_LIST_TTL_MS / 1000}`,
+        },
+      }),
+    );
+  } catch (error) {
+    // best effort: some zones refuse cross-zone cache keys, and the fetch's
+    // own edge cache still holds the lists
+  }
+}
+
+/**
+ * The curated lists, from isolate memory, then the Cloudflare Cache API, then
+ * GitHub. A network failure fails open -- empty tiers block nothing and the
+ * site stays usable -- while ENAID_BLOCKED_TERMS keeps applying either way.
+ */
+async function loadWordLists() {
+  const now = Date.now();
+  if (wordLists && now - wordLists.loadedAt < wordLists.ttl) return wordLists;
+
+  const cached = await readCachedWordLists();
+  if (cached) {
+    wordLists = {
+      ...splitTiers(cached.blanket, cached.standalone),
+      loadedAt: now,
+      ttl: WORD_LIST_TTL_MS,
+    };
+    return wordLists;
+  }
+
+  try {
+    const [blanketText, standaloneText] = await Promise.all([
+      fetchWordList(BLANKET_LIST_URL),
+      fetchWordList(STANDALONE_LIST_URL),
+    ]);
+    wordLists = {
+      ...splitTiers(
+        parseBlanketList(blanketText),
+        parseStandaloneList(standaloneText),
+      ),
+      loadedAt: now,
+      ttl: WORD_LIST_TTL_MS,
+    };
+    await writeCachedWordLists(wordLists);
+  } catch (error) {
+    wordLists = {
+      blanket: [],
+      standalone: [],
+      loadedAt: now,
+      ttl: WORD_LIST_RETRY_MS,
+    };
+  }
+  return wordLists;
+}
+
+/** Test hook: forget what this isolate has loaded. */
+function clearWordListCache() {
+  wordLists = null;
+}
+
+/**
+ * Whether any value carries a blocked term. The blanket tier (curated list and
+ * ENAID_BLOCKED_TERMS) matches anywhere in the folded submission; the
+ * standalone tier only matches a whole token, so `night` and `grape` are never
+ * flagged for containing `nig` or `rape`.
+ */
+async function hasBlockedContent(env, ...values) {
+  const lists = await loadWordLists();
+  const envTerms = envBlockedTerms(env);
+  const standalone = new Set(lists.standalone);
+  for (const value of values) {
+    const compact = normalizeForFilter(value);
+    if (!compact) continue;
+    if (envTerms.some((term) => compact.includes(term))) return true;
+    if (lists.blanket.some((term) => compact.includes(term))) return true;
+    if (standalone.size) {
+      for (const token of tokensForFilter(value)) {
+        if (standalone.has(token)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function blockedSubmission(env, ...values) {
+  return (await hasBlockedContent(env, ...values))
+    ? fail(BLOCKED_CONTENT_ERROR, 400, "blocked")
+    : null;
+}
+
+/** Whether an [owner] ever banned this handle for good. */
+async function usernameBanned(env, username) {
+  const handle = String(username ?? "")
+    .trim()
+    .replace(/^@/, "")
+    .toLowerCase();
+  if (!handle) return false;
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT username FROM banned_usernames WHERE username = ?",
+      args: [handle],
+    },
+  ]);
+  return found.rows.length > 0;
+}
+
 async function currentUser(env, token) {
   const userId = await readToken(env, token);
   if (!userId) return null;
@@ -722,9 +994,16 @@ async function loginOrRegister(env, body) {
   // reject rather than slice: a long handle must never be quietly trimmed
   // into a different, existing account
   const username = text(body.username).replace(/^@/, "");
+  // a banned handle is refused before shape checks, so no casing slips past
+  if (await usernameBanned(env, username)) {
+    return fail(BANNED_USERNAME_ERROR, 403, "banned");
+  }
   if (username.length > MAX_USERNAME || !HANDLE_RE.test(username)) {
     return fail(HANDLE_RULE);
   }
+  const blocked = await blockedSubmission(env, username);
+  if (blocked) return blocked;
+
   const passcode = typeof body.passcode === "string" ? body.passcode : "";
   if (passcode.length < MIN_PASSCODE || passcode.length > MAX_PASSCODE) {
     return fail(`passcode must be ${MIN_PASSCODE}-${MAX_PASSCODE} chars`);
@@ -855,6 +1134,12 @@ async function githubLogin(env, body, request) {
   } catch (error) {
     return fail(String(error?.message || "github login failed"), 401, "auth");
   }
+
+  if (await usernameBanned(env, profile.handle)) {
+    return fail(BANNED_USERNAME_ERROR, 403, "banned");
+  }
+  const blocked = await blockedSubmission(env, profile.handle);
+  if (blocked) return blocked;
 
   const [byGithub] = await runBatch(env, [
     { sql: "SELECT * FROM users WHERE github_id = ?", args: [profile.id] },
@@ -1084,6 +1369,9 @@ async function createPost(env, body) {
   if (!code.trim()) return fail("the post body is empty");
   if (!LANGUAGE_RE.test(language)) return fail("unsupported language tag");
 
+  const blocked = await blockedSubmission(env, caption, code);
+  if (blocked) return blocked;
+
   const [inserted] = await runWrite(env, [
     {
       sql: `INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
@@ -1131,6 +1419,9 @@ async function updateProfile(env, body) {
     }
     if (!STATUSES.has(status)) return fail("status must be online, away or offline");
   }
+  const blocked = await blockedSubmission(env, bio || "", status || "");
+  if (blocked) return blocked;
+
   if (body.github_only !== undefined) {
     githubOnly =
       body.github_only === true || body.github_only === 1 || body.github_only === "1"
@@ -1354,6 +1645,12 @@ async function banUser(env, body) {
   // rows are left pointing at a user or post id that no longer exists
   await runWrite(env, [
     {
+      // the handle outlives the row: record it before the account is removed
+      sql: `INSERT INTO banned_usernames (username) VALUES (?)
+            ON CONFLICT(username) DO NOTHING`,
+      args: [String(target.username || "").toLowerCase()],
+    },
+    {
       sql: `DELETE FROM post_yanks
             WHERE user_id = ?
                OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
@@ -1368,6 +1665,27 @@ async function banUser(env, body) {
   ]);
 
   return json({ ok: true, banned: targetId });
+}
+
+/**
+ * [owner]-only: lift a permanent handle ban, in case a ban was a mistake.
+ */
+async function unbanUsername(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isOwnerRow(me.row)) {
+    return fail("only an [owner] can unban a username", 403, "forbidden");
+  }
+
+  const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
+  if (!handle) return fail("a username is required");
+
+  const [result] = await runWrite(env, [
+    { sql: "DELETE FROM banned_usernames WHERE username = ?", args: [handle] },
+  ]);
+  if (!result.affected) return fail("that handle is not banned", 404);
+
+  return json({ ok: true, username: handle });
 }
 
 /**
@@ -1486,6 +1804,8 @@ export default {
           return await deletePost(env, body);
         case "ban_user":
           return await banUser(env, body);
+        case "unban_username":
+          return await unbanUsername(env, body);
         case "grant_badge":
           return await grantBadge(env, body);
         default:
@@ -1508,8 +1828,13 @@ export {
   getState,
   githubLogin,
   linkGithub,
+  banUser,
+  hasBlockedContent,
   loginOrRegister,
+  clearWordListCache,
+  normalizeForFilter,
   parseExtraBadges,
   pinPost,
+  unbanUsername,
   updateProfile,
 };

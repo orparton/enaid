@@ -221,7 +221,8 @@ Only needed if you forked the project; the public relay already exists.
 | `yank_post` | `post_id` | token — returns the post's `yanks` total |
 | `pin_post` | `post_id` | token — `[owner]`; pins or unpins, only one post at a time |
 | `delete_post` | `post_id` | token — author, or `[owner]` |
-| `ban_user` | `user_id` | token — `[owner]`, never itself |
+| `ban_user` | `user_id` | token — `[owner]`, never itself; records a permanent handle ban |
+| `unban_username` | `username` | token — `[owner]`; lifts a permanent handle ban |
 | `grant_badge` | `user_id`, `badge` | token — `[owner]`; custom lowercase badges only |
 
 A successful login returns an opaque session token, `<user id>.<expiry>.<hmac>`:
@@ -233,6 +234,28 @@ somebody else — and cannot delete anyone else's post or ban anybody unless the
 token's own row carries `is_owner = 1`. `ban_user` removes that account, its
 posts and its friendship edges in one transaction, and refuses to touch the
 `[owner]` account.
+
+A ban is permanent by handle as well as by account: `ban_user` records the
+lowercased username in `banned_usernames` before the row disappears, so
+`login_or_register` and `github_login` both refuse it with `This username has
+been permanently banned.` (`403`, code `banned`). An `[owner]` can lift a
+mistaken ban with `unban_username`.
+
+Submissions are filtered server-side before they reach the database. The relay
+fetches the two newline-delimited lists from `BurntRouter/filtered-word-lists`
+(0.1.1) at runtime and stores neither in this repository:
+`worldfilter_blanketbanned` is matched anywhere inside a submission, while
+`wordfilter_onlyifstandalone` only matches a whole word, so `night` and `grape`
+are not flagged for containing `nig` or `rape` (a term in both lists is matched
+as a whole word only, since the curated files carry `nig` in each). Both live in Worker memory and
+the Cloudflare Cache API for 24 hours; if GitHub is unreachable the filter
+fails open instead of blocking everyone. Comma-separated `ENAID_BLOCKED_TERMS`
+is merged into the blanket tier, so an operator's own terms always apply,
+including when the app talks to the database directly. Matching folds case,
+common leetspeak (`@`/`4`, `3`, `1`/`!`, `0`, `$`/`5`, `7`) and separators, so
+`b@d-w0rd` is caught like `badword`. Handles, bios, statuses, post captions and
+snippets are checked; a hit is a `400` with `Submission blocked by content
+filter.`
 
 Requests are capped at 64 KB and every field is bounds-checked before a
 statement is built: handle shape, passcode length (6–128), hex accent, status,

@@ -5,15 +5,57 @@ import { createHmac } from "node:crypto";
 import {
   BADGE_ORDER,
   BADGE_PRIORITY,
+  banUser,
+  clearWordListCache,
   computeBadges,
   getState,
   githubLogin,
+  hasBlockedContent,
   linkGithub,
   loginOrRegister,
+  normalizeForFilter,
   parseExtraBadges,
   pinPost,
+  unbanUsername,
   updateProfile,
 } from "./worker.js";
+
+// The relay fetches its curated word lists at runtime. Tests never touch the
+// network: this stub fails fast and the loader fails open. The list tests
+// install their own stub and clear the isolate cache first.
+globalThis.fetch = async () => {
+  throw new Error("network disabled in tests");
+};
+
+const BLANKET_LIST =
+  "https://raw.githubusercontent.com/BurntRouter/filtered-word-lists/master/worldfilter_blanketbanned";
+const STANDALONE_LIST =
+  "https://raw.githubusercontent.com/BurntRouter/filtered-word-lists/master/wordfilter_onlyifstandalone";
+
+/** Answer the two list URLs with the given lines; restore afterwards. */
+function stubWordLists({ blanket = [], standalone = [], fail = false } = {}) {
+  const previous = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (fail) throw new Error("github unreachable");
+    if (String(url) === BLANKET_LIST) {
+      return new Response(blanket.join("\n"), { status: 200 });
+    }
+    if (String(url) === STANDALONE_LIST) {
+      return new Response(standalone.join("\n"), { status: 200 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  clearWordListCache();
+  return {
+    calls,
+    restore() {
+      clearWordListCache();
+      globalThis.fetch = previous;
+    },
+  };
+}
 
 const operator = (fields = {}) => ({
   id: 1,
@@ -157,9 +199,15 @@ function sessionToken(userId, secret = LINK_ENV.ENAID_SESSION_SECRET) {
 const intCell = (value) => ({ type: "integer", value: String(value) });
 const textCell = (value) => ({ type: "text", value });
 const nullCell = () => ({ type: "null" });
-const okResult = (cols = [], rows = []) => ({
+const okResult = (cols = [], rows = [], affected = 0) => ({
   type: "ok",
-  response: { result: { cols: cols.map((name) => ({ name })), rows } },
+  response: {
+    result: {
+      cols: cols.map((name) => ({ name })),
+      rows,
+      affected_row_count: affected,
+    },
+  },
 });
 
 const LINK_COLUMNS = [
@@ -344,7 +392,7 @@ function tursoStub(handle) {
       if (!result) return okResult();
       if (result.write) {
         writes.push({ sql, args });
-        return okResult();
+        return okResult([], [], result.affected || 0);
       }
       return okResult(result.cols || [], result.rows || []);
     });
@@ -358,6 +406,9 @@ function tursoStub(handle) {
 
 test("passcode login is refused for a github-only account", async () => {
   const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames")) {
+      return { cols: ["username"], rows: [] };
+    }
     if (sql.includes("WHERE username = ?")) {
       return {
         cols: USER_COLUMNS,
@@ -389,6 +440,9 @@ test("passcode login is refused for a github-only account", async () => {
 
 test("an [owner] with a github id is locked even with the flag off", async () => {
   const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames")) {
+      return { cols: ["username"], rows: [] };
+    }
     if (sql.includes("WHERE username = ?")) {
       return {
         cols: USER_COLUMNS,
@@ -745,5 +799,290 @@ test("get_state enriches every user with lowercase badges", async () => {
     assert.ok(user.badges.every((name) => name === name.toLowerCase()));
   } finally {
     globalThis.fetch = previous;
+  }
+});
+
+// ------------------------------------------------------- banned usernames
+
+test("a banned handle cannot register with a passcode", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames WHERE username = ?")) {
+      return { cols: ["username"], rows: [[textCell("hexwitch")]] };
+    }
+    return null;
+  });
+  try {
+    const response = await loginOrRegister(LINK_ENV, {
+      username: "HexWitch",
+      passcode: "secret1",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.ok, false);
+    assert.equal(data.code, "banned");
+    assert.equal(data.error, "This username has been permanently banned.");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a banned handle cannot return through github login", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames WHERE username = ?")) {
+      return { cols: ["username"], rows: [[textCell("hexwitch")]] };
+    }
+    return null;
+  });
+  const request = { headers: { get: () => null } };
+  try {
+    const response = await githubLogin(
+      LINK_ENV,
+      { access_token: "gho_test_token" },
+      request,
+    );
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.code, "banned");
+    assert.equal(data.error, "This username has been permanently banned.");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("ban_user records the lowercase handle before deleting the account", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 1, username: "orparton", is_owner: 1 })],
+      };
+    }
+    if (sql.startsWith("SELECT id, username, is_owner FROM users")) {
+      return {
+        cols: ["id", "username", "is_owner"],
+        rows: [[intCell(7), textCell("HexWitch"), intCell(0)]],
+      };
+    }
+    if (sql.startsWith("INSERT INTO banned_usernames")) return { write: true };
+    if (sql.startsWith("DELETE")) return { write: true };
+    return null;
+  });
+  try {
+    const response = await banUser(LINK_ENV, {
+      token: sessionToken(1),
+      user_id: 7,
+    });
+    assert.equal(response.status, 200);
+
+    const recorded = stub.writes.find((write) =>
+      write.sql.includes("INSERT INTO banned_usernames"),
+    );
+    assert.ok(recorded, "the handle is recorded");
+    assert.equal(recorded.args[0], "hexwitch");
+    assert.equal(
+      stub.writes.indexOf(recorded),
+      0,
+      "the ban lands before any delete",
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("unban_username is [owner]-only", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 7, username: "hexwitch", is_owner: 0 })],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await unbanUsername(LINK_ENV, {
+      token: sessionToken(7),
+      username: "hexwitch",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "only an [owner] can unban a username");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("unban_username lifts the ban", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 1, username: "orparton", is_owner: 1 })],
+      };
+    }
+    if (sql.startsWith("DELETE FROM banned_usernames")) {
+      return { write: true, affected: 1 };
+    }
+    return null;
+  });
+  try {
+    const response = await unbanUsername(LINK_ENV, {
+      token: sessionToken(1),
+      username: "@HexWitch",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.username, "hexwitch");
+    assert.equal(stub.writes[0].args[0], "hexwitch");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("unban_username reports a handle that was never banned", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 1, username: "orparton", is_owner: 1 })],
+      };
+    }
+    if (sql.startsWith("DELETE FROM banned_usernames")) {
+      return { write: true, affected: 0 };
+    }
+    return null;
+  });
+  try {
+    const response = await unbanUsername(LINK_ENV, {
+      token: sessionToken(1),
+      username: "nobody",
+    });
+    assert.equal(response.status, 404);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ------------------------------------------------------ content filter
+
+test("leetspeak and separator obfuscation fold to the same term", async () => {
+  assert.equal(normalizeForFilter("B@d-W0rd"), "badword");
+  assert.equal(normalizeForFilter("b4dw0rd"), "badword");
+  assert.equal(normalizeForFilter("$h1t"), "shit");
+
+  const stub = stubWordLists();
+  try {
+    const env = { ENAID_BLOCKED_TERMS: "badword" };
+    assert.ok(await hasBlockedContent(env, "you b4dw0rd"));
+    assert.ok(await hasBlockedContent(env, "b@d-w0rd"));
+    assert.ok(await hasBlockedContent(env, "BADWORD"));
+    assert.ok(!(await hasBlockedContent(env, "a good word")));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("the blanket list blocks a term anywhere in the folded text", async () => {
+  const stub = stubWordLists({ blanket: ["badword"] });
+  try {
+    assert.ok(await hasBlockedContent({}, "you b4dw0rd"));
+    assert.ok(await hasBlockedContent({}, "b@d-w0rd"));
+    assert.ok(await hasBlockedContent({}, "BADWORD"));
+    assert.ok(!(await hasBlockedContent({}, "a good word")));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("the standalone list only blocks a whole word", async () => {
+  const stub = stubWordLists({ standalone: ["rape", "nig"] });
+  try {
+    // the famous false positives: grape contains rape, night contains nig
+    assert.ok(!(await hasBlockedContent({}, "a grape harvest at night")));
+    assert.ok(!(await hasBlockedContent({}, "night grape")));
+    assert.ok(!(await hasBlockedContent({}, "grapes and nights")));
+    assert.ok(await hasBlockedContent({}, "grape, rape, night"));
+    assert.ok(await hasBlockedContent({}, "!!rape!!"));
+    assert.ok(await hasBlockedContent({}, "r4pe"));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a term in both lists is matched only as a whole word", async () => {
+  // both curated lists ship `nig`, which must not flag `night`
+  const stub = stubWordLists({ blanket: ["nig", "badword"], standalone: ["nig"] });
+  try {
+    assert.ok(!(await hasBlockedContent({}, "a long night")));
+    assert.ok(!(await hasBlockedContent({}, "nignog")));
+    assert.ok(await hasBlockedContent({}, "nig"));
+    assert.ok(await hasBlockedContent({}, "you nig!"));
+    // a blanket-only term still matches anywhere
+    assert.ok(await hasBlockedContent({}, "a badwordish thing"));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("no word list is stored in the repository", async () => {
+  const stub = stubWordLists();
+  try {
+    assert.ok(!(await hasBlockedContent({}, "bastard")));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("env terms merge into the blanket tier", async () => {
+  const stub = stubWordLists({ blanket: [], standalone: [] });
+  try {
+    const env = { ENAID_BLOCKED_TERMS: "wibble,wobble" };
+    assert.ok(await hasBlockedContent(env, "a w1bble moment"));
+    assert.ok(await hasBlockedContent(env, "wobble"));
+    assert.ok(!(await hasBlockedContent(env, "a good word")));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("the lists are fetched once and reused from isolate memory", async () => {
+  const stub = stubWordLists({ blanket: ["badword"], standalone: ["rape"] });
+  try {
+    assert.ok(await hasBlockedContent({}, "b4dw0rd"));
+    assert.ok(await hasBlockedContent({}, "rape"));
+    assert.ok(!(await hasBlockedContent({}, "clean")));
+    assert.equal(stub.calls.length, 2);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an unreachable list source fails open", async () => {
+  const stub = stubWordLists({ fail: true });
+  try {
+    assert.ok(!(await hasBlockedContent({}, "b4dw0rd")));
+    // the operator's own terms keep applying
+    assert.ok(await hasBlockedContent({ ENAID_BLOCKED_TERMS: "badword" }, "b4dw0rd"));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a blocked handle is refused with the clean message", async () => {
+  const stub = tursoStub(() => ({ cols: ["username"], rows: [] }));
+  try {
+    const response = await loginOrRegister(
+      { ...LINK_ENV, ENAID_BLOCKED_TERMS: "badword" },
+      { username: "b4dw0rd", passcode: "secret1" },
+    );
+    const data = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(data.code, "blocked");
+    assert.equal(data.error, "Submission blocked by content filter.");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
   }
 });
