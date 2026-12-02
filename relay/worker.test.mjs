@@ -7,8 +7,11 @@ import {
   BADGE_PRIORITY,
   computeBadges,
   getState,
+  githubLogin,
   linkGithub,
+  loginOrRegister,
   parseExtraBadges,
+  updateProfile,
 } from "./worker.js";
 
 const operator = (fields = {}) => ({
@@ -280,6 +283,251 @@ test("link_github refuses a forged or missing session", async () => {
     assert.equal(touched, false);
   } finally {
     globalThis.fetch = previous;
+  }
+});
+
+// ------------------------------------------------------------ github-only
+
+const USER_COLUMNS = [
+  "id",
+  "username",
+  "passcode_hash",
+  "is_owner",
+  "github_id",
+  "github_login",
+  "github_only",
+  "extra_badges",
+];
+
+function userRowCells({
+  id = 7,
+  username = "hexwitch",
+  passcode_hash = "sha256$salt$digest",
+  is_owner = 0,
+  github_id = null,
+  github_login = "",
+  github_only = 0,
+  extra_badges = "",
+} = {}) {
+  return [
+    intCell(id),
+    textCell(username),
+    textCell(passcode_hash),
+    intCell(is_owner),
+    github_id == null ? nullCell() : intCell(github_id),
+    textCell(github_login),
+    intCell(github_only),
+    textCell(extra_badges),
+  ];
+}
+
+/** Turso/GitHub stub: `handle(sql, args)` returns {cols, rows} or {write} */
+function tursoStub(handle) {
+  const previous = globalThis.fetch;
+  const writes = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === "https://api.github.com/user") {
+      return new Response(JSON.stringify({ id: 4242, login: "HexWitch" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    assert.match(String(url), /\/v2\/pipeline$/);
+    const requests = JSON.parse(init.body).requests;
+    const results = requests.map((request) => {
+      if (request.type !== "execute") return okResult();
+      const sql = request.stmt.sql;
+      if (sql === "BEGIN" || sql === "COMMIT") return okResult();
+      const args = (request.stmt.args || []).map((cell) => cell.value ?? null);
+      const result = handle(sql, args);
+      if (!result) return okResult();
+      if (result.write) {
+        writes.push({ sql, args });
+        return okResult();
+      }
+      return okResult(result.cols || [], result.rows || []);
+    });
+    return new Response(JSON.stringify({ results }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { writes, restore: () => (globalThis.fetch = previous) };
+}
+
+test("passcode login is refused for a github-only account", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("WHERE username = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({ github_id: 4242, github_login: "hexwitch", github_only: 1 }),
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await loginOrRegister(LINK_ENV, {
+      username: "hexwitch",
+      passcode: "secret1",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.ok, false);
+    assert.equal(data.code, "locked");
+    assert.equal(
+      data.error,
+      "Account is locked to GitHub login. Use [ login with github ].",
+    );
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an [owner] with a github id is locked even with the flag off", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("WHERE username = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            id: 1,
+            username: "orparton",
+            is_owner: 1,
+            github_id: 4242,
+            github_login: "orparton",
+            github_only: 0,
+          }),
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await loginOrRegister(LINK_ENV, {
+      username: "orparton",
+      passcode: "secret1",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "Account is locked to GitHub login. Use [ login with github ].");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("update_profile cannot lock a row without a github id", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return { cols: USER_COLUMNS, rows: [userRowCells({ github_id: null })] };
+    }
+    return null;
+  });
+  try {
+    const response = await updateProfile(LINK_ENV, {
+      token: sessionToken(7),
+      status: "online",
+      github_only: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 400);
+    assert.match(data.error, /link a github account/);
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("update_profile toggles github_only once github is linked", async () => {
+  let locked = false;
+  const stub = tursoStub((sql, args) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            github_id: 4242,
+            github_login: "hexwitch",
+            github_only: locked ? 1 : 0,
+          }),
+        ],
+      };
+    }
+    if (sql.startsWith("UPDATE users")) {
+      locked = args[4] === "1";
+      return { write: true };
+    }
+    return null;
+  });
+  try {
+    const response = await updateProfile(LINK_ENV, {
+      token: sessionToken(7),
+      status: "online",
+      github_only: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.user.github_only, 1);
+    assert.equal(stub.writes.length, 1);
+    assert.equal(stub.writes[0].args[4], "1");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("github_login auto-locks the [owner] account", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("WHERE github_id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            id: 1,
+            username: "orparton",
+            is_owner: 1,
+            github_id: 4242,
+            github_login: "orparton",
+            github_only: 0,
+          }),
+        ],
+      };
+    }
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            id: 1,
+            username: "orparton",
+            is_owner: 1,
+            github_id: 4242,
+            github_login: "orparton",
+            github_only: 1,
+          }),
+        ],
+      };
+    }
+    if (sql.startsWith("UPDATE users")) return { write: true };
+    return null;
+  });
+  const request = { headers: { get: () => null } };
+  try {
+    const response = await githubLogin(
+      LINK_ENV,
+      { access_token: "gho_test_token" },
+      request,
+    );
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.user.github_only, 1);
+    assert.ok(
+      stub.writes.some((write) => write.sql.includes("github_only = 1")),
+      "the owner row is locked on github sign-in",
+    );
+  } finally {
+    stub.restore();
   }
 });
 

@@ -164,6 +164,8 @@ const DEFAULT_OWNER_HANDLE = "orparton";
 // there is no client secret anywhere in this file or the repo.
 const GITHUB_USER_URL = "https://api.github.com/user";
 const GITHUB_TOKEN_MAX = 255;
+const GITHUB_LOCK_ERROR =
+  "Account is locked to GitHub login. Use [ login with github ].";
 
 // Starter portrait for a freshly registered handle (edit it with `e`).
 const NEW_AVATAR = [
@@ -192,6 +194,7 @@ const SCHEMA = [
      is_owner INTEGER NOT NULL DEFAULT 0,
      github_id INTEGER,
      github_login TEXT NOT NULL DEFAULT '',
+     github_only INTEGER DEFAULT 0,
      extra_badges TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
@@ -230,6 +233,7 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN github_id INTEGER`,
   `ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
 ];
@@ -345,6 +349,12 @@ function ownerHandle(env) {
 
 function isOwnerRow(row) {
   return Number(row?.is_owner || 0) === 1;
+}
+
+/** Whether passcode login is closed: an explicit lock, or an owner with github. */
+function githubOnlyLocked(row) {
+  if (Number(row?.github_only || 0) === 1) return true;
+  return isOwnerRow(row) && badgeCount(row?.github_id) > 0;
 }
 
 function badgeCount(value) {
@@ -721,6 +731,9 @@ async function loginOrRegister(env, body) {
     { sql: "SELECT * FROM users WHERE username = ? COLLATE NOCASE", args: [username] },
   ]);
   let row = found.rows[0];
+  if (row && githubOnlyLocked(row)) {
+    return fail(GITHUB_LOCK_ERROR, 403, "locked");
+  }
   const official = username.toLowerCase() === ownerHandle(env);
 
   if (!row) {
@@ -915,6 +928,9 @@ async function githubLogin(env, body, request) {
   ];
   if (official) {
     writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
+    // the official account only signs in through its linked github
+    writes.push({ sql: "UPDATE users SET github_only = 1 WHERE id = ?", args: [row.id] });
+    row.github_only = 1;
   }
   if (!row.github_login) {
     // rows linked before github_login existed get their verified handle back
@@ -970,8 +986,11 @@ async function linkGithub(env, body) {
 
   await runWrite(env, [
     {
-      sql: "UPDATE users SET github_id = ?, github_login = ? WHERE id = ?",
-      args: [profile.id, profile.handle, me.id],
+      sql: `UPDATE users SET github_id = ?, github_login = ?,
+                  github_only = CASE WHEN ? = 1 THEN 1 ELSE github_only END
+             WHERE id = ?`,
+      // the official account auto-locks; everyone else keeps their choice
+      args: [profile.id, profile.handle, isOwnerRow(me.row) ? 1 : 0, me.id],
     },
   ]);
 
@@ -1081,6 +1100,7 @@ async function updateProfile(env, body) {
   let avatar = null;
   let accent = null;
   let status = null;
+  let githubOnly = null;
 
   if (body.bio !== undefined) {
     bio = sanitizeText(body.bio).trim();
@@ -1108,6 +1128,16 @@ async function updateProfile(env, body) {
     }
     if (!STATUSES.has(status)) return fail("status must be online, away or offline");
   }
+  if (body.github_only !== undefined) {
+    githubOnly =
+      body.github_only === true || body.github_only === 1 || body.github_only === "1"
+        ? 1
+        : 0;
+    // never let a row without a github account lock itself out
+    if (githubOnly === 1 && badgeCount(me.row.github_id) <= 0) {
+      return fail("link a github account before locking passcode login");
+    }
+  }
 
   await runWrite(env, [
     {
@@ -1115,9 +1145,10 @@ async function updateProfile(env, body) {
               bio = COALESCE(?, bio),
               ascii_avatar = COALESCE(?, ascii_avatar),
               accent_color = COALESCE(?, accent_color),
-              status = COALESCE(?, status)
+              status = COALESCE(?, status),
+              github_only = COALESCE(?, github_only)
             WHERE id = ?`,
-      args: [bio, avatar, accent, status, me.id],
+      args: [bio, avatar, accent, status, githubOnly, me.id],
     },
   ]);
 
@@ -1433,6 +1464,9 @@ export {
   BADGE_PRIORITY,
   computeBadges,
   getState,
+  githubLogin,
   linkGithub,
+  loginOrRegister,
   parseExtraBadges,
+  updateProfile,
 };

@@ -57,6 +57,14 @@ click **`[ link github ]`**: the same device flow runs, the verified account is
 written onto your existing row (handle, posts and friends untouched), and the
 button becomes `github linked (@login)` as `[gh]` appears.
 
+With github linked, the same card offers
+**`[ ] lock account to github login only`**. Saving with it ticked closes
+passcode sign-in: `login_or_register` answers `403` with
+`Account is locked to GitHub login. Use [ login with github ].` until it is
+unticked. A row with no `github_id` can never set the lock, so nobody locks
+themselves out; the `[owner]` account locks itself automatically whenever its
+github account is attached.
+
 Linking is deliberate rather than greedy: an account is matched by `github_id`
 first, so renaming it on GitHub keeps every post. A handle with no passcode, or
 the `[owner]` row, is **linked** instead of duplicated; a handle that somebody
@@ -204,7 +212,7 @@ Only needed if you forked the project; the public relay already exists.
 | `link_github` | `access_token` | token — links github to the signed-in account |
 | `get_state` | — | none (read-only snapshot) |
 | `create_post` | `caption`, `code_snippet`, `language` | token |
-| `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?` | token |
+| `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?`, `github_only?` | token |
 | `toggle_friend` | `target_id` | token |
 | `yank_post` | `post_id` | token — returns the post's `yanks` total |
 | `delete_post` | `post_id` | token — author, or `[owner]` |

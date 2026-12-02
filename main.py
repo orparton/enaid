@@ -611,14 +611,16 @@ class MainScreen(Screen):
 
     async def _save_profile(self, result: dict[str, Any]) -> None:
         db = self.app.db
+        fields: dict[str, Any] = {
+            "bio": result["bio"],
+            "ascii_avatar": result["ascii_avatar"],
+            "accent_color": result["accent_color"],
+            "status": result["status"],
+        }
+        if result.get("github_only") is not None:
+            fields["github_only"] = result["github_only"]
         try:
-            await db.update_profile(
-                self.app.operator["id"],
-                bio=result["bio"],
-                ascii_avatar=result["ascii_avatar"],
-                accent_color=result["accent_color"],
-                status=result["status"],
-            )
+            await db.update_profile(self.app.operator["id"], **fields)
         except EnaidError as exc:
             self.flash(f"profile not saved: {exc}")
             return

@@ -1347,6 +1347,7 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         super().__init__()
         self.user = user
         self.on_linked = on_linked
+        self._github_only = int(user.get("github_only") or 0) == 1
         parsed = parse_animation(user["ascii_avatar"])
         self.preset = (
             parsed.preset if parsed is not None and parsed.kind == "preset" else "custom"
@@ -1355,6 +1356,11 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
     @property
     def _linked(self) -> bool:
         return int(self.user.get("github_id") or 0) > 0
+
+    def _lock_label(self) -> str:
+        """The `[ ]`/`[x]` github-only toggle label."""
+        mark = "x" if self._github_only else " "
+        return f"[{mark}] lock account to github login only"
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="edit-profile", classes="modal"):
@@ -1403,6 +1409,11 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             if self._linked:
                 # a linked account shows its verified status, never the button
                 yield Static(github_status_text(self.user), id="edit-github-status")
+                yield ActionLabel(
+                    self._lock_label(),
+                    widget_id="edit-github-only",
+                    classes="github-toggle",
+                )
             else:
                 yield ActionLabel(
                     "[ link github ]",
@@ -1454,6 +1465,7 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             return
 
         self.user = user
+        self._github_only = int(user.get("github_only") or 0) == 1
         await self._show_linked()
         login = sanitize_text(user.get("github_login") or "").strip().lstrip("@")
         where = f" (@{login})" if login else ""
@@ -1462,19 +1474,37 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             self.on_linked(user)
 
     async def _show_linked(self) -> None:
-        """Swap the button for the linked status line after a successful link."""
+        """Swap the button for the linked status line and the lock toggle."""
         if not self.is_mounted:
             return
         try:
             self.query_one("#edit-github", ActionLabel).display = False
         except NoMatches:
             pass
-        if self.query("#edit-github-status"):
-            return
-        await self.mount(
-            Static(github_status_text(self.user), id="edit-github-status"),
-            before=self.query_one(".modal-hint", Static),
-        )
+        hint = self.query_one(".modal-hint", Static)
+        if not self.query("#edit-github-status"):
+            await self.mount(
+                Static(github_status_text(self.user), id="edit-github-status"),
+                before=hint,
+            )
+        if not self.query("#edit-github-only"):
+            await self.mount(
+                ActionLabel(
+                    self._lock_label(),
+                    widget_id="edit-github-only",
+                    classes="github-toggle",
+                ),
+                before=hint,
+            )
+
+    @on(ActionLabel.Pressed, "#edit-github-only")
+    def github_only_pressed(self, event: ActionLabel.Pressed) -> None:
+        """Flip the lock checkbox; the worker enforces it on save."""
+        event.stop()
+        self._github_only = not self._github_only
+        button = self.query_one("#edit-github-only", ActionLabel)
+        button.label = self._lock_label()
+        button.refresh()
 
     def action_save(self) -> None:
         status = sanitize_text(self.query_one("#edit-status", Input).value).strip() or "offline"
@@ -1500,14 +1530,15 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                 return
             avatar = normalize_spec(avatar)
 
-        self.dismiss(
-            {
-                "status": status,
-                "accent_color": accent,
-                "bio": bio,
-                "ascii_avatar": avatar,
-            }
-        )
+        result = {
+            "status": status,
+            "accent_color": accent,
+            "bio": bio,
+            "ascii_avatar": avatar,
+        }
+        if self._linked:
+            result["github_only"] = 1 if self._github_only else 0
+        self.dismiss(result)
 
     def action_cancel(self) -> None:
         self.dismiss(None)

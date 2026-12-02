@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS users (
     github_id INTEGER,
     -- the verified github login, kept so the profile can show who is linked
     github_login TEXT NOT NULL DEFAULT '',
+    -- 1 closes passcode login: only the linked github account may sign in
+    github_only INTEGER DEFAULT 0,
     -- comma-separated lowercase badges an [owner] has granted ("vip,bug-hunter");
     -- earned badges are derived from activity and never stored here
     extra_badges TEXT NOT NULL DEFAULT '',

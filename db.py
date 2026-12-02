@@ -69,6 +69,9 @@ GITHUB_VERIFY_URL = "https://github.com/login/device"
 GITHUB_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_BADGE = "[gh]"
 GITHUB_TOKEN_MAX = 255
+GITHUB_LOCK_ERROR = (
+    "Account is locked to GitHub login. Use [ login with github ]."
+)
 
 # ------------------------------------------------------------------- badges
 #
@@ -476,6 +479,18 @@ def github_link_error(row: dict[str, Any], github_id: int) -> str | None:
     return "that handle is taken; sign in with its passcode"
 
 
+def github_only_locked(row: dict[str, Any] | None) -> bool:
+    """Whether passcode login is closed for this row.
+
+    ``github_only`` is the explicit lock; an [owner] row carrying a github id is
+    locked even when the flag was never set (a row from before it existed).
+    """
+    row = row or {}
+    if int(row.get("github_only") or 0) == 1:
+        return True
+    return int(row.get("is_owner") or 0) == 1 and int(row.get("github_id") or 0) > 0
+
+
 def _github_token(access_token: Any) -> str:
     token = access_token.strip() if isinstance(access_token, str) else ""
     if not token or len(token) > GITHUB_TOKEN_MAX:
@@ -701,6 +716,10 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''"
             )
+        if columns and "github_only" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0"
+            )
         if columns and "extra_badges" not in columns:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''"
@@ -875,6 +894,9 @@ class SQLiteBackend:
             "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)
         ).fetchone()
 
+        if row is not None and github_only_locked(dict(row)):
+            raise EnaidError(GITHUB_LOCK_ERROR)
+
         if row is None:
             with self.conn:
                 self.conn.execute(
@@ -976,6 +998,9 @@ class SQLiteBackend:
                 self.conn.execute(
                     "UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,)
                 )
+                self.conn.execute(
+                    "UPDATE users SET github_only = 1 WHERE id = ?", (user_id,)
+                )
 
         user = await self.get_user_by_id(user_id)
         if user is None:
@@ -999,16 +1024,19 @@ class SQLiteBackend:
             raise EnaidError("GitHub account already linked to another user")
 
         target = self.conn.execute(
-            "SELECT id FROM users WHERE id = ?", (int(user_id),)
+            "SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),)
         ).fetchone()
         if target is None:
             raise EnaidError("no such user")
 
+        # the official account auto-locks; everyone else keeps their choice
+        official = 1 if int(target["is_owner"] or 0) == 1 else 0
         with self.conn:
             self.conn.execute(
-                """UPDATE users SET github_id = ?, github_login = ?
+                """UPDATE users SET github_id = ?, github_login = ?,
+                          github_only = CASE WHEN ? = 1 THEN 1 ELSE github_only END
                    WHERE id = ?""",
-                (github_id, handle, int(user_id)),
+                (github_id, handle, official, int(user_id)),
             )
         user = await self.get_user_by_id(int(user_id))
         if user is None:
@@ -1055,13 +1083,32 @@ class SQLiteBackend:
         ascii_avatar: str,
         accent_color: str,
         status: str,
+        github_only: int | None = None,
     ) -> None:
+        if github_only is not None and int(github_only):
+            target = self.conn.execute(
+                "SELECT github_id FROM users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if target is None:
+                raise EnaidError("no such user")
+            if int(target["github_id"] or 0) <= 0:
+                raise EnaidError(
+                    "link a github account before locking passcode login"
+                )
         with self.conn:
             self.conn.execute(
                 """UPDATE users
-                   SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?
+                   SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?,
+                       github_only = COALESCE(?, github_only)
                    WHERE id = ?""",
-                (bio, ascii_avatar, accent_color, status, user_id),
+                (
+                    bio,
+                    ascii_avatar,
+                    accent_color,
+                    status,
+                    None if github_only is None else int(bool(github_only)),
+                    user_id,
+                ),
             )
 
     async def set_status(self, user_id: int, status: str) -> None:
@@ -1537,6 +1584,7 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN github_id INTEGER",
             "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
         ):
@@ -1582,6 +1630,8 @@ class TursoBackend(StateBackend):
             [("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,))]
         )
         row = found[0]["rows"][0] if found[0]["rows"] else None
+        if row is not None and github_only_locked(row):
+            raise EnaidError(GITHUB_LOCK_ERROR)
 
         if row is None:
             inserted = await self._write(
@@ -1711,6 +1761,9 @@ class TursoBackend(StateBackend):
             updates.append(
                 ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
             )
+            updates.append(
+                ("UPDATE users SET github_only = 1 WHERE id = ?", (user_id,))
+            )
         await self._write(updates)
 
         self._me_id = user_id
@@ -1734,17 +1787,20 @@ class TursoBackend(StateBackend):
             raise EnaidError("GitHub account already linked to another user")
 
         target = await self._batch(
-            [("SELECT id FROM users WHERE id = ?", (int(user_id),))]
+            [("SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),))]
         )
         if not target[0]["rows"]:
             raise EnaidError("no such user")
 
+        # the official account auto-locks; everyone else keeps their choice
+        official = 1 if int(target[0]["rows"][0].get("is_owner") or 0) == 1 else 0
         await self._write(
             [
                 (
-                    """UPDATE users SET github_id = ?, github_login = ?
+                    """UPDATE users SET github_id = ?, github_login = ?,
+                              github_only = CASE WHEN ? = 1 THEN 1 ELSE github_only END
                        WHERE id = ?""",
-                    (github_id, handle, int(user_id)),
+                    (github_id, handle, official, int(user_id)),
                 )
             ]
         )
@@ -1797,14 +1853,33 @@ class TursoBackend(StateBackend):
         ascii_avatar: str,
         accent_color: str,
         status: str,
+        github_only: int | None = None,
     ) -> None:
+        if github_only is not None and int(github_only):
+            target = await self._batch(
+                [("SELECT github_id FROM users WHERE id = ?", (int(user_id),))]
+            )
+            if not target[0]["rows"]:
+                raise EnaidError("no such user")
+            if int(target[0]["rows"][0].get("github_id") or 0) <= 0:
+                raise EnaidError(
+                    "link a github account before locking passcode login"
+                )
         await self._write(
             [
                 (
                     """UPDATE users
-                       SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?
+                       SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?,
+                           github_only = COALESCE(?, github_only)
                        WHERE id = ?""",
-                    (bio, ascii_avatar, accent_color, status, int(user_id)),
+                    (
+                        bio,
+                        ascii_avatar,
+                        accent_color,
+                        status,
+                        None if github_only is None else int(bool(github_only)),
+                        int(user_id),
+                    ),
                 )
             ]
         )
@@ -2081,16 +2156,19 @@ class RelayBackend(StateBackend):
         ascii_avatar: str,
         accent_color: str,
         status: str,
+        github_only: int | None = None,
     ) -> None:
         # The worker scopes this to the token owner; check it on this side too.
         self._require_self(user_id)
-        await self._call(
-            "update_profile",
-            bio=bio,
-            ascii_avatar=ascii_avatar,
-            accent_color=accent_color,
-            status=status,
-        )
+        payload: dict[str, Any] = {
+            "bio": bio,
+            "ascii_avatar": ascii_avatar,
+            "accent_color": accent_color,
+            "status": status,
+        }
+        if github_only is not None:
+            payload["github_only"] = int(bool(github_only))
+        await self._call("update_profile", **payload)
         await self.refresh()
 
     async def set_status(self, user_id: int, status: str) -> None:
