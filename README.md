@@ -104,7 +104,8 @@ to point at your own relay.
 | `q` | quit |
 
 Posts, profiles and friend requests from other machines appear on their own:
-the client re-syncs every 5 seconds.
+the client re-syncs every 10 seconds while you are using it, and backs off to
+every 30 seconds after two idle minutes (any keypress resumes the fast rate).
 
 ## Badges
 
@@ -153,7 +154,7 @@ in the border (`[ FEED ]  // top`). Click a tab, press `tab` to cycle, or press
 | `top` | everything ordered by `[yanks: N]`, then newest |
 
 The filter is a view, not a query: it is applied to each snapshot the client
-already has, so switching tabs costs no round trip and the live 5-second sync
+already has, so switching tabs costs no round trip and the live sync
 keeps feeding the active filter.
 
 ## Backends
@@ -280,8 +281,10 @@ filter.`
 Requests are capped at 64 KB and every field is bounds-checked before a
 statement is built: handle shape, passcode length (6–128), hex accent, status,
 bio, caption, language tag, snippet and portrait sizes. Sign-in attempts are
-limited per IP, posts and yanks per user, and `get_state` returns at most 100
-posts and 200 users. Text and art arrive sanitized on both sides: only SGR colour
+limited per IP, as are `get_state` refreshes (20 a minute), and posts and yanks
+are limited per user. One `get_state` returns at most 60 posts, 100 users, 100
+replies and 100 DMs, so a single sync reads a predictable number of rows. Text
+and art arrive sanitized on both sides: only SGR colour
 survives, so a post cannot move the cursor, clear the screen or retitle the
 window of whoever is reading it. Every statement is parameterised — no SQL is
 built from user input — and internal failures are logged rather than echoed to
@@ -301,7 +304,7 @@ existing database automatically.
 ## Layout
 
 ```
-main.py        Textual app: login (passcode or github), feed, filters, 5s sync
+main.py        Textual app: login (passcode or github), feed, filters, 10s/30s sync
 widgets.py     profile / users / feed cards, filter tabs, editor modals
 db.py          relay / turso / sqlite backends + github device flow
 schema.sql     users, posts, post_yanks, friendships -- SQLite and Turso

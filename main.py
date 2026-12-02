@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from typing import Any
 
 from rich.text import Text
@@ -64,7 +65,19 @@ COMPACT_HEIGHT = 40
 COMPACT_WIDTH = 110
 
 # How often the feed and peer list re-check the backend for other machines.
-SYNC_SECONDS = 5
+# Ten seconds keeps a handful of clients inside the Workers and Turso free
+# tiers; after two minutes with no keys at all the timer stretches to 30s, so
+# an idle terminal barely touches the backend.
+SYNC_SECONDS = 10
+IDLE_SYNC_SECONDS = 30
+IDLE_AFTER_SECONDS = 120
+
+
+def sync_delay(idle_for: float) -> float:
+    """The sync cadence for a client that has been idle this many seconds."""
+    if idle_for >= IDLE_AFTER_SECONDS:
+        return float(IDLE_SYNC_SECONDS)
+    return float(SYNC_SECONDS)
 
 KEYBINDS = [
     ("j/k", "scroll"),
@@ -371,6 +384,11 @@ class MainScreen(Screen):
         self._profile_user_id: int | None = None
         # unread DMs, shown in the footer and refreshed on every sync tick
         self._unread = 0
+        # adaptive polling: full speed while the keyboard is in use, slower
+        # once nobody has touched it for a while
+        self._sync_timer: Any = None
+        self._sync_interval = float(SYNC_SECONDS)
+        self._last_activity = time.monotonic()
 
     @property
     def profile(self) -> ProfilePanel:
@@ -412,7 +430,7 @@ class MainScreen(Screen):
         self.set_focus(None)
         self.feed.set_filter(self._filter)
         await self._reload_all()
-        self.set_interval(SYNC_SECONDS, self._sync_tick)
+        self._schedule_sync()
 
     # ---------------------------------------------------------------- layout
 
@@ -529,8 +547,34 @@ class MainScreen(Screen):
 
     # --------------------------------------------------------------- live sync
 
+    def on_key(self, event: events.Key) -> None:
+        """Any keypress means someone is here: poll at the full rate again."""
+        self._note_activity()
+
+    def _note_activity(self) -> None:
+        """A keypress, post, reply or DM just happened."""
+        self._last_activity = time.monotonic()
+        if not self.is_mounted:
+            return
+        if self._sync_interval != SYNC_SECONDS or self._sync_timer is None:
+            self._schedule_sync(SYNC_SECONDS)
+
+    def _sync_delay(self) -> float:
+        """10s while in use, backing off to 30s after two keyless minutes."""
+        return sync_delay(time.monotonic() - self._last_activity)
+
+    def _schedule_sync(self, delay: float | None = None) -> None:
+        """Queue the next sync, replacing any tick still waiting."""
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+            self._sync_timer = None
+        self._sync_interval = self._sync_delay() if delay is None else float(delay)
+        self._sync_timer = self.set_timer(self._sync_interval, self._sync_tick)
+
     def _sync_tick(self) -> None:
-        """Five-second heartbeat: pull the shared feed from the backend."""
+        """Heartbeat: pull the shared feed, re-arming at the current cadence."""
+        self._sync_timer = None
+        self._schedule_sync()
         if self._syncing or not self.is_mounted:
             return
         if self.app.screen is not self:
@@ -661,6 +705,7 @@ class MainScreen(Screen):
         self.run_worker(self._publish_post(result), group="posts")
 
     async def _publish_post(self, result: dict[str, Any]) -> None:
+        self._note_activity()
         try:
             await self.app.db.add_post(
                 self.app.operator["id"],
@@ -983,6 +1028,7 @@ class MainScreen(Screen):
 
     def _after_replies(self, changed: bool | None) -> None:
         if changed:
+            self._note_activity()
             self.run_worker(self._reload_posts("replies updated"), group="replies")
         else:
             self._set_keybar()
@@ -992,6 +1038,7 @@ class MainScreen(Screen):
         self.app.push_screen(InboxModal(self.app.operator or {}), self._after_inbox)
 
     def _after_inbox(self, changed: bool | None) -> None:
+        self._note_activity()
         self.run_worker(
             self._reload_all(flash="inbox updated" if changed else None),
             group="inbox",

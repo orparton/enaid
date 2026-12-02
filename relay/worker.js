@@ -74,13 +74,16 @@ const MAX_CODE = 20000;
 const MAX_BIO = 240;
 const MAX_STATUS = 40;
 const MAX_AVATAR = 25000;
-const POSTS_LIMIT = 100;
-const USERS_LIMIT = 200;
+// get_state is pulled on every client sync tick, so its caps stay shallow:
+// 60 posts, 100 users, 100 replies and 100 DMs is far more than one screen
+// shows and keeps Turso row reads per refresh predictable.
+const POSTS_LIMIT = 60;
+const USERS_LIMIT = 100;
 const FRIENDS_LIMIT = 400;
 const MAX_REPLY = 500;
 const MAX_DM = 1000;
-const REPLIES_LIMIT = 2000;
-const DM_LIMIT = 500;
+const REPLIES_LIMIT = 100;
+const DM_LIMIT = 100;
 // 30,000 rounds keeps PBKDF2 well inside the Workers free-tier CPU budget;
 // workerd still accepts up to 100,000, so existing stronger hashes verify.
 const PBKDF2_ITERATIONS = 30000;
@@ -199,6 +202,9 @@ const POST_LIMIT = { max: 10, window: 600 };
 const YANK_LIMIT = { max: 60, window: 60 };
 const REPLY_RATE = { max: 30, window: 300 };
 const DM_RATE = { max: 30, window: 300 };
+// a client only needs one read every 10s; 20 a minute still leaves room for
+// retries while stopping a refresh flood from draining the daily quota
+const STATE_LIMIT = { max: 20, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
 
 // The official account: registering or logging in as this handle grants the
@@ -1489,7 +1495,13 @@ function dmConversations(messages, meId, users) {
   );
 }
 
-async function getState(env, body = {}) {
+async function getState(env, body = {}, request = null) {
+  // throttled before any Turso statement: a refresh flood must never drain the
+  // daily Worker quota or the database's row reads
+  if (request) {
+    const limited = rateLimit(`state:${clientIp(request)}`, STATE_LIMIT);
+    if (!limited.ok) return tooMany(limited, "refreshes");
+  }
   // every read is bounded: get_state is unauthenticated, so an unbounded
   // snapshot would be both a scraping target and a cheap way to flood Turso
   const [
@@ -2184,7 +2196,7 @@ export default {
         case "link_github":
           return await linkGithub(env, body);
         case "get_state":
-          return await getState(env, body);
+          return await getState(env, body, request);
         case "create_post":
           return await createPost(env, body);
         case "update_profile":

@@ -1802,3 +1802,58 @@ test("passcode login is throttled per client IP", async () => {
     stub.restore();
   }
 });
+
+test("get_state is throttled to 20 reads a minute per client IP", async () => {
+  const stub = tursoStub(() => null);
+  const from = (ip) =>
+    new Request("https://relay.test/", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    });
+  try {
+    const ip = "198.51.100.30";
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const allowed = await getState(LINK_ENV, {}, from(ip));
+      assert.equal(allowed.status, 200);
+    }
+    const blocked = await getState(LINK_ENV, {}, from(ip));
+    assert.equal(blocked.status, 429);
+    const data = await blocked.json();
+    assert.equal(data.ok, false);
+    assert.equal(data.code, "rate_limited");
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+
+    // the bucket is per client, so a second machine still gets its feed
+    const elsewhere = await getState(LINK_ENV, {}, from("198.51.100.31"));
+    assert.equal(elsewhere.status, 200);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_state caps posts, users, replies and DMs per sync", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 5, username: "capcheck" })],
+      };
+    }
+    // a truthy empty result, so every statement is recorded in `reads`
+    return { cols: [], rows: [] };
+  });
+  try {
+    const response = await getState(LINK_ENV, { token: sessionToken(5) });
+    assert.equal(response.status, 200);
+    const sql = stub.reads.map((entry) => entry.sql).join("\n");
+    assert.match(sql, /FROM posts ORDER BY created_at DESC, id DESC LIMIT 60/);
+    assert.match(sql, /FROM users ORDER BY username COLLATE NOCASE LIMIT 100/);
+    assert.match(
+      sql,
+      /FROM post_replies r JOIN users u ON u\.id = r\.user_id[\s\S]*?LIMIT 100/,
+    );
+    assert.match(sql, /FROM direct_messages[\s\S]*?LIMIT 100/);
+  } finally {
+    stub.restore();
+  }
+});
