@@ -362,10 +362,16 @@ function parseExtraBadges(raw) {
   return names;
 }
 
-/** Every earned badge, lowercase, built-ins in BADGE_ORDER first. */
-function computeBadges(user, stats = {}) {
+/**
+ * Every earned badge, lowercase, built-ins in BADGE_ORDER first.
+ *
+ * `earlyIds` is the first EARLY_USER_MAX non-owner ids; without it a lone row
+ * falls back to the raw id ceiling. The owner never earns [early] either way.
+ */
+function computeBadges(user, stats = {}, earlyIds = null) {
   const earned = new Set();
   const id = badgeCount(user?.id);
+  const owner = isOwnerRow(user);
   const program = badgeCount(stats.program);
   const ascii = badgeCount(stats.ascii);
   const animated = badgeCount(stats.animated);
@@ -374,9 +380,12 @@ function computeBadges(user, stats = {}) {
   const friends = badgeCount(stats.friends);
   const yanksReceived = badgeCount(stats.yanks_received);
 
-  if (isOwnerRow(user)) earned.add("owner");
+  if (owner) earned.add("owner");
   if (badgeCount(user?.github_id) > 0) earned.add("gh");
-  if (id > 0 && id <= EARLY_USER_MAX) earned.add("early");
+  const early = earlyIds instanceof Set
+    ? earlyIds.has(id)
+    : id > 0 && id <= EARLY_USER_MAX;
+  if (!owner && early) earned.add("early");
   if (program >= CODER_POSTS) earned.add("coder");
   if (ascii >= ARTIST_POSTS) earned.add("artist");
   if (yanksGiven >= YANKER_YANKS) earned.add("yanker");
@@ -912,7 +921,7 @@ async function githubLogin(env, body, request) {
 async function getState(env) {
   // every read is bounded: get_state is unauthenticated, so an unbounded
   // snapshot would be both a scraping target and a cheap way to flood Turso
-  const [users, posts, friendships, languages, given, received, friends] =
+  const [users, posts, friendships, languages, given, received, friends, early] =
     await runBatch(env, [
       {
         sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
@@ -927,8 +936,13 @@ async function getState(env) {
       { sql: BADGE_YANKS_GIVEN_SQL },
       { sql: BADGE_YANKS_RECEIVED_SQL },
       { sql: BADGE_FRIENDS_SQL },
+      {
+        // the community's first 25 spots: the official account never takes one
+        sql: `SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ${EARLY_USER_MAX}`,
+      },
     ]);
 
+  const earlyIds = new Set(early.rows.map((row) => badgeCount(row.id)));
   const stats = statsFromRows(
     languages.rows,
     given.rows,
@@ -943,7 +957,7 @@ async function getState(env) {
       return {
         ...publicUser(row),
         badge_stats: badgeStats,
-        badges: computeBadges(row, badgeStats),
+        badges: computeBadges(row, badgeStats, earlyIds),
       };
     }),
     posts: posts.rows,

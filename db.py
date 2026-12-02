@@ -250,8 +250,38 @@ def normalize_granted_badge(badge: Any) -> str:
     return name
 
 
+def early_member_ids(users: Sequence[dict[str, Any]]) -> set[int]:
+    """Ids of the first EARLY_USER_MAX non-owner accounts, by id.
+
+    The official account never takes one of the community's early spots: an
+    [owner] registered first still leaves all 25 for everyone else.
+    """
+    ids: list[int] = []
+    for user in users:
+        try:
+            user_id = int(user.get("id") or 0)
+        except (TypeError, ValueError):
+            user_id = 0
+        if user_id > 0 and int(user.get("is_owner") or 0) != 1:
+            ids.append(user_id)
+    return set(sorted(ids)[:EARLY_USER_MAX])
+
+
+def _early_member(user_id: int, early_ids: set[int] | None) -> bool:
+    """Whether a non-owner id holds one of the first 25 community spots.
+
+    Without the account list, a lone row falls back to the raw id ceiling; the
+    owner exclusion is applied by the callers.
+    """
+    if early_ids is not None:
+        return user_id in early_ids
+    return 0 < user_id <= EARLY_USER_MAX
+
+
 def compute_badges(
-    user: dict[str, Any] | None, stats: dict[str, Any] | None = None
+    user: dict[str, Any] | None,
+    stats: dict[str, Any] | None = None,
+    early_ids: set[int] | None = None,
 ) -> list[str]:
     """Every badge one operator has earned, lowercase, built-ins first.
 
@@ -275,11 +305,12 @@ def compute_badges(
     yanks_received = _count(stats, "yanks_received")
 
     earned = set()
-    if int(user.get("is_owner") or 0) == 1:
+    owner = int(user.get("is_owner") or 0) == 1
+    if owner:
         earned.add("owner")
     if int(user.get("github_id") or 0) > 0:
         earned.add("gh")
-    if 0 < user_id <= EARLY_USER_MAX:
+    if not owner and _early_member(user_id, early_ids):
         earned.add("early")
     if program >= CODER_POSTS:
         earned.add("coder")
@@ -331,9 +362,11 @@ def badge_progress(
             "github linked",
         ),
         "early": (
-            1 if 0 < user_id <= EARLY_USER_MAX else 0,
+            1
+            if not is_owner(user) and _early_member(user_id, None)
+            else 0,
             1,
-            f"joined as #{user_id}" if user_id else "registered early",
+            "first 25 community users (excludes owner)",
         ),
         "polymath": (kinds, 3, "post types (program, ascii, random)"),
     }
@@ -378,7 +411,9 @@ def build_badge_stats(
 
 
 def decorate_user(
-    user: dict[str, Any], stats: dict[str, dict[str, int]]
+    user: dict[str, Any],
+    stats: dict[str, dict[str, int]],
+    early_ids: set[int] | None = None,
 ) -> dict[str, Any]:
     """Attach the derived ``badges`` list and the counters behind it."""
     row = dict(user)
@@ -388,7 +423,7 @@ def decorate_user(
         user_id = 0
     row_stats = dict(stats.get(user_id) or _empty_stats())
     row["badge_stats"] = row_stats
-    row["badges"] = compute_badges(row, row_stats)
+    row["badges"] = compute_badges(row, row_stats, early_ids)
     return row
 
 
@@ -747,12 +782,27 @@ class SQLiteBackend:
             [dict(row) for row in self.conn.execute(BADGE_FRIENDS_SQL)],
         )
 
+    def _early_ids(self) -> set[int]:
+        """The community's first 25 spots, read from the table itself.
+
+        Asked separately so a single-row lookup still knows the real ranking,
+        not just the ids in the batch it is decorating.
+        """
+        rows = self.conn.execute(
+            "SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ?",
+            (EARLY_USER_MAX,),
+        ).fetchall()
+        return {int(row["id"]) for row in rows}
+
     def _decorate(
         self, users: Sequence[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         """Attach lowercase badges to a batch of public user rows."""
         stats = self._badge_stats()
-        return [decorate_user(user, stats) for user in users]
+        return [
+            decorate_user(user, stats, early_ids=self._early_ids())
+            for user in users
+        ]
 
     async def get_user(self, username: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -1210,6 +1260,7 @@ class StateBackend:
         posts: Sequence[dict[str, Any]],
         links: Sequence[dict[str, Any]],
     ) -> None:
+        early_ids = early_member_ids(users)
         self._users = {}
         for user in users:
             row = _public_user(user)
@@ -1222,7 +1273,7 @@ class StateBackend:
             badges = row.get("badges")
             if not isinstance(badges, list):
                 # an older relay sends no badges: derive the provable ones here
-                badges = compute_badges(row, row["badge_stats"])
+                badges = compute_badges(row, row["badge_stats"], early_ids)
             row["badges"] = [
                 name.strip().lower()
                 for name in badges
@@ -1470,7 +1521,10 @@ class TursoBackend(StateBackend):
             received["rows"],
             friends["rows"],
         )
-        decorated = [decorate_user(user, stats) for user in users["rows"]]
+        early_ids = early_member_ids(users["rows"])
+        decorated = [
+            decorate_user(user, stats, early_ids=early_ids) for user in users["rows"]
+        ]
         self._install(decorated, posts["rows"], links["rows"])
 
     # ------------------------------------------------------------------ users

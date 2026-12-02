@@ -185,7 +185,10 @@ def badges_text(user: dict[str, Any] | None, limit: int | None = None) -> Text:
 def _progress_line(badge: str, user: dict[str, Any], stats: dict[str, Any]) -> str:
     """Plain-text progress behind one badge, e.g. ``12/1000 yanks received``."""
     current, target, label = badge_progress(user, stats).get(badge, (0, 1, ""))
-    if badge in ("owner", "gh", "early"):
+    if badge == "early":
+        # the rule itself is the description: the owner is not in the running
+        return label
+    if badge in ("owner", "gh"):
         return "unlocked" if current >= target else label
     return f"{current}/{target} {label}"
 

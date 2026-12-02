@@ -21,6 +21,7 @@ from db import (  # noqa: E402
     SQLiteBackend,
     badge_progress,
     compute_badges,
+    early_member_ids,
 )
 
 
@@ -49,10 +50,28 @@ def stats(**fields):
 class ThresholdTests(unittest.TestCase):
     def test_identity_and_early_badges(self):
         self.assertEqual(
-            compute_badges(operator(id=1, is_owner=1, github_id=123)), ["owner", "gh", "early"]
+            compute_badges(operator(id=1, is_owner=1, github_id=123)),
+            ["owner", "gh"],
         )
         self.assertNotIn("early", compute_badges(operator(id=26)))
         self.assertIn("early", compute_badges(operator(id=25)))
+
+    def test_early_is_the_first_25_non_owner_accounts(self):
+        accounts = [operator(id=1, is_owner=1)]
+        accounts += [operator(id=user_id) for user_id in range(2, 31)]
+        early_ids = early_member_ids(accounts)
+        self.assertEqual(early_ids, set(range(2, 27)))
+        self.assertNotIn(
+            "early", compute_badges(operator(id=1, is_owner=1), early_ids=early_ids)
+        )
+        self.assertIn("early", compute_badges(operator(id=26), early_ids=early_ids))
+        self.assertNotIn(
+            "early", compute_badges(operator(id=27), early_ids=early_ids)
+        )
+        # an [owner] holding any id never collects the community badge
+        self.assertNotIn(
+            "early", compute_badges(operator(id=3, is_owner=1), early_ids=early_ids)
+        )
 
     def test_starter_badges_need_their_exact_threshold(self):
         self.assertNotIn("coder", compute_badges(operator(), stats(program=2)))
@@ -91,11 +110,14 @@ class ThresholdTests(unittest.TestCase):
 
     def test_badges_come_back_in_canonical_lowercase_order(self):
         earned = compute_badges(
-            operator(id=2, is_owner=1, github_id=5, extra_badges="vip,bug-hunter"),
+            operator(id=2, github_id=5, extra_badges="vip,bug-hunter"),
             stats(program=15, ascii=2, random=1, animated=5, yanks_given=30,
                   yanks_received=1000, friends=3),
+            early_ids={2},
         )
-        self.assertEqual(earned, list(BADGE_ORDER) + ["vip", "bug-hunter"])
+        # a non-owner earns every badge except [owner]
+        expected = [name for name in BADGE_ORDER if name != "owner"]
+        self.assertEqual(earned, expected + ["vip", "bug-hunter"])
         self.assertTrue(all(name == name.lower() for name in earned))
 
     def test_extras_are_lowercased_validated_and_reserved_names_ignored(self):
@@ -112,7 +134,12 @@ class ThresholdTests(unittest.TestCase):
         progress = badge_progress(operator(id=7), stats(yanks_received=12))
         self.assertEqual(progress["yanker"], (0, 10, "yanks given"))
         self.assertEqual(progress["legend"], (12, 1000, "yanks received"))
-        self.assertEqual(progress["early"], (1, 1, "joined as #7"))
+        self.assertEqual(
+            progress["early"],
+            (1, 1, "first 25 community users (excludes owner)"),
+        )
+        owner_progress = badge_progress(operator(id=1, is_owner=1))
+        self.assertEqual(owner_progress["early"][0], 0)
 
 
 class LowercaseFormattingTests(unittest.TestCase):
@@ -191,6 +218,7 @@ class ColorRenderingTests(unittest.TestCase):
         self.assertIn("[ ] [legend]", body.plain)
         self.assertIn("12/1000 yanks received", body.plain)
         self.assertIn("0/10 yanks given", body.plain)
+        self.assertIn("first 25 community users (excludes owner)", body.plain)
 
 
 class GrantBadgeTests(unittest.IsolatedAsyncioTestCase):
@@ -244,6 +272,13 @@ class GrantBadgeTests(unittest.IsolatedAsyncioTestCase):
             await self.backend.grant_badge(
                 self.owner["id"], self.target["id"], "Not A Badge!"
             )
+
+    async def test_owner_never_takes_an_early_spot(self):
+        owner = await self.backend.get_user("orparton")
+        community = await self.backend.get_user("hexwitch")
+        self.assertIn("owner", owner["badges"])
+        self.assertNotIn("early", owner["badges"])
+        self.assertIn("early", community["badges"])
 
     async def test_grants_survive_a_reload(self):
         await self.backend.grant_badge(self.owner["id"], self.target["id"], "bug-hunter")

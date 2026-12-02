@@ -29,12 +29,21 @@ const stats = (fields = {}) => ({
 });
 
 test("identity and early badges", () => {
-  assert.deepEqual(
-    computeBadges(operator({ id: 1, is_owner: 1, github_id: 7 })),
-    ["owner", "gh", "early"],
-  );
+  assert.deepEqual(computeBadges(operator({ id: 1, is_owner: 1, github_id: 7 })), [
+    "owner",
+    "gh",
+  ]);
   assert.ok(!computeBadges(operator({ id: 26 })).includes("early"));
   assert.ok(computeBadges(operator({ id: 25 })).includes("early"));
+});
+
+test("early belongs to the first 25 non-owner accounts", () => {
+  const earlyIds = new Set(Array.from({ length: 25 }, (_, index) => index + 2));
+  const badges = (fields) => computeBadges(operator(fields), {}, earlyIds);
+  assert.ok(!badges({ id: 1, is_owner: 1 }).includes("early"));
+  assert.ok(badges({ id: 26 }).includes("early"));
+  assert.ok(!badges({ id: 27 }).includes("early"));
+  assert.ok(!badges({ id: 3, is_owner: 1 }).includes("early"));
 });
 
 test("starter badges honor their exact thresholds", () => {
@@ -91,7 +100,7 @@ test("legend needs 1000 yanks received", () => {
 
 test("badges are lowercase, canonical order, extras last", () => {
   const earned = computeBadges(
-    operator({ id: 2, is_owner: 1, github_id: 5, extra_badges: "vip,bug-hunter" }),
+    operator({ id: 2, github_id: 5, extra_badges: "vip,bug-hunter" }),
     stats({
       program: 15,
       ascii: 2,
@@ -101,8 +110,11 @@ test("badges are lowercase, canonical order, extras last", () => {
       yanks_received: 1000,
       friends: 3,
     }),
+    new Set([2]),
   );
-  assert.deepEqual(earned, [...BADGE_ORDER, "vip", "bug-hunter"]);
+  // a non-owner earns every badge except [owner]
+  const expected = BADGE_ORDER.filter((name) => name !== "owner");
+  assert.deepEqual(earned, [...expected, "vip", "bug-hunter"]);
   assert.ok(earned.every((name) => name === name.toLowerCase()));
 });
 
@@ -141,6 +153,9 @@ test("get_state enriches every user with lowercase badges", async () => {
             ["id", "username", "is_owner", "github_id", "extra_badges"],
             [[int(3), text("hexwitch"), int(0), nul(), text("VIP, bug-hunter")]],
           );
+        }
+        if (sql.includes("FROM users WHERE is_owner = 0 ORDER BY id")) {
+          return ok(["id"], [[int(3)]]);
         }
         if (sql.includes("FROM posts ORDER BY")) return ok(["id"], []);
         if (sql.includes("FROM friendships LIMIT")) return ok(["user_id"], []);

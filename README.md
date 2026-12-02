@@ -94,7 +94,7 @@ wrap. Press `b` for the full `[ BADGES ]` card: every badge in its color,
 | --- | --- | --- |
 | `[owner]` | `is_owner = 1` | amber `#ffb000` |
 | `[gh]` | a linked GitHub account | silver `#c9d1d9` |
-| `[early]` | one of the first 25 accounts | peach `#ff8c69` |
+| `[early]` | one of the first 25 non-owner accounts | peach `#ff8c69` |
 | `[coder]` | 3+ `program` posts | cyan `#38bdf8` |
 | `[artist]` | 2+ `ascii` posts | magenta `#e879f9` |
 | `[yanker]` | 10+ posts yanked | emerald `#4ade80` |
