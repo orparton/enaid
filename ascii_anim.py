@@ -1137,11 +1137,6 @@ def parse_animation(spec: str | None) -> AsciiAnimation | None:
     return AsciiAnimation("flipbook", label, frames=frames)
 
 
-def is_valid_spec(spec: str | None) -> bool:
-    """True for anything the feed and profile can draw."""
-    return parse_animation(spec) is not None
-
-
 def spec_error(spec: str | None) -> str | None:
     """Human-readable reason a spec is unusable, or None if it is fine."""
     text = (spec or "").strip()

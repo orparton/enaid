@@ -1,4 +1,4 @@
-"""Widgets for enaid: profile, peers, feed, and the two editor modals."""
+"""Widgets and modal screens for enaid: profile, peers, feed and editors."""
 
 from __future__ import annotations
 
@@ -106,12 +106,6 @@ FRAMES_PLACEHOLDER = "./frames.js  //  enter to load window.frames"
 # finished Text is reused. The cache is bounded and evicts the oldest entry.
 FRAME_CACHE_MAX = 512
 _FRAME_CACHE: "OrderedDict[tuple[Any, ...], tuple[tuple[str, ...], Text]]" = OrderedDict()
-
-
-def clear_frame_cache() -> None:
-    """Drop every pre-rendered frame."""
-    _FRAME_CACHE.clear()
-
 
 # Accounts created before the placeholder was retired still carry this bio in
 # their row; it must never be shown as if the operator had written it.
