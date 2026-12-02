@@ -44,10 +44,37 @@ ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 STATUSES = ("online", "away", "offline")
 PASSCODE_MIN = 6
 PASSCODE_MAX = 128
-# Cloudflare Workers refuses PBKDF2 above 100,000 iterations, so this is the
-# strongest work factor both backends can share byte for byte.
-PBKDF2_ITERATIONS = 100_000
+# 30,000 rounds keeps PBKDF2 inside the Workers free-tier CPU budget; workerd
+# accepts up to 100,000, so hashes made with a higher count still verify.
+PBKDF2_ITERATIONS = 30_000
 PBKDF2_PREFIX = "pbkdf2_sha256"
+COMMON_PASSCODES = frozenset(
+    {
+        "123456",
+        "1234567",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "111111",
+        "11111111",
+        "000000",
+        "password",
+        "password1",
+        "passw0rd",
+        "qwerty",
+        "qwerty123",
+        "abc123",
+        "letmein",
+        "welcome",
+        "admin",
+        "iloveyou",
+        "monkey",
+        "dragon",
+    }
+)
+WEAK_PASSCODE_ERROR = (
+    "Choose a stronger passcode (cannot match username or common passwords)."
+)
 _PBKDF2_MAX_ITERATIONS = 1_000_000
 FEED_LIMIT = 60
 MAX_REPLY = 500
@@ -280,6 +307,21 @@ def validate_new_user(username: str, passcode: str) -> None:
         raise EnaidError(HANDLE_RULE)
     if not PASSCODE_MIN <= len(passcode) <= PASSCODE_MAX:
         raise EnaidError(f"passcode must be {PASSCODE_MIN}-{PASSCODE_MAX} chars")
+
+
+def is_weak_passcode(passcode: str, username: str) -> bool:
+    """Whether a passcode is too common or simply repeats the handle."""
+    candidate = passcode.strip().casefold()
+    return (
+        candidate == username.strip().casefold()
+        or candidate in COMMON_PASSCODES
+    )
+
+
+def validate_passcode_strength(username: str, passcode: str) -> None:
+    """Applied only when an account first gets a passcode."""
+    if is_weak_passcode(passcode, username):
+        raise EnaidError(WEAK_PASSCODE_ERROR)
 
 
 def _public_user(row: Any) -> dict[str, Any]:
@@ -1144,6 +1186,7 @@ class SQLiteBackend:
             raise EnaidError(GITHUB_LOCK_ERROR)
 
         if row is None:
+            validate_passcode_strength(username, passcode)
             with self.conn:
                 self.conn.execute(
                     """INSERT INTO users
@@ -1161,6 +1204,7 @@ class SQLiteBackend:
                 )
         elif not row["passcode_hash"]:
             # a seeded handle with no passcode may be claimed once
+            validate_passcode_strength(username, passcode)
             with self.conn:
                 self.conn.execute(
                     "UPDATE users SET passcode_hash = ? WHERE id = ?",
@@ -2239,6 +2283,7 @@ class TursoBackend(StateBackend):
             raise EnaidError(GITHUB_LOCK_ERROR)
 
         if row is None:
+            validate_passcode_strength(username, passcode)
             inserted = await self._write(
                 [
                     (
@@ -2260,6 +2305,7 @@ class TursoBackend(StateBackend):
             user_id = inserted[0]["last_insert_rowid"]
         elif not row.get("passcode_hash"):
             # a handle seeded without a passcode may be claimed once
+            validate_passcode_strength(username, passcode)
             await self._write(
                 [
                     (

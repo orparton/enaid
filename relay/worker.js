@@ -81,13 +81,40 @@ const MAX_REPLY = 500;
 const MAX_DM = 1000;
 const REPLIES_LIMIT = 2000;
 const DM_LIMIT = 500;
-// Cloudflare's runtime refuses PBKDF2 above 100,000 iterations, so this is the
-// strongest work factor it and the Python client can share byte for byte.
-const PBKDF2_ITERATIONS = 100000;
+// 30,000 rounds keeps PBKDF2 well inside the Workers free-tier CPU budget;
+// workerd still accepts up to 100,000, so existing stronger hashes verify.
+const PBKDF2_ITERATIONS = 30000;
 const PBKDF2_PREFIX = "pbkdf2_sha256";
 // workerd refuses to derive above 100,000, so a stored hash that asks for
 // more is treated as invalid rather than throwing a 500 at login time
 const PBKDF2_MAX_ITERATIONS = 100000;
+
+// Passcodes rejected only when a new account or a passcode-less seeded handle
+// first sets one. Existing accounts keep logging in with whatever they chose.
+const COMMON_PASSCODES = new Set([
+  "123456",
+  "1234567",
+  "12345678",
+  "123456789",
+  "1234567890",
+  "111111",
+  "11111111",
+  "000000",
+  "password",
+  "password1",
+  "passw0rd",
+  "qwerty",
+  "qwerty123",
+  "abc123",
+  "letmein",
+  "welcome",
+  "admin",
+  "iloveyou",
+  "monkey",
+  "dragon",
+]);
+const WEAK_PASSCODE_ERROR =
+  "Choose a stronger passcode (cannot match username or common passwords).";
 
 // ------------------------------------------------------------------- badges
 // Mirrors db.py. Badges are derived from live counters, never stored flags;
@@ -476,6 +503,14 @@ function sessionSecret(env) {
   const secret = env.ENAID_SESSION_SECRET || "";
   if (!secret) throw new Error("relay is missing ENAID_SESSION_SECRET");
   return secret;
+}
+
+function weakPasscode(passcode, username) {
+  const candidate = passcode.trim().toLowerCase();
+  return (
+    candidate === username.trim().toLowerCase() ||
+    COMMON_PASSCODES.has(candidate)
+  );
 }
 
 function ownerHandle(env) {
@@ -1126,6 +1161,7 @@ async function loginOrRegister(env, body) {
   let upgradedHash = null;
 
   if (!row) {
+    if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
     const [inserted] = await runWrite(env, [
       {
@@ -1147,6 +1183,7 @@ async function loginOrRegister(env, body) {
     row = again.rows[0];
   } else if (!row.passcode_hash) {
     // a handle without a passcode is claimable, once
+    if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
     await runWrite(env, [
       { sql: "UPDATE users SET passcode_hash = ? WHERE id = ?", args: [hash, row.id] },

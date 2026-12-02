@@ -1409,7 +1409,7 @@ test("get_state attaches replies, conversations and the owner ban list", async (
 const LEGACY_HASH =
   "sha256$aabbccdd$f7ac917f3a7a4c76d1f8ac993c64cd6b6933d0d2ab6962afc16a037e1fbd1ed3";
 const PBKDF2_VECTOR =
-  "pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$dad25bfe100d04da04b032cb5d789e4a7d7488896fc64e220a6d0284df815470";
+  "pbkdf2_sha256$30000$00112233445566778899aabbccddeeff$dec6637432b6aa4be232d6d0389b6cd1c850e373b3e02893ae58efdb0eedb79e";
 
 test("get_state reads only the caller's DMs and counts only their unread", async () => {
   const stub = tursoStub((sql, args) => {
@@ -1566,6 +1566,69 @@ test("passcode hashing is PBKDF2 and interoperates with the Python client", asyn
   assert.equal(passcodeNeedsRehash(PBKDF2_VECTOR), false);
 });
 
+test("registration rejects common passcodes and the username itself", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames WHERE username = ?")) {
+      return { cols: ["username"], rows: [] };
+    }
+    if (sql.includes("FROM users WHERE username = ?")) {
+      return { cols: USER_COLUMNS, rows: [] };
+    }
+    return null;
+  });
+  try {
+    for (const passcode of ["123456", "12345678", "password", "qwerty", "111111"]) {
+      const response = await loginOrRegister(LINK_ENV, {
+        username: "newbie",
+        passcode,
+      });
+      assert.equal(response.status, 400);
+      assert.equal(
+        (await response.json()).error,
+        "Choose a stronger passcode (cannot match username or common passwords).",
+      );
+    }
+    const named = await loginOrRegister(LINK_ENV, {
+      username: "hexwitch",
+      passcode: "HexWitch",
+    });
+    assert.equal(named.status, 400);
+    assert.equal(
+      (await named.json()).error,
+      "Choose a stronger passcode (cannot match username or common passwords).",
+    );
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an existing account can still log in with a weak passcode", async () => {
+  const hash = await hashPasscode("password");
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM banned_usernames WHERE username = ?")) {
+      return { cols: ["username"], rows: [] };
+    }
+    if (sql.includes("FROM users WHERE username = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 7, username: "legacy", passcode_hash: hash })],
+      };
+    }
+    if (sql.startsWith("UPDATE users")) return { write: true };
+    return null;
+  });
+  try {
+    const response = await loginOrRegister(LINK_ENV, {
+      username: "legacy",
+      passcode: "password",
+    });
+    assert.equal(response.status, 200);
+  } finally {
+    stub.restore();
+  }
+});
+
 test("a correct passcode login upgrades a legacy SHA-256 hash", async () => {
   const stub = tursoStub((sql) => {
     if (sql.includes("FROM banned_usernames WHERE username = ?")) {
@@ -1596,7 +1659,7 @@ test("a correct passcode login upgrades a legacy SHA-256 hash", async () => {
       entry.sql.startsWith("UPDATE users SET passcode_hash"),
     );
     assert.ok(upgrade, "the legacy hash was rewritten");
-    assert.match(upgrade.args[0], /^pbkdf2_sha256\$100000\$/);
+    assert.match(upgrade.args[0], /^pbkdf2_sha256\$30000\$/);
     assert.equal(await verifyPasscode("secret1", upgrade.args[0]), true);
   } finally {
     stub.restore();
