@@ -5,6 +5,11 @@ directory, one friend graph. This page explains what it stores, who runs the
 infrastructure, and how to remove your data. It describes the code in this
 repository, not a separate hosted service.
 
+## Age requirement
+
+`enaid` is intended for users aged **13 and older**. By creating an account you
+confirm that you are at least 13 years old.
+
 ## What enaid collects
 
 **Account**
@@ -67,9 +72,11 @@ sale.
 Requests to the relay travel over HTTPS. The relay logs internal failure
 messages for the operator; it does not return database errors to callers.
 
-## Self-serve data deletion
+## Data retention and deletion
 
-Everything below happens inside the app — no email or support request needed.
+Data stays in the database until you remove it. Self-serve deletion happens
+inside the app, with no email or support request needed; if you cannot reach
+the app, contact **`@orparton`** to request complete account and DM deletion.
 
 - **Individual content** — with a post selected in the feed, press `d` to
   delete it (its author, or an `[owner]`, may do this). Inside a post's
@@ -87,6 +94,9 @@ Everything below happens inside the app — no email or support request needed.
   handle is deliberately **not** added to `banned_usernames`, so you may
   register the same handle again later if you choose. A session token stops
   working as soon as the row is gone, even if its 7-day expiry has not passed.
+
+  If you cannot use the app, contact **`@orparton`** to request the same
+  complete account and DM deletion.
 
   The official `[owner]` account cannot be deleted from the client; the button
   is hidden and the endpoint answers `403`

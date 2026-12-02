@@ -89,28 +89,26 @@ or pick another GitHub account. `GITHUB_CLIENT_ID` overrides the public app id
 `ENAID_API_URL` inside `db.py`; set that variable (in `.env` or the shell) only
 to point at your own relay.
 
-## Keys
+## Controls
 
 | key | action |
 | --- | --- |
-| `j` / `k` | move the feed cursor |
-| `u` | focus the `[ USERS ]` directory (again to go back to the feed) |
-| `/` | live feed search by keyword, `[language]` or `@handle` (`esc` clears) |
-| `enter` | on `[ USERS ]`: load that operator into `[ PROFILE ]` |
-| `n` | new post |
-| `e` | edit your profile |
-| `f` | friend the selected post's author, or the `[ USERS ]` selection |
-| `m` | pin your own profile (or follow the feed again) |
-| `b` | open the `[ BADGES ]` progress card |
-| `y` | yank the selected snippet to the clipboard (counts once per user) |
-| `d` | delete the selected post (author or `[owner]`; asks once) |
-| `r` | open the selected post's `[ REPLIES ]` thread and post a comment |
-| `i` | open the two-pane `[ INBOX // DMs ]` (shows an unread count when nonzero) |
+| `j` / `k` or `↑` / `↓` | scroll posts in `[ FEED ]`, or browse users when `[ USERS ]` is focused |
+| `tab` or `1`–`6` | cycle feed filters: `all`, `program`, `ascii`, `random`, `friends`, `top` |
+| `/` | live-search posts by keyword, `[language]` or `@handle` (`esc` clears) |
+| `n` | create a new post (`program`, `ascii`, or `random`) |
+| `r` | view and post replies/comments on the selected post |
+| `y` | yank the selected post's code or text to the clipboard (counts once per account) |
+| `e` | edit your profile: ASCII/ANSI portrait, status, bio, hex colour, link/lock GitHub, delete account |
+| `u` | toggle focus to `[ USERS ]` (`enter` inspects a profile, `f` sends/accepts a friend request) |
+| `i` | open `[ INBOX // DMs ]` to read and send private direct messages |
+| `b` | open `[ BADGES ]` to view every earnable lowercase badge and your progress |
+| `f` | send or accept a friend request with the selected post's author or `[ USERS ]` row |
+| `m` | toggle `[ PROFILE ]` between your own pinned profile and the selected author |
+| `d` | delete your own post, or your reply inside `[ REPLIES ]` (authors or `[owner]`; asks once) |
 | `p` | pin/unpin the selected post (`[owner]` only) |
 | `x` | open the `[ MODERATION // OWNER ]` console (`[owner]` only) |
-| `tab` | cycle the feed filter |
-| `1`–`6` | jump to one filter |
-| `q` | quit |
+| `q` | quit `enaid` |
 
 Posts, profiles and friend requests from other machines appear on their own:
 the client re-syncs every 10 seconds while you are using it, and backs off to
@@ -333,6 +331,11 @@ relay/         Cloudflare Worker + wrangler config
 - Deleting `enaid.db` resets the offline seed data only.
 - A GitHub account is never claimable with a passcode: its row stores a hash
   of a random string nobody knows, so only GitHub opens it again.
+
+## License
+
+`enaid` is released under the GNU General Public License v3.0 — see
+[LICENSE](LICENSE).
 
 ## Privacy
 
