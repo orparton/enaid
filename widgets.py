@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import webbrowser
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 from rich.style import Style
 from rich.syntax import Syntax
@@ -180,6 +181,18 @@ def badges_text(user: dict[str, Any] | None, limit: int | None = None) -> Text:
         out.append(" ")
         out.append_text(badge_text(name))
     return out
+
+
+def github_status_text(user: dict[str, Any]) -> Text:
+    """`github linked (@login) [gh]` for the [ EDIT PROFILE ] card."""
+    login = sanitize_text(user.get("github_login") or "").strip().lstrip("@")
+    body = Text()
+    body.append("github linked", style=TEXT)
+    if login:
+        body.append(f"  @{login}", style=MUTED)
+    body.append("  ")
+    body.append_text(badge_text("gh"))
+    return body
 
 
 def _progress_line(badge: str, user: dict[str, Any], stats: dict[str, Any]) -> str:
@@ -1326,16 +1339,25 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         Binding("ctrl+s", "save", "save", show=False),
     ]
 
-    def __init__(self, user: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        user: dict[str, Any],
+        on_linked: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         super().__init__()
         self.user = user
+        self.on_linked = on_linked
         parsed = parse_animation(user["ascii_avatar"])
         self.preset = (
             parsed.preset if parsed is not None and parsed.kind == "preset" else "custom"
         )
 
+    @property
+    def _linked(self) -> bool:
+        return int(self.user.get("github_id") or 0) > 0
+
     def compose(self) -> ComposeResult:
-        with Vertical(id="edit-profile", classes="modal"):
+        with VerticalScroll(id="edit-profile", classes="modal"):
             yield Static(Text("portrait"), classes="field-label")
             yield ChoiceRow(
                 [("custom art", "custom")]
@@ -1378,13 +1400,24 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                 classes="field-label",
             )
             yield make_editor(self.user["ascii_avatar"], widget_id="edit-avatar")
+            if self._linked:
+                # a linked account shows its verified status, never the button
+                yield Static(github_status_text(self.user), id="edit-github-status")
+            else:
+                yield ActionLabel(
+                    "[ link github ]",
+                    widget_id="edit-github",
+                    classes="github-button",
+                )
             yield Static(
                 Text("ctrl+s: save   esc: cancel   enter in frames: load"),
                 classes="modal-hint",
             )
 
     def on_mount(self) -> None:
-        self.query_one("#edit-profile", Vertical).border_title = Text("[ EDIT PROFILE ]")
+        self.query_one("#edit-profile", VerticalScroll).border_title = Text(
+            "[ EDIT PROFILE ]"
+        )
         self.query_one("#edit-status", Input).focus()
 
     def _error(self, message: str) -> None:
@@ -1402,6 +1435,46 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         self.query_one("#edit-preset", ChoiceRow).set_value("custom")
         self.query_one("#edit-avatar", TextArea).text = frames_source(frames)
         self._notice(f"loaded {len(frames)} frames {event.value.strip()}")
+
+    @on(ActionLabel.Pressed, "#edit-github")
+    def github_button_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self.app.push_screen(GitHubLoginModal(), self._after_github)
+
+    def _after_github(self, token: str | None) -> None:
+        if token:
+            self.run_worker(self._link_github(token), group="github", exclusive=True)
+
+    async def _link_github(self, token: str) -> None:
+        """Link the device-flow token to this row, then show [gh] at once."""
+        try:
+            user = await self.app.db.link_github(int(self.user["id"]), token)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+
+        self.user = user
+        await self._show_linked()
+        login = sanitize_text(user.get("github_login") or "").strip().lstrip("@")
+        where = f" (@{login})" if login else ""
+        self._notice(f"github linked{where} // [gh] earned")
+        if self.on_linked is not None:
+            self.on_linked(user)
+
+    async def _show_linked(self) -> None:
+        """Swap the button for the linked status line after a successful link."""
+        if not self.is_mounted:
+            return
+        try:
+            self.query_one("#edit-github", ActionLabel).display = False
+        except NoMatches:
+            pass
+        if self.query("#edit-github-status"):
+            return
+        await self.mount(
+            Static(github_status_text(self.user), id="edit-github-status"),
+            before=self.query_one(".modal-hint", Static),
+        )
 
     def action_save(self) -> None:
         status = sanitize_text(self.query_one("#edit-status", Input).value).strip() or "offline"

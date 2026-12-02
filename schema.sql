@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS users (
     is_owner INTEGER NOT NULL DEFAULT 0,
     -- the verified github account id, once an operator signs in with github
     github_id INTEGER,
+    -- the verified github login, kept so the profile can show who is linked
+    github_login TEXT NOT NULL DEFAULT '',
     -- comma-separated lowercase badges an [owner] has granted ("vip,bug-hunter");
     -- earned badges are derived from activity and never stored here
     extra_badges TEXT NOT NULL DEFAULT '',

@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 
 import {
   BADGE_ORDER,
   BADGE_PRIORITY,
   computeBadges,
   getState,
+  linkGithub,
   parseExtraBadges,
 } from "./worker.js";
 
@@ -129,6 +131,156 @@ test("extras are lowercased, validated and never override earned badges", () => 
 test("priority covers every built-in badge", () => {
   assert.deepEqual(new Set(BADGE_PRIORITY), new Set(BADGE_ORDER));
   assert.deepEqual(BADGE_PRIORITY.slice(0, 2), ["owner", "legend"]);
+});
+
+// ------------------------------------------------------------------ linking
+
+const LINK_ENV = {
+  TURSO_DB_URL: "libsql://enaid-test.turso.io",
+  TURSO_AUTH_TOKEN: "test-token",
+  ENAID_SESSION_SECRET: "test-session-secret",
+};
+
+/** A valid 7-day relay session token for one user id. */
+function sessionToken(userId, secret = LINK_ENV.ENAID_SESSION_SECRET) {
+  const expires = Math.floor(Date.now() / 1000) + 3600;
+  const payload = `${userId}.${expires}`;
+  const signature = createHmac("sha256", secret).update(payload).digest("hex");
+  return `${payload}.${signature}`;
+}
+
+/** Turso pipeline cells, shaped the way runBatch decodes them. */
+const intCell = (value) => ({ type: "integer", value: String(value) });
+const textCell = (value) => ({ type: "text", value });
+const nullCell = () => ({ type: "null" });
+const okResult = (cols = [], rows = []) => ({
+  type: "ok",
+  response: { result: { cols: cols.map((name) => ({ name })), rows } },
+});
+
+const LINK_COLUMNS = [
+  "id",
+  "username",
+  "passcode_hash",
+  "is_owner",
+  "github_id",
+  "github_login",
+  "extra_badges",
+];
+
+/**
+ * Stub both GitHub and Turso for one link attempt. `holderId` is the id the
+ * github account is already linked to, when it is taken.
+ */
+function stubLink({ userId = 7, holderId = null, login = 4242 } = {}) {
+  const state = { githubId: null, githubLogin: "", writes: 0 };
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === "https://api.github.com/user") {
+      return new Response(JSON.stringify({ id: login, login: "HexWitch" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    assert.match(String(url), /\/v2\/pipeline$/);
+    const requests = JSON.parse(init.body).requests;
+    const results = requests.map((request) => {
+      if (request.type !== "execute") return okResult();
+      const sql = request.stmt.sql;
+      if (sql === "BEGIN" || sql === "COMMIT") return okResult();
+      if (sql.includes("FROM users WHERE github_id = ?")) {
+        return okResult(["id"], holderId ? [[intCell(holderId)]] : []);
+      }
+      if (sql.startsWith("UPDATE users SET github_id")) {
+        state.writes += 1;
+        state.githubId = login;
+        state.githubLogin = "hexwitch";
+        return okResult();
+      }
+      if (sql.includes("FROM users WHERE id = ?")) {
+        return okResult(
+          LINK_COLUMNS,
+          [
+            [
+              intCell(userId),
+              textCell("hexwitch"),
+              textCell("sha256$salt$digest"),
+              intCell(0),
+              state.githubId ? intCell(state.githubId) : nullCell(),
+              textCell(state.githubLogin),
+              textCell("VIP"),
+            ],
+          ],
+        );
+      }
+      return okResult();
+    });
+    return new Response(JSON.stringify({ results }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { state, restore: () => (globalThis.fetch = previous) };
+}
+
+test("link_github attaches github_id to an existing passcode account", async () => {
+  const stub = stubLink();
+  try {
+    const response = await linkGithub(LINK_ENV, {
+      token: sessionToken(7),
+      access_token: "gho_test_token",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.ok, true);
+    assert.equal(data.user.id, 7);
+    assert.equal(data.user.username, "hexwitch");
+    assert.equal(data.user.github_id, 4242);
+    assert.equal(data.user.github_login, "hexwitch");
+    assert.ok(data.user.badges.includes("gh"));
+    assert.ok(data.user.badges.includes("vip"));
+    assert.ok(!("passcode_hash" in data.user));
+    assert.ok(data.user.badges.every((name) => name === name.toLowerCase()));
+    assert.equal(stub.state.writes, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("link_github rejects a github id owned by another account", async () => {
+  const stub = stubLink({ holderId: 9 });
+  try {
+    const response = await linkGithub(LINK_ENV, {
+      token: sessionToken(7),
+      access_token: "gho_test_token",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 409);
+    assert.equal(data.ok, false);
+    assert.equal(data.code, "conflict");
+    assert.equal(data.error, "GitHub account already linked to another user");
+    assert.equal(stub.state.writes, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("link_github refuses a forged or missing session", async () => {
+  const previous = globalThis.fetch;
+  let touched = false;
+  globalThis.fetch = async () => {
+    touched = true;
+    throw new Error("should not reach the network");
+  };
+  try {
+    const response = await linkGithub(LINK_ENV, { access_token: "gho_test_token" });
+    const data = await response.json();
+    assert.equal(response.status, 401);
+    assert.equal(data.code, "auth");
+    assert.equal(touched, false);
+  } finally {
+    globalThis.fetch = previous;
+  }
 });
 
 test("get_state enriches every user with lowercase badges", async () => {

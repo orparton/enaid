@@ -697,6 +697,10 @@ class SQLiteBackend:
             )
         if columns and "github_id" not in columns:
             self.conn.execute("ALTER TABLE users ADD COLUMN github_id INTEGER")
+        if columns and "github_login" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''"
+            )
         if columns and "extra_badges" not in columns:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''"
@@ -940,8 +944,9 @@ class SQLiteBackend:
                     self.conn.execute(
                         """INSERT INTO users
                              (username, passcode_hash, bio, ascii_avatar,
-                              accent_color, status, is_owner, github_id)
-                           VALUES (?, ?, ?, ?, ?, 'online', ?, ?)""",
+                              accent_color, status, is_owner, github_id,
+                              github_login)
+                           VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)""",
                         (
                             handle,
                             # a github account is never claimable by passcode
@@ -951,6 +956,7 @@ class SQLiteBackend:
                             DEFAULT_ACCENT,
                             official,
                             github_id,
+                            handle,
                         ),
                     )
                 row = self.conn.execute(
@@ -974,6 +980,39 @@ class SQLiteBackend:
         user = await self.get_user_by_id(user_id)
         if user is None:
             raise EnaidError("could not open that operator")
+        return user
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        """Attach a verified github account to an existing passcode account.
+
+        The handle, posts, yanks and [owner] flag are untouched: only
+        ``github_id``/``github_login`` change, which is what awards [gh].
+        """
+        github_id, handle = await github_profile(access_token)
+
+        taken = self.conn.execute(
+            "SELECT id FROM users WHERE github_id = ?", (github_id,)
+        ).fetchone()
+        if taken is not None and int(taken["id"]) != int(user_id):
+            raise EnaidError("GitHub account already linked to another user")
+
+        target = self.conn.execute(
+            "SELECT id FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users SET github_id = ?, github_login = ?
+                   WHERE id = ?""",
+                (github_id, handle, int(user_id)),
+            )
+        user = await self.get_user_by_id(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
         return user
 
     async def create_user(
@@ -1368,6 +1407,11 @@ class StateBackend:
     async def github_login(self, access_token: str) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
     async def grant_badge(
         self, actor_id: int, user_id: int, badge: str
     ) -> dict[str, Any]:
@@ -1492,6 +1536,7 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN github_id INTEGER",
+            "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
         ):
@@ -1632,8 +1677,9 @@ class TursoBackend(StateBackend):
                         (
                             """INSERT INTO users
                                  (username, passcode_hash, bio, ascii_avatar,
-                                  accent_color, status, is_owner, github_id)
-                               VALUES (?, ?, ?, ?, ?, 'online', ?, ?)""",
+                                  accent_color, status, is_owner, github_id,
+                                  github_login)
+                               VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)""",
                             (
                                 handle,
                                 # a github account is never claimable by passcode
@@ -1643,6 +1689,7 @@ class TursoBackend(StateBackend):
                                 DEFAULT_ACCENT,
                                 official,
                                 github_id,
+                                handle,
                             ),
                         )
                     ]
@@ -1671,6 +1718,40 @@ class TursoBackend(StateBackend):
         user = self._users.get(user_id)
         if user is None:
             raise EnaidError("could not open that operator")
+        return dict(user)
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        """Attach a verified github account to an existing passcode account."""
+        github_id, handle = await github_profile(access_token)
+
+        taken = await self._batch(
+            [("SELECT id FROM users WHERE github_id = ?", (github_id,))]
+        )
+        row = taken[0]["rows"][0] if taken[0]["rows"] else None
+        if row is not None and int(row["id"]) != int(user_id):
+            raise EnaidError("GitHub account already linked to another user")
+
+        target = await self._batch(
+            [("SELECT id FROM users WHERE id = ?", (int(user_id),))]
+        )
+        if not target[0]["rows"]:
+            raise EnaidError("no such user")
+
+        await self._write(
+            [
+                (
+                    """UPDATE users SET github_id = ?, github_login = ?
+                       WHERE id = ?""",
+                    (github_id, handle, int(user_id)),
+                )
+            ]
+        )
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
         return dict(user)
 
     async def grant_badge(
@@ -1946,6 +2027,20 @@ class RelayBackend(StateBackend):
         data = await self._call("github_login", access_token=access_token.strip())
         return await self._adopt_session(data)
 
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        """The worker verifies the token, then links it to the signed-in row."""
+        self._require_self(user_id)
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise EnaidError("a github access token is required")
+        await self._call("link_github", access_token=access_token.strip())
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return dict(user)
+
     async def _adopt_session(self, data: dict[str, Any]) -> dict[str, Any]:
         """Store a relay-issued token and reload the snapshot it unlocks."""
         token = data.get("token")
@@ -2089,6 +2184,11 @@ class Database:
 
     async def github_login(self, access_token: str) -> dict[str, Any]:
         return await self.backend.github_login(access_token)
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        return await self.backend.link_github(user_id, access_token)
 
     async def get_user(self, username: str) -> dict[str, Any] | None:
         return await self.backend.get_user(username)

@@ -52,6 +52,11 @@ the verified lowercase login as the handle, records the account's numeric
 `github_id`, and returns the ordinary 7-day session token. GitHub-verified
 operators carry a muted `[gh]` badge in `[ PROFILE ]` and `[ USERS ]`.
 
+Already signed up with a handle and passcode? Open `[ EDIT PROFILE ]` (`e`) and
+click **`[ link github ]`**: the same device flow runs, the verified account is
+written onto your existing row (handle, posts and friends untouched), and the
+button becomes `github linked (@login)` as `[gh]` appears.
+
 Linking is deliberate rather than greedy: an account is matched by `github_id`
 first, so renaming it on GitHub keeps every post. A handle with no passcode, or
 the `[owner]` row, is **linked** instead of duplicated; a handle that somebody
@@ -196,6 +201,7 @@ Only needed if you forked the project; the public relay already exists.
 | --- | --- | --- |
 | `login_or_register` | `username`, `passcode` | none (registers or verifies) |
 | `github_login` | `access_token` | none — verified against `api.github.com` |
+| `link_github` | `access_token` | token — links github to the signed-in account |
 | `get_state` | — | none (read-only snapshot) |
 | `create_post` | `caption`, `code_snippet`, `language` | token |
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?` | token |

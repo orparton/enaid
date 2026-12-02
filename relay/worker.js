@@ -17,6 +17,7 @@
  * Actions:
  *   login_or_register {username, passcode}          -> {token, user}
  *   github_login      {access_token}                -> {token, user}
+ *   link_github       {token, access_token}         -> {user}, adds [gh]
  *   get_state         [token]                       -> {users, posts, friendships}
  *   create_post       {token, caption, code_snippet, language}
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
@@ -39,6 +40,7 @@
 const ACTIONS = new Set([
   "login_or_register",
   "github_login",
+  "link_github",
   "get_state",
   "create_post",
   "update_profile",
@@ -189,6 +191,7 @@ const SCHEMA = [
      status TEXT NOT NULL DEFAULT 'offline',
      is_owner INTEGER NOT NULL DEFAULT 0,
      github_id INTEGER,
+     github_login TEXT NOT NULL DEFAULT '',
      extra_badges TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
@@ -226,6 +229,7 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN github_id INTEGER`,
+  `ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
 ];
@@ -868,16 +872,20 @@ async function githubLogin(env, body, request) {
           return fail("that handle is taken; sign in with its passcode", 409, "conflict");
         }
         await runWrite(env, [
-          { sql: "UPDATE users SET github_id = ? WHERE id = ?", args: [profile.id, row.id] },
+          {
+            sql: "UPDATE users SET github_id = ?, github_login = ? WHERE id = ?",
+            args: [profile.id, profile.handle, row.id],
+          },
         ]);
         row.github_id = profile.id;
+        row.github_login = profile.handle;
       }
     } else {
       const official = profile.handle === ownerHandle(env);
       const [inserted] = await runWrite(env, [
         {
-          sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id)
-                VALUES (?, ?, ?, ?, ?, 'online', ?, ?)`,
+          sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id, github_login)
+                VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)`,
           // a github account is never claimable by passcode: the stored hash is
           // one nobody knows, so only github opens this row again
           args: [
@@ -888,6 +896,7 @@ async function githubLogin(env, body, request) {
             "#7bd88f",
             official ? 1 : 0,
             profile.id,
+            profile.handle,
           ],
         },
       ]);
@@ -907,6 +916,14 @@ async function githubLogin(env, body, request) {
   if (official) {
     writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
   }
+  if (!row.github_login) {
+    // rows linked before github_login existed get their verified handle back
+    writes.push({
+      sql: "UPDATE users SET github_login = ? WHERE id = ?",
+      args: [profile.handle, row.id],
+    });
+    row.github_login = profile.handle;
+  }
   await runWrite(env, writes);
   row.status = "online";
   if (official) row.is_owner = 1;
@@ -915,6 +932,63 @@ async function githubLogin(env, body, request) {
     ok: true,
     token: await issueToken(env, row.id),
     user: publicUser(row),
+  });
+}
+
+/**
+ * Link a verified github account to the signed-in passcode account.
+ *
+ * Unlike github_login this never creates or merges a row: the session token is
+ * the identity, so the verified github id is written onto exactly that user.
+ * Posts, yanks, handle and [owner] stay untouched; ``github_id`` is what earns
+ * [gh]. A github account already owned by another operator is refused.
+ */
+async function linkGithub(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`linkgithub:${me.id}`, GITHUB_LOGIN_LIMIT);
+  if (!limited.ok) return tooMany(limited, "github link attempts");
+
+  const raw = typeof body.access_token === "string" ? body.access_token.trim() : "";
+  if (!raw || raw.length > GITHUB_TOKEN_MAX) return fail("access_token is required");
+
+  let profile;
+  try {
+    profile = await githubProfile(raw);
+  } catch (error) {
+    return fail(String(error?.message || "github link failed"), 401, "auth");
+  }
+
+  const [taken] = await runBatch(env, [
+    { sql: "SELECT id FROM users WHERE github_id = ?", args: [profile.id] },
+  ]);
+  const holder = taken.rows[0];
+  if (holder && Number(holder.id) !== me.id) {
+    return fail("GitHub account already linked to another user", 409, "conflict");
+  }
+
+  await runWrite(env, [
+    {
+      sql: "UPDATE users SET github_id = ?, github_login = ? WHERE id = ?",
+      args: [profile.id, profile.handle, me.id],
+    },
+  ]);
+
+  const [updated] = await runBatch(env, [
+    { sql: "SELECT * FROM users WHERE id = ?", args: [me.id] },
+  ]);
+  const row = updated.rows[0];
+  if (!row) return fail("no such user", 404);
+
+  return json({
+    ok: true,
+    user: {
+      ...publicUser(row),
+      // identity badges only: the client refreshes for the full counters, and
+      // an empty early set can never hand out [early] by accident
+      badges: computeBadges(row, emptyStats(), new Set()),
+    },
   });
 }
 
@@ -1323,6 +1397,8 @@ export default {
           return await loginOrRegister(env, body);
         case "github_login":
           return await githubLogin(env, body, request);
+        case "link_github":
+          return await linkGithub(env, body);
         case "get_state":
           return await getState(env);
         case "create_post":
@@ -1357,5 +1433,6 @@ export {
   BADGE_PRIORITY,
   computeBadges,
   getState,
+  linkGithub,
   parseExtraBadges,
 };

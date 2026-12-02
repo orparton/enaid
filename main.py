@@ -587,12 +587,27 @@ class MainScreen(Screen):
     async def action_edit_profile(self) -> None:
         user = await self.app.db.get_user_by_id(self.app.operator["id"])
         if user is not None:
-            self.app.push_screen(EditProfileModal(user), self._after_edit_profile)
+            self.app.push_screen(
+                EditProfileModal(user, on_linked=self._github_linked),
+                self._after_edit_profile,
+            )
 
     def _after_edit_profile(self, result: dict[str, Any] | None) -> None:
         if not result:
             return
         self.run_worker(self._save_profile(result), group="profile")
+
+    def _github_linked(self, user: dict[str, Any]) -> None:
+        """A link completed under the modal: rebuild so [gh] shows at once."""
+        self.app.set_operator(user)
+        self.run_worker(self._reload_after_link(), group="profile")
+
+    async def _reload_after_link(self) -> None:
+        selected = self.feed.current_post()
+        select_id = selected["id"] if selected else None
+        await self._reload_all(
+            select_id=select_id, flash="github linked // [gh] earned"
+        )
 
     async def _save_profile(self, result: dict[str, Any]) -> None:
         db = self.app.db
