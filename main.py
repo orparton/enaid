@@ -30,6 +30,7 @@ from widgets import (
     BG,
     FILTERS,
     ActionLabel,
+    BadgesModal,
     FeedPanel,
     FeedTabs,
     GitHubLoginModal,
@@ -43,6 +44,7 @@ from widgets import (
     ProfilePanel,
     SURFACE,
     TEXT,
+    badges_text,
     status_tag,
 )
 
@@ -66,6 +68,7 @@ KEYBINDS = [
     ("e", "edit-profile"),
     ("f", "friend"),
     ("m", "my-profile"),
+    ("b", "badges"),
     ("y", "yank"),
     ("d", "delete"),
     ("tab", "filter"),
@@ -100,6 +103,7 @@ def _fingerprint(
         me["accent_color"],
         me["status"],
         me.get("is_owner", 0),
+        tuple(me.get("badges") or ()),
         tuple(
             (post["id"], post["created_at"], post["caption"], int(post.get("yanks") or 0))
             for post in posts
@@ -115,6 +119,7 @@ def _fingerprint(
                 peer["tag"],
                 peer.get("is_owner", 0),
                 peer.get("github_id", 0),
+                tuple(peer.get("badges") or ()),
             )
             for peer in peers
         ),
@@ -294,6 +299,7 @@ class MainScreen(Screen):
         Binding("e", "edit_profile", "edit-profile", show=False),
         Binding("f", "friend", "friend", show=False),
         Binding("m", "my_profile", "my-profile", show=False),
+        Binding("b", "badges", "badges", show=False),
         Binding("y", "yank_code", "yank", show=False),
         Binding("d", "delete_post", "delete", show=False),
         Binding("tab", "cycle_filter", "filter", show=False),
@@ -385,6 +391,7 @@ class MainScreen(Screen):
         who = Text()
         who.append(f"@{user['username']}", style=f"bold {TEXT}")
         who.append("  [ONLINE]", style=TEXT)
+        who.append_text(badges_text(user, limit=3))
         return who
 
     def _visible(self, posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -635,6 +642,20 @@ class MainScreen(Screen):
         if result in ("sent", "accepted"):
             self.run_worker(self._refresh_social(), group="social")
 
+    async def action_badges(self) -> None:
+        """`b`: the badge grid for whoever's profile is showing."""
+        db = self.app.db
+        post = self.feed.current_post()
+        if self._pinned_self or post is None:
+            user = await db.get_user_by_id(self.app.operator["id"])
+        else:
+            user = await db.get_user_by_id(post["user_id"])
+        if user is None:
+            self.flash("no operator selected")
+            return
+        friends = await db.friend_count(user["id"])
+        self.app.push_screen(BadgesModal(user, friends))
+
     async def action_my_profile(self) -> None:
         self._pinned_self = not self._pinned_self
         await self._sync_profile()
@@ -656,7 +677,7 @@ class MainScreen(Screen):
         if post["user_id"] != self.app.operator["id"] and not is_owner(
             self.app.operator
         ):
-            self.flash("only the author or an [OWNER] can delete that post")
+            self.flash("only the author or an [owner] can delete that post")
             return
         post_id = post["id"]
         self.app.push_screen(

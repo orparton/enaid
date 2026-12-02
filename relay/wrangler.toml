@@ -18,6 +18,6 @@ compatibility_date = "2024-11-06"
 workers_dev = true
 
 # Plain, non-secret vars. The official account gets is_owner = 1 and the amber
-# [OWNER] badge, and may delete any post. Change it only if you forked enaid.
+# [owner] badge, and may delete any post. Change it only if you forked enaid.
 [vars]
 ENAID_OWNER_HANDLE = "orparton"

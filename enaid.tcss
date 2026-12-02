@@ -384,6 +384,16 @@ TextArea:focus {
     width: 64;
 }
 
+#badges-modal {
+    width: 72;
+}
+
+#badges-body {
+    width: 1fr;
+    height: auto;
+    color: #d4d4d4;
+}
+
 #github-login {
     width: 64;
 }

@@ -1,0 +1,194 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  BADGE_ORDER,
+  BADGE_PRIORITY,
+  computeBadges,
+  getState,
+  parseExtraBadges,
+} from "./worker.js";
+
+const operator = (fields = {}) => ({
+  id: 1,
+  is_owner: 0,
+  github_id: null,
+  extra_badges: "",
+  ...fields,
+});
+
+const stats = (fields = {}) => ({
+  program: 0,
+  ascii: 0,
+  animated: 0,
+  random: 0,
+  yanks_given: 0,
+  friends: 0,
+  yanks_received: 0,
+  ...fields,
+});
+
+test("identity and early badges", () => {
+  assert.deepEqual(
+    computeBadges(operator({ id: 1, is_owner: 1, github_id: 7 })),
+    ["owner", "gh", "early"],
+  );
+  assert.ok(!computeBadges(operator({ id: 26 })).includes("early"));
+  assert.ok(computeBadges(operator({ id: 25 })).includes("early"));
+});
+
+test("starter badges honor their exact thresholds", () => {
+  assert.ok(!computeBadges(operator(), stats({ program: 2 })).includes("coder"));
+  assert.ok(computeBadges(operator(), stats({ program: 3 })).includes("coder"));
+  assert.ok(!computeBadges(operator(), stats({ ascii: 1 })).includes("artist"));
+  assert.ok(computeBadges(operator(), stats({ ascii: 2 })).includes("artist"));
+  assert.ok(!computeBadges(operator(), stats({ yanks_given: 9 })).includes("yanker"));
+  assert.ok(computeBadges(operator(), stats({ yanks_given: 10 })).includes("yanker"));
+  assert.ok(!computeBadges(operator(), stats({ friends: 2 })).includes("social"));
+  assert.ok(computeBadges(operator(), stats({ friends: 3 })).includes("social"));
+  assert.ok(
+    !computeBadges(operator(), stats({ yanks_received: 4 })).includes("yanked"),
+  );
+  assert.ok(
+    computeBadges(operator(), stats({ yanks_received: 5 })).includes("yanked"),
+  );
+});
+
+test("polymath requires program, ascii and random", () => {
+  assert.ok(
+    !computeBadges(operator(), stats({ program: 1, ascii: 1 })).includes("polymath"),
+  );
+  assert.ok(
+    computeBadges(operator(), stats({ program: 1, ascii: 1, random: 1 })).includes(
+      "polymath",
+    ),
+  );
+});
+
+test("hard tiers honor their exact thresholds", () => {
+  assert.ok(
+    !computeBadges(operator(), stats({ program: 14 })).includes("architect"),
+  );
+  assert.ok(computeBadges(operator(), stats({ program: 15 })).includes("architect"));
+  assert.ok(
+    !computeBadges(operator(), stats({ animated: 4 })).includes("animator"),
+  );
+  assert.ok(computeBadges(operator(), stats({ animated: 5 })).includes("animator"));
+  assert.ok(
+    !computeBadges(operator(), stats({ yanks_given: 29 })).includes("curator"),
+  );
+  assert.ok(computeBadges(operator(), stats({ yanks_given: 30 })).includes("curator"));
+});
+
+test("legend needs 1000 yanks received", () => {
+  assert.ok(
+    !computeBadges(operator(), stats({ yanks_received: 999 })).includes("legend"),
+  );
+  const earned = computeBadges(operator(), stats({ yanks_received: 1000 }));
+  assert.ok(earned.includes("legend"));
+  assert.ok(earned.includes("yanked"));
+});
+
+test("badges are lowercase, canonical order, extras last", () => {
+  const earned = computeBadges(
+    operator({ id: 2, is_owner: 1, github_id: 5, extra_badges: "vip,bug-hunter" }),
+    stats({
+      program: 15,
+      ascii: 2,
+      random: 1,
+      animated: 5,
+      yanks_given: 30,
+      yanks_received: 1000,
+      friends: 3,
+    }),
+  );
+  assert.deepEqual(earned, [...BADGE_ORDER, "vip", "bug-hunter"]);
+  assert.ok(earned.every((name) => name === name.toLowerCase()));
+});
+
+test("extras are lowercased, validated and never override earned badges", () => {
+  assert.deepEqual(parseExtraBadges("VIP, Bug-Hunter, legend, bad badge, ok_2"), [
+    "vip",
+    "bug-hunter",
+    "ok_2",
+  ]);
+});
+
+test("priority covers every built-in badge", () => {
+  assert.deepEqual(new Set(BADGE_PRIORITY), new Set(BADGE_ORDER));
+  assert.deepEqual(BADGE_PRIORITY.slice(0, 2), ["owner", "legend"]);
+});
+
+test("get_state enriches every user with lowercase badges", async () => {
+  const int = (value) => ({ type: "integer", value: String(value) });
+  const text = (value) => ({ type: "text", value });
+  const nul = () => ({ type: "null" });
+  const ok = (cols, rows) => ({
+    type: "ok",
+    response: { result: { cols: cols.map((name) => ({ name })), rows } },
+  });
+
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    assert.match(String(url), /\/v2\/pipeline$/);
+    const requests = JSON.parse(init.body).requests;
+    const results = requests
+      .filter((request) => request.type === "execute")
+      .map(({ stmt }) => {
+        const sql = stmt.sql;
+        if (sql.includes("FROM users ORDER BY")) {
+          return ok(
+            ["id", "username", "is_owner", "github_id", "extra_badges"],
+            [[int(3), text("hexwitch"), int(0), nul(), text("VIP, bug-hunter")]],
+          );
+        }
+        if (sql.includes("FROM posts ORDER BY")) return ok(["id"], []);
+        if (sql.includes("FROM friendships LIMIT")) return ok(["user_id"], []);
+        if (sql.includes("AS animated")) {
+          return ok(
+            ["user_id", "ascii", "animated", "random", "program"],
+            [[int(3), int(0), int(0), int(0), int(4)]],
+          );
+        }
+        if (sql.includes("FROM post_yanks GROUP BY")) {
+          return ok(["user_id", "total"], [[int(3), int(10)]]);
+        }
+        if (sql.includes("JOIN posts p")) {
+          return ok(["user_id", "total"], [[int(3), int(1000)]]);
+        }
+        if (sql.includes("status = 'accepted'")) {
+          return ok(["user_id", "total"], [[int(3), int(3)]]);
+        }
+        return ok([], []);
+      });
+    return new Response(JSON.stringify({ results }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const response = await getState({
+      TURSO_DB_URL: "libsql://enaid-test.turso.io",
+      TURSO_AUTH_TOKEN: "test-token",
+    });
+    const data = await response.json();
+    const user = data.users[0];
+    assert.equal(user.badge_stats.yanks_received, 1000);
+    assert.equal(user.badge_stats.yanks_given, 10);
+    assert.equal(user.badge_stats.friends, 3);
+    assert.deepEqual(user.badges, [
+      "early",
+      "coder",
+      "yanker",
+      "social",
+      "yanked",
+      "legend",
+      "vip",
+      "bug-hunter",
+    ]);
+    assert.ok(user.badges.every((name) => name === name.toLowerCase()));
+  } finally {
+    globalThis.fetch = previous;
+  }
+});

@@ -50,11 +50,11 @@ the browser, and polls GitHub until you approve. The resulting access token
 goes to the relay, which verifies it straight against `api.github.com`, takes
 the verified lowercase login as the handle, records the account's numeric
 `github_id`, and returns the ordinary 7-day session token. GitHub-verified
-operators carry a muted `[GH]` badge in `[ PROFILE ]` and `[ USERS ]`.
+operators carry a muted `[gh]` badge in `[ PROFILE ]` and `[ USERS ]`.
 
 Linking is deliberate rather than greedy: an account is matched by `github_id`
 first, so renaming it on GitHub keeps every post. A handle with no passcode, or
-the `[OWNER]` row, is **linked** instead of duplicated; a handle that somebody
+the `[owner]` row, is **linked** instead of duplicated; a handle that somebody
 else protected with a passcode is never taken over — sign in with that passcode
 or pick another GitHub account. `GITHUB_CLIENT_ID` overrides the public app id
 (`Ov23li5FFUm5csIGl72A`) in `db.py`; no client secret is involved anywhere.
@@ -72,14 +72,46 @@ to point at your own relay.
 | `e` | edit your profile |
 | `f` | friend the selected post's author |
 | `m` | pin your own profile (or follow the feed again) |
+| `b` | open the `[ BADGES ]` progress card |
 | `y` | yank the selected snippet to the clipboard (counts once per user) |
-| `d` | delete the selected post (author or `[OWNER]`; asks once) |
+| `d` | delete the selected post (author or `[owner]`; asks once) |
 | `tab` | cycle the feed filter |
 | `1`–`6` | jump to one filter |
 | `q` | quit |
 
 Posts, profiles and friend requests from other machines appear on their own:
 the client re-syncs every 5 seconds.
+
+## Badges
+
+Every operator row carries a lowercase, color-coded `badges` list derived from
+live activity. `[ PROFILE ]` shows all of them; `[ FEED ]` headers and
+`[ USERS ]` keep the three highest-priority ones so rows stay compact and never
+wrap. Press `b` for the full `[ BADGES ]` card: every badge in its color,
+`[x]` when unlocked, `[ ]` when locked, and your live progress toward it.
+
+| badge | earned by | color |
+| --- | --- | --- |
+| `[owner]` | `is_owner = 1` | amber `#ffb000` |
+| `[gh]` | a linked GitHub account | silver `#c9d1d9` |
+| `[early]` | one of the first 25 accounts | peach `#ff8c69` |
+| `[coder]` | 3+ `program` posts | cyan `#38bdf8` |
+| `[artist]` | 2+ `ascii` posts | magenta `#e879f9` |
+| `[yanker]` | 10+ posts yanked | emerald `#4ade80` |
+| `[social]` | 3+ accepted friends | teal `#2dd4bf` |
+| `[yanked]` | 5+ yanks received | yellow `#facc15` |
+| `[polymath]` | 1+ `program`, `ascii` and `random` post | lime `#a3e635` |
+| `[architect]` | 15+ `program` posts | electric blue `#00e5ff` |
+| `[animator]` | 5+ animated `ascii` posts | violet `#c084fc` |
+| `[curator]` | 30+ posts yanked | green `#22c55e` |
+| `[legend]` | 1,000+ yanks received | crimson `#ff4d6d` |
+
+An `[owner]` can also award custom lowercase badges (`vip`, `bug-hunter`, ...)
+with the owner-only `grant_badge` relay action; they render in soft lavender.
+
+The relay's `get_state` (and both Python backends) recomputes every user's
+`badges` list from live counters and returns the `badge_stats` behind it, so the
+modal's progress is current even when another machine did the yanking.
 
 ## Feed filters
 
@@ -169,8 +201,9 @@ Only needed if you forked the project; the public relay already exists.
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?` | token |
 | `toggle_friend` | `target_id` | token |
 | `yank_post` | `post_id` | token — returns the post's `yanks` total |
-| `delete_post` | `post_id` | token — author, or `[OWNER]` |
-| `ban_user` | `user_id` | token — `[OWNER]`, never itself |
+| `delete_post` | `post_id` | token — author, or `[owner]` |
+| `ban_user` | `user_id` | token — `[owner]`, never itself |
+| `grant_badge` | `user_id`, `badge` | token — `[owner]`; custom lowercase badges only |
 
 A successful login returns an opaque session token, `<user id>.<expiry>.<hmac>`:
 signed with HMAC-SHA256 under `ENAID_SESSION_SECRET` and checked with
@@ -180,7 +213,7 @@ request body, so a client cannot post as, edit, or befriend on behalf of
 somebody else — and cannot delete anyone else's post or ban anybody unless the
 token's own row carries `is_owner = 1`. `ban_user` removes that account, its
 posts and its friendship edges in one transaction, and refuses to touch the
-`[OWNER]` account.
+`[owner]` account.
 
 Requests are capped at 64 KB and every field is bounds-checked before a
 statement is built: handle shape, passcode length (6–128), hex accent, status,

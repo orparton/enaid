@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS users (
     is_owner INTEGER NOT NULL DEFAULT 0,
     -- the verified github account id, once an operator signs in with github
     github_id INTEGER,
+    -- comma-separated lowercase badges an [owner] has granted ("vip,bug-hunter");
+    -- earned badges are derived from activity and never stored here
+    extra_badges TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
 );
 

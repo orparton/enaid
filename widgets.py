@@ -21,9 +21,11 @@ from textual.widgets import Input, Static, TextArea
 from textual.widgets.text_area import TextAreaTheme
 
 from db import (
-    GITHUB_BADGE,
+    BADGE_ORDER,
+    BADGE_PRIORITY,
     GITHUB_VERIFY_URL,
     EnaidError,
+    badge_progress,
     github_device_start,
     github_device_wait,
 )
@@ -48,7 +50,27 @@ TEXT = "#d4d4d4"
 MUTED = "#4a4a4a"
 AMBER = "#ffb000"
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-OWNER_BADGE = "[OWNER]"
+
+# Every badge has its own hue, so a feed of tiered operators reads at a glance.
+BADGE_COLORS = {
+    "owner": "#ffb000",
+    "gh": "#c9d1d9",
+    "early": "#ff8c69",
+    "coder": "#38bdf8",
+    "architect": "#00e5ff",
+    "artist": "#e879f9",
+    "animator": "#c084fc",
+    "yanker": "#4ade80",
+    "curator": "#22c55e",
+    "social": "#2dd4bf",
+    "yanked": "#facc15",
+    "polymath": "#a3e635",
+    "legend": "#ff4d6d",
+}
+CUSTOM_BADGE_COLOR = "#a78bfa"
+BOLD_BADGES = frozenset({"owner", "legend", "polymath"})
+# Compact rows keep this many; [ PROFILE ] and [ BADGES ] show them all.
+COMPACT_BADGES = 3
 
 ENAID_EDITOR_THEME = TextAreaTheme(
     name="enaid",
@@ -113,20 +135,98 @@ def short_status(status: str, limit: int = PEER_STATUS_MAX) -> str:
     return text[: limit - 1].rstrip() + "\u2026"
 
 
-def owner_badge(user: dict[str, Any] | None) -> Text:
-    """The amber [OWNER] badge, or nothing at all for a normal operator."""
-    badge = Text()
-    if int((user or {}).get("is_owner") or 0) == 1:
-        badge.append(f" {OWNER_BADGE}", style=f"bold {AMBER}")
-    return badge
+def badge_color(name: str) -> str:
+    """The badge's own colour; custom grants share one soft lavender."""
+    return BADGE_COLORS.get(str(name).lower(), CUSTOM_BADGE_COLOR)
 
 
-def github_badge(user: dict[str, Any] | None) -> Text:
-    """A muted [GH] next to an operator whose identity github verified."""
-    badge = Text()
-    if int((user or {}).get("github_id") or 0) > 0:
-        badge.append(f" {GITHUB_BADGE}", style=MUTED)
-    return badge
+def badge_style(name: str) -> str:
+    """Rich style string for one lowercase badge."""
+    colour = badge_color(name)
+    return f"bold {colour}" if str(name).lower() in BOLD_BADGES else colour
+
+
+def badge_text(name: str) -> Text:
+    """One badge rendered strictly lowercase and in its tier colour."""
+    clean = str(name or "").strip().lower()
+    if not clean:
+        return Text()
+    return Text(f"[{clean}]", style=badge_style(clean))
+
+
+def badge_names(user: dict[str, Any] | None) -> list[str]:
+    """A user's badges, lowercase and ordered by compact-display priority."""
+    raw = (user or {}).get("badges") or []
+    names: list[str] = []
+    if not isinstance(raw, (list, tuple)):
+        return names
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip().lower()
+        if name and name not in names:
+            names.append(name)
+    priority = {name: index for index, name in enumerate(BADGE_PRIORITY)}
+    return sorted(names, key=lambda name: (priority.get(name, len(priority)), name))
+
+
+def badges_text(user: dict[str, Any] | None, limit: int | None = None) -> Text:
+    """Space-prefixed colored badges; ``limit`` keeps a row compact."""
+    names = badge_names(user)
+    if limit is not None:
+        names = names[: max(0, int(limit))]
+    out = Text()
+    for name in names:
+        out.append(" ")
+        out.append_text(badge_text(name))
+    return out
+
+
+def _progress_line(badge: str, user: dict[str, Any], stats: dict[str, Any]) -> str:
+    """Plain-text progress behind one badge, e.g. ``12/1000 yanks received``."""
+    current, target, label = badge_progress(user, stats).get(badge, (0, 1, ""))
+    if badge in ("owner", "gh", "early"):
+        return "unlocked" if current >= target else label
+    return f"{current}/{target} {label}"
+
+
+def badges_body(user: dict[str, Any], friend_count: int = 0) -> Text:
+    """The full [ BADGES ] card: unlocked [x], locked [ ], and live progress."""
+    stats = dict((user or {}).get("badge_stats") or {})
+    # the backend's friend counter wins; a bare row still gets the live count
+    if not stats.get("friends"):
+        stats["friends"] = max(0, int(friend_count or 0))
+
+    earned = set(badge_names(user))
+    extras = [name for name in badge_names(user) if name not in BADGE_ORDER]
+    body = Text()
+    body.append(f"@{sanitize_text(user.get('username') or '')}", style=f"bold {TEXT}")
+    body.append(
+        f"  {len(earned)}/{len(BADGE_ORDER) + len(extras)} unlocked", style=MUTED
+    )
+
+    for badge in BADGE_ORDER:
+        unlocked = badge in earned
+        body.append("\n ")
+        body.append(
+            "[x]" if unlocked else "[ ]",
+            style=badge_style(badge) if unlocked else MUTED,
+        )
+        body.append(" ")
+        body.append(
+            f"[{badge}]", style=badge_style(badge) if unlocked else MUTED
+        )
+        body.append(f"  {_progress_line(badge, user, stats)}", style=MUTED)
+
+    if extras:
+        body.append("\n\n granted", style=MUTED)
+        for badge in extras:
+            body.append("\n ")
+            body.append("[x]", style=badge_style(badge))
+            body.append(" ")
+            body.append(f"[{badge}]", style=badge_style(badge))
+            body.append("  custom", style=MUTED)
+    return body
 
 
 # The two non-program post types are stored in `language`, so a post is one
@@ -532,8 +632,8 @@ class ProfilePanel(VerticalScroll):
     the border; a long bio still scrolls instead of being cropped.
     """
 
-    # handle line, status line, bio line, and the gap above them
-    META_ROWS = 4
+    # handle line, status line, badge line, bio line, and the gap above them
+    META_ROWS = 5
 
     def __init__(self) -> None:
         super().__init__(id="profile")
@@ -554,7 +654,7 @@ class ProfilePanel(VerticalScroll):
         handle = sanitize_text(user["username"])
         status = sanitize_text(user["status"]) or "offline"
         title = Text(f"[ PROFILE // @{handle} ]")
-        title.append_text(owner_badge(user))
+        title.append_text(badges_text(user, limit=COMPACT_BADGES))
         self.border_title = title
         self.styles.border = ("solid", accent)
         self.styles.border_title_color = accent
@@ -571,7 +671,6 @@ class ProfilePanel(VerticalScroll):
 
         meta = Text()
         meta.append(f"@{handle}", style=f"bold {accent}")
-        meta.append_text(github_badge(user))
         meta.append("\n")
         online = status == "online"
         meta.append(status_tag(status), style=TEXT if online else MUTED)
@@ -580,6 +679,10 @@ class ProfilePanel(VerticalScroll):
         meta.append("[=]", style=MUTED)
         meta.append(f" {friend_count} friends", style=TEXT)
         meta.append("\n")
+        if badge_names(user):
+            # every earned badge, in full, each in its own tier colour
+            meta.append_text(badges_text(user))
+            meta.append("\n")
         meta.append(display_bio(user["bio"]), style=TEXT)
         self.query_one("#profile-meta", Static).update(meta)
         self.scroll_home(animate=False)
@@ -668,8 +771,7 @@ class PeersPanel(VerticalScroll):
             line = Text()
             line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
             line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
-            line.append_text(owner_badge(peer))
-            line.append_text(github_badge(peer))
+            line.append_text(badges_text(peer, limit=COMPACT_BADGES))
             status_text = short_status(peer["status"])
             if status_text:
                 line.append("  ")
@@ -750,7 +852,12 @@ class PostCard(Vertical):
             f"@{sanitize_text(self.post['username'])}",
             style=f"bold {self.post['accent_color']}",
         )
-        header.append_text(owner_badge({"is_owner": self.post.get("author_owner", 0)}))
+        header.append_text(
+            badges_text(
+                {"badges": self.post.get("author_badges") or []},
+                limit=COMPACT_BADGES,
+            )
+        )
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
         header.append(f"  {yank_badge(self.post)}", style=MUTED)
         header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)
@@ -1053,6 +1160,34 @@ class ConfirmDeleteModal(ModalScreen[bool]):
 
     def action_cancel(self) -> None:
         self.dismiss(False)
+
+
+class BadgesModal(ModalScreen[None]):
+    """The `[ BADGES ]` card: every badge, its color, and live progress."""
+
+    BINDINGS = [
+        Binding("escape", "close", "close", show=False),
+        Binding("b", "close", "close", show=False),
+        Binding("q", "close", "close", show=False),
+    ]
+
+    def __init__(self, user: dict[str, Any], friend_count: int = 0) -> None:
+        super().__init__()
+        self.user = user
+        self.friend_count = max(0, int(friend_count or 0))
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="badges-modal", classes="modal"):
+            yield Static(badges_body(self.user, self.friend_count), id="badges-body")
+            yield Static(Text("b / esc: close", style=MUTED), classes="modal-hint")
+
+    def on_mount(self) -> None:
+        box = self.query_one("#badges-modal", VerticalScroll)
+        box.border_title = Text("[ BADGES ]")
+        box.styles.border_title_color = AMBER
+
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 
 class NewPostModal(ModalScreen[dict[str, Any] | None]):

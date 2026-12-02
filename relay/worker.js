@@ -12,7 +12,7 @@
  *   ENAID_SESSION_SECRET  random string used to sign session tokens
  *
  * Optional plain vars (wrangler.toml or `wrangler secret put`):
- *   ENAID_OWNER_HANDLE    handle with the [OWNER] role, default "orparton"
+ *   ENAID_OWNER_HANDLE    handle with the [owner] role, default "orparton"
  *
  * Actions:
  *   login_or_register {username, passcode}          -> {token, user}
@@ -22,12 +22,13 @@
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
  *   toggle_friend     {token, target_id}
  *   yank_post         {token, post_id}              -> {yanks}, once per user
- *   delete_post       {token, post_id}              author or [OWNER] only
- *   ban_user          {token, user_id}              [OWNER] only, never itself
+ *   delete_post       {token, post_id}              author or [owner] only
+ *   ban_user          {token, user_id}              [owner] only, never itself
+ *   grant_badge       {token, user_id, badge}       [owner] only, custom badges
  *
  * Every write is scoped to the caller's own row: the token is the identity, so
  * a request can never edit someone else's profile, or post as someone else.
- * The exceptions are the [OWNER] moderation actions: delete_post on anyone's
+ * The exceptions are the [owner] moderation actions: delete_post on anyone's
  * post, and ban_user, which removes one account and everything it wrote.
  *
  * Tokens are signed with HMAC-SHA256 and carry an expiry, every field is
@@ -45,6 +46,7 @@ const ACTIONS = new Set([
   "yank_post",
   "delete_post",
   "ban_user",
+  "grant_badge",
 ]);
 
 const HANDLE_RE = /^[a-z0-9_-]{3,16}$/;
@@ -68,6 +70,77 @@ const POSTS_LIMIT = 100;
 const USERS_LIMIT = 200;
 const FRIENDS_LIMIT = 400;
 
+// ------------------------------------------------------------------- badges
+// Mirrors db.py. Badges are derived from live counters, never stored flags;
+// only custom badges an [owner] awards live in users.extra_badges.
+const BADGE_ORDER = [
+  "owner",
+  "gh",
+  "early",
+  "coder",
+  "artist",
+  "yanker",
+  "social",
+  "yanked",
+  "polymath",
+  "architect",
+  "animator",
+  "curator",
+  "legend",
+];
+const BADGE_PRIORITY = [
+  "owner",
+  "legend",
+  "gh",
+  "architect",
+  "animator",
+  "polymath",
+  "curator",
+  "yanked",
+  "yanker",
+  "coder",
+  "artist",
+  "social",
+  "early",
+];
+const EARLY_USER_MAX = 25;
+const CODER_POSTS = 3;
+const ARTIST_POSTS = 2;
+const YANKER_YANKS = 10;
+const SOCIAL_FRIENDS = 3;
+const YANKED_YANKS = 5;
+const ARCHITECT_POSTS = 15;
+const ANIMATOR_POSTS = 5;
+const CURATOR_YANKS = 30;
+const LEGEND_YANKS = 1000;
+const MAX_CUSTOM_BADGES = 8;
+const CUSTOM_BADGE_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+const RESERVED_BADGES = new Set(BADGE_ORDER);
+
+const BADGE_LANGUAGE_SQL = `
+  SELECT user_id,
+         SUM(CASE WHEN language IN ('ascii', 'ascii-art') THEN 1 ELSE 0 END) AS ascii,
+         SUM(CASE WHEN language IN ('ascii', 'ascii-art')
+                   AND (code_snippet LIKE '%---FRAME---%'
+                        OR code_snippet LIKE '%window.frames%')
+                  THEN 1 ELSE 0 END) AS animated,
+         SUM(CASE WHEN language = 'random' THEN 1 ELSE 0 END) AS random,
+         SUM(CASE WHEN language NOT IN ('ascii', 'ascii-art', 'random')
+                  THEN 1 ELSE 0 END) AS program
+    FROM posts
+   GROUP BY user_id`;
+const BADGE_YANKS_GIVEN_SQL = `
+  SELECT user_id, COUNT(*) AS total FROM post_yanks GROUP BY user_id`;
+const BADGE_YANKS_RECEIVED_SQL = `
+  SELECT p.user_id AS user_id, COUNT(*) AS total
+    FROM post_yanks y JOIN posts p ON p.id = y.post_id
+   GROUP BY p.user_id`;
+const BADGE_FRIENDS_SQL = `
+  SELECT user_id, COUNT(*) AS total
+    FROM friendships
+   WHERE status = 'accepted'
+   GROUP BY user_id`;
+
 // A session token names its user, expires after a week, and is signed: a
 // token that leaks stops being useful instead of working forever.
 const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -81,7 +154,7 @@ const YANK_LIMIT = { max: 60, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
 
 // The official account: registering or logging in as this handle grants the
-// [OWNER] role. Override with the ENAID_OWNER_HANDLE var; never client-supplied.
+// [owner] role. Override with the ENAID_OWNER_HANDLE var; never client-supplied.
 const DEFAULT_OWNER_HANDLE = "orparton";
 
 // GitHub login: the client runs the OAuth device flow with this public app id,
@@ -116,6 +189,7 @@ const SCHEMA = [
      status TEXT NOT NULL DEFAULT 'offline',
      is_owner INTEGER NOT NULL DEFAULT 0,
      github_id INTEGER,
+     extra_badges TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
   `CREATE TABLE IF NOT EXISTS posts (
@@ -152,6 +226,7 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN github_id INTEGER`,
+  `ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
 ];
 
@@ -266,6 +341,96 @@ function ownerHandle(env) {
 
 function isOwnerRow(row) {
   return Number(row?.is_owner || 0) === 1;
+}
+
+function badgeCount(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
+
+/** Split users.extra_badges into valid, lowercase, de-duplicated names. */
+function parseExtraBadges(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  const names = [];
+  for (const piece of raw.split(",")) {
+    const name = piece.trim().toLowerCase();
+    if (!CUSTOM_BADGE_RE.test(name)) continue;
+    if (RESERVED_BADGES.has(name) || names.includes(name)) continue;
+    names.push(name);
+    if (names.length >= MAX_CUSTOM_BADGES) break;
+  }
+  return names;
+}
+
+/** Every earned badge, lowercase, built-ins in BADGE_ORDER first. */
+function computeBadges(user, stats = {}) {
+  const earned = new Set();
+  const id = badgeCount(user?.id);
+  const program = badgeCount(stats.program);
+  const ascii = badgeCount(stats.ascii);
+  const animated = badgeCount(stats.animated);
+  const random = badgeCount(stats.random);
+  const yanksGiven = badgeCount(stats.yanks_given);
+  const friends = badgeCount(stats.friends);
+  const yanksReceived = badgeCount(stats.yanks_received);
+
+  if (isOwnerRow(user)) earned.add("owner");
+  if (badgeCount(user?.github_id) > 0) earned.add("gh");
+  if (id > 0 && id <= EARLY_USER_MAX) earned.add("early");
+  if (program >= CODER_POSTS) earned.add("coder");
+  if (ascii >= ARTIST_POSTS) earned.add("artist");
+  if (yanksGiven >= YANKER_YANKS) earned.add("yanker");
+  if (friends >= SOCIAL_FRIENDS) earned.add("social");
+  if (yanksReceived >= YANKED_YANKS) earned.add("yanked");
+  if (program > 0 && ascii > 0 && random > 0) earned.add("polymath");
+  if (program >= ARCHITECT_POSTS) earned.add("architect");
+  if (animated >= ANIMATOR_POSTS) earned.add("animator");
+  if (yanksGiven >= CURATOR_YANKS) earned.add("curator");
+  if (yanksReceived >= LEGEND_YANKS) earned.add("legend");
+
+  return BADGE_ORDER.filter((name) => earned.has(name)).concat(
+    parseExtraBadges(user?.extra_badges),
+  );
+}
+
+function emptyStats() {
+  return {
+    program: 0,
+    ascii: 0,
+    animated: 0,
+    random: 0,
+    yanks_given: 0,
+    friends: 0,
+    yanks_received: 0,
+  };
+}
+
+/** Merge the four aggregate reads into one per-user counter map. */
+function statsFromRows(languageRows, givenRows, receivedRows, friendRows) {
+  const stats = new Map();
+  const bucket = (userId) => {
+    const key = badgeCount(userId);
+    if (!stats.has(key)) stats.set(key, emptyStats());
+    return stats.get(key);
+  };
+
+  for (const row of languageRows) {
+    const entry = bucket(row.user_id);
+    entry.program = badgeCount(row.program);
+    entry.ascii = badgeCount(row.ascii);
+    entry.animated = badgeCount(row.animated);
+    entry.random = badgeCount(row.random);
+  }
+  for (const row of givenRows) {
+    bucket(row.user_id).yanks_given = badgeCount(row.total);
+  }
+  for (const row of receivedRows) {
+    bucket(row.user_id).yanks_received = badgeCount(row.total);
+  }
+  for (const row of friendRows) {
+    bucket(row.user_id).friends = badgeCount(row.total);
+  }
+  return stats;
 }
 
 const encoder = new TextEncoder();
@@ -645,7 +810,7 @@ async function githubProfile(token) {
  * The token is checked against api.github.com, so the handle is a verified
  * github identity rather than a claim. The row is found by github_id first (so
  * a renamed account keeps its posts), then by handle: a handle without a
- * passcode, or the official [OWNER] row, is linked; a handle somebody else
+ * passcode, or the official [owner] row, is linked; a handle somebody else
  * protected with a passcode is never hijacked.
  */
 async function githubLogin(env, body, request) {
@@ -725,7 +890,7 @@ async function githubLogin(env, body, request) {
     }
   }
 
-  // an older [OWNER] row is promoted on sight, exactly as passcode login does
+  // an older [owner] row is promoted on sight, exactly as passcode login does
   const official = String(row.username || "").toLowerCase() === ownerHandle(env);
   const writes = [
     { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
@@ -747,21 +912,40 @@ async function githubLogin(env, body, request) {
 async function getState(env) {
   // every read is bounded: get_state is unauthenticated, so an unbounded
   // snapshot would be both a scraping target and a cheap way to flood Turso
-  const [users, posts, friendships] = await runBatch(env, [
-    {
-      sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
-    },
-    {
-      sql: `SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT ${POSTS_LIMIT}`,
-    },
-    {
-      sql: `SELECT user_id, friend_id, status FROM friendships LIMIT ${FRIENDS_LIMIT}`,
-    },
-  ]);
+  const [users, posts, friendships, languages, given, received, friends] =
+    await runBatch(env, [
+      {
+        sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
+      },
+      {
+        sql: `SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT ${POSTS_LIMIT}`,
+      },
+      {
+        sql: `SELECT user_id, friend_id, status FROM friendships LIMIT ${FRIENDS_LIMIT}`,
+      },
+      { sql: BADGE_LANGUAGE_SQL },
+      { sql: BADGE_YANKS_GIVEN_SQL },
+      { sql: BADGE_YANKS_RECEIVED_SQL },
+      { sql: BADGE_FRIENDS_SQL },
+    ]);
+
+  const stats = statsFromRows(
+    languages.rows,
+    given.rows,
+    received.rows,
+    friends.rows,
+  );
 
   return json({
     ok: true,
-    users: users.rows.map(publicUser),
+    users: users.rows.map((row) => {
+      const badgeStats = stats.get(badgeCount(row.id)) || emptyStats();
+      return {
+        ...publicUser(row),
+        badge_stats: badgeStats,
+        badges: computeBadges(row, badgeStats),
+      };
+    }),
     posts: posts.rows,
     friendships: friendships.rows,
   });
@@ -968,7 +1152,7 @@ async function deletePost(env, body) {
 
   // author, or the official account -- never anyone else
   if (Number(post.user_id) !== me.id && !isOwnerRow(me.row)) {
-    return fail("only the author or an [OWNER] can delete that post", 403);
+    return fail("only the author or an [owner] can delete that post", 403);
   }
 
   // the dedup rows go with the post, so no count survives a deleted id
@@ -980,23 +1164,23 @@ async function deletePost(env, body) {
 }
 
 /**
- * [OWNER] moderation: remove one account and everything it left behind.
+ * [owner] moderation: remove one account and everything it left behind.
  *
  * Only a row that already carries is_owner = 1 may call this, the owner can
- * never ban itself, and the [OWNER] account itself is never a target -- so the
+ * never ban itself, and the [owner] account itself is never a target -- so the
  * one privileged account cannot be deleted through this door.
  */
 async function banUser(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
   if (!isOwnerRow(me.row)) {
-    return fail("only an [OWNER] can ban a user", 403, "forbidden");
+    return fail("only an [owner] can ban a user", 403, "forbidden");
   }
 
   const targetId = Number(body.user_id ?? body.target_id);
   if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
   if (targetId === me.id) {
-    return fail("an [OWNER] cannot ban their own account", 403, "forbidden");
+    return fail("an [owner] cannot ban their own account", 403, "forbidden");
   }
 
   const [found] = await runBatch(env, [
@@ -1004,7 +1188,7 @@ async function banUser(env, body) {
   ]);
   const target = found.rows[0];
   if (!target) return fail("no such user", 404);
-  if (isOwnerRow(target)) return fail("cannot ban the [OWNER] account", 403, "forbidden");
+  if (isOwnerRow(target)) return fail("cannot ban the [owner] account", 403, "forbidden");
 
   // yank rows first (the target's own presses and every press on its posts),
   // then the posts, the friendship edges both ways, and the account: no orphan
@@ -1025,6 +1209,55 @@ async function banUser(env, body) {
   ]);
 
   return json({ ok: true, banned: targetId });
+}
+
+/**
+ * [owner]-only: append one custom lowercase badge to another operator's row.
+ *
+ * Built-in badges are earned from activity and cannot be handed out, so a
+ * grant is limited to validated custom names; the list lives comma-separated
+ * in users.extra_badges and is rewritten whole.
+ */
+async function grantBadge(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isOwnerRow(me.row)) {
+    return fail("only an [owner] can grant a badge", 403, "forbidden");
+  }
+
+  const targetId = Number(body.user_id ?? body.target_id);
+  if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
+
+  const name = String(body.badge || "").trim().toLowerCase();
+  if (!CUSTOM_BADGE_RE.test(name)) {
+    return fail("badge must be 1-24 chars: a-z, 0-9, _ or -");
+  }
+  if (RESERVED_BADGES.has(name)) return fail("that badge is earned, not granted");
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id, extra_badges FROM users WHERE id = ?", args: [targetId] },
+  ]);
+  const target = found.rows[0];
+  if (!target) return fail("no such user", 404);
+
+  const extras = parseExtraBadges(target.extra_badges);
+  if (!extras.includes(name)) {
+    if (extras.length >= MAX_CUSTOM_BADGES) {
+      return fail(`that operator already holds ${MAX_CUSTOM_BADGES} custom badges`);
+    }
+    extras.push(name);
+    await runWrite(env, [
+      {
+        sql: "UPDATE users SET extra_badges = ? WHERE id = ?",
+        args: [extras.join(","), targetId],
+      },
+    ]);
+  }
+
+  const [again] = await runBatch(env, [
+    { sql: "SELECT * FROM users WHERE id = ?", args: [targetId] },
+  ]);
+  return json({ ok: true, user: publicUser(again.rows[0]) });
 }
 
 // -------------------------------------------------------------------- routes
@@ -1090,6 +1323,8 @@ export default {
           return await deletePost(env, body);
         case "ban_user":
           return await banUser(env, body);
+        case "grant_badge":
+          return await grantBadge(env, body);
         default:
           return fail("unknown action", 404);
       }
@@ -1100,4 +1335,13 @@ export default {
       return fail("relay is having trouble, try again", 500, "relay");
     }
   },
+};
+
+// pure badge helpers, exported so the relay's tests can exercise them
+export {
+  BADGE_ORDER,
+  BADGE_PRIORITY,
+  computeBadges,
+  getState,
+  parseExtraBadges,
 };

@@ -53,9 +53,9 @@ NEW_OPERATOR_BIO = ""
 
 # The public relay a fresh clone talks to when nothing is configured.
 DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
-# The official account: it gets is_owner = 1 and the amber [OWNER] badge.
+# The official account: it gets is_owner = 1 and the amber [owner] badge.
 DEFAULT_OWNER_HANDLE = "orparton"
-OWNER_BADGE = "[OWNER]"
+OWNER_BADGE = "[owner]"
 
 # GitHub login runs the standard OAuth device flow, which needs only a public
 # client id (no secret ever ships): the operator types a short code on github
@@ -67,8 +67,90 @@ GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 GITHUB_USER_URL = "https://api.github.com/user"
 GITHUB_VERIFY_URL = "https://github.com/login/device"
 GITHUB_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
-GITHUB_BADGE = "[GH]"
+GITHUB_BADGE = "[gh]"
 GITHUB_TOKEN_MAX = 255
+
+# ------------------------------------------------------------------- badges
+#
+# A badge is earned from live activity, never stored as a flag: the lists in
+# this section are derived whenever a user row leaves the backend. Custom
+# badges an [owner] hands out live in users.extra_badges, comma-separated.
+BADGE_ORDER = (
+    "owner",
+    "gh",
+    "early",
+    "coder",
+    "artist",
+    "yanker",
+    "social",
+    "yanked",
+    "polymath",
+    "architect",
+    "animator",
+    "curator",
+    "legend",
+)
+
+# Compact rows (feed headers, [ USERS ]) show the first three of these.
+BADGE_PRIORITY = (
+    "owner",
+    "legend",
+    "gh",
+    "architect",
+    "animator",
+    "polymath",
+    "curator",
+    "yanked",
+    "yanker",
+    "coder",
+    "artist",
+    "social",
+    "early",
+)
+
+EARLY_USER_MAX = 25
+CODER_POSTS = 3
+ARTIST_POSTS = 2
+YANKER_YANKS = 10
+SOCIAL_FRIENDS = 3
+YANKED_YANKS = 5
+ARCHITECT_POSTS = 15
+ANIMATOR_POSTS = 5
+CURATOR_YANKS = 30
+LEGEND_YANKS = 1000
+# an animated ascii post carries one of these markers in its body
+MAX_CUSTOM_BADGES = 8
+CUSTOM_BADGE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+RESERVED_BADGES = frozenset(BADGE_ORDER)
+
+# Aggregate post activity per operator, shared by SQLite and Turso.
+BADGE_LANGUAGE_SQL = """
+    SELECT user_id,
+           SUM(CASE WHEN language IN ('ascii', 'ascii-art') THEN 1 ELSE 0 END) AS ascii,
+           SUM(CASE WHEN language IN ('ascii', 'ascii-art')
+                     AND (code_snippet LIKE '%---FRAME---%'
+                          OR code_snippet LIKE '%window.frames%')
+                    THEN 1 ELSE 0 END) AS animated,
+           SUM(CASE WHEN language = 'random' THEN 1 ELSE 0 END) AS random,
+           SUM(CASE WHEN language NOT IN ('ascii', 'ascii-art', 'random')
+                    THEN 1 ELSE 0 END) AS program
+      FROM posts
+     GROUP BY user_id
+"""
+BADGE_YANKS_GIVEN_SQL = """
+    SELECT user_id, COUNT(*) AS total FROM post_yanks GROUP BY user_id
+"""
+BADGE_YANKS_RECEIVED_SQL = """
+    SELECT p.user_id AS user_id, COUNT(*) AS total
+      FROM post_yanks y JOIN posts p ON p.id = y.post_id
+     GROUP BY p.user_id
+"""
+BADGE_FRIENDS_SQL = """
+    SELECT user_id, COUNT(*) AS total
+      FROM friendships
+     WHERE status = 'accepted'
+     GROUP BY user_id
+"""
 
 # Set by configure() so an explicit env mapping works as well as .env.
 _OWNER_HANDLE: str | None = None
@@ -121,8 +203,197 @@ def _public_user(row: Any) -> dict[str, Any]:
     return data
 
 
+def _empty_stats() -> dict[str, int]:
+    return {
+        "program": 0,
+        "ascii": 0,
+        "animated": 0,
+        "random": 0,
+        "yanks_given": 0,
+        "friends": 0,
+        "yanks_received": 0,
+    }
+
+
+def _count(stats: dict[str, Any], key: str) -> int:
+    try:
+        return max(0, int(stats.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+# Keys stored in users.extra_badges, lowercased and validated on the way in.
+def parse_extra_badges(raw: Any) -> list[str]:
+    """Split ``extra_badges`` into valid, lowercase, de-duplicated names."""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    names: list[str] = []
+    for piece in raw.split(","):
+        name = piece.strip().lower()
+        if not CUSTOM_BADGE_RE.fullmatch(name):
+            continue
+        if name in RESERVED_BADGES or name in names:
+            continue
+        names.append(name)
+        if len(names) >= MAX_CUSTOM_BADGES:
+            break
+    return names
+
+
+def normalize_granted_badge(badge: Any) -> str:
+    """Validate one custom badge name an [owner] wants to award."""
+    name = str(badge or "").strip().lower()
+    if not CUSTOM_BADGE_RE.fullmatch(name):
+        raise EnaidError("badge must be 1-24 chars: a-z, 0-9, _ or -")
+    if name in RESERVED_BADGES:
+        raise EnaidError("that badge is earned, not granted")
+    return name
+
+
+def compute_badges(
+    user: dict[str, Any] | None, stats: dict[str, Any] | None = None
+) -> list[str]:
+    """Every badge one operator has earned, lowercase, built-ins first.
+
+    ``stats`` carries the live counters the backend aggregated for that user;
+    a missing counter reads as zero, so an unenriched row still gets only the
+    identity badges it can prove.
+    """
+    user = user or {}
+    stats = stats or {}
+    try:
+        user_id = int(user.get("id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+
+    program = _count(stats, "program")
+    ascii_posts = _count(stats, "ascii")
+    animated = _count(stats, "animated")
+    random_posts = _count(stats, "random")
+    yanks_given = _count(stats, "yanks_given")
+    friends = _count(stats, "friends")
+    yanks_received = _count(stats, "yanks_received")
+
+    earned = set()
+    if int(user.get("is_owner") or 0) == 1:
+        earned.add("owner")
+    if int(user.get("github_id") or 0) > 0:
+        earned.add("gh")
+    if 0 < user_id <= EARLY_USER_MAX:
+        earned.add("early")
+    if program >= CODER_POSTS:
+        earned.add("coder")
+    if ascii_posts >= ARTIST_POSTS:
+        earned.add("artist")
+    if yanks_given >= YANKER_YANKS:
+        earned.add("yanker")
+    if friends >= SOCIAL_FRIENDS:
+        earned.add("social")
+    if yanks_received >= YANKED_YANKS:
+        earned.add("yanked")
+    if program and ascii_posts and random_posts:
+        earned.add("polymath")
+    if program >= ARCHITECT_POSTS:
+        earned.add("architect")
+    if animated >= ANIMATOR_POSTS:
+        earned.add("animator")
+    if yanks_given >= CURATOR_YANKS:
+        earned.add("curator")
+    if yanks_received >= LEGEND_YANKS:
+        earned.add("legend")
+
+    return [name for name in BADGE_ORDER if name in earned] + parse_extra_badges(
+        user.get("extra_badges")
+    )
+
+
+def badge_progress(
+    user: dict[str, Any] | None, stats: dict[str, Any] | None = None
+) -> dict[str, tuple[int, int, str]]:
+    """``badge -> (current, target, unit)`` for the [ BADGES ] progress modal."""
+    user = user or {}
+    stats = stats or {}
+    try:
+        user_id = int(user.get("id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+
+    kinds = sum(
+        1
+        for key in ("program", "ascii", "random")
+        if _count(stats, key) > 0
+    )
+    progress: dict[str, tuple[int, int, str]] = {
+        "owner": (1 if int(user.get("is_owner") or 0) == 1 else 0, 1, "official account"),
+        "gh": (
+            1 if int(user.get("github_id") or 0) > 0 else 0,
+            1,
+            "github linked",
+        ),
+        "early": (
+            1 if 0 < user_id <= EARLY_USER_MAX else 0,
+            1,
+            f"joined as #{user_id}" if user_id else "registered early",
+        ),
+        "polymath": (kinds, 3, "post types (program, ascii, random)"),
+    }
+    for name, key, target, label in (
+        ("coder", "program", CODER_POSTS, "program posts"),
+        ("artist", "ascii", ARTIST_POSTS, "ascii posts"),
+        ("yanker", "yanks_given", YANKER_YANKS, "yanks given"),
+        ("social", "friends", SOCIAL_FRIENDS, "accepted friends"),
+        ("yanked", "yanks_received", YANKED_YANKS, "yanks received"),
+        ("architect", "program", ARCHITECT_POSTS, "program posts"),
+        ("animator", "animated", ANIMATOR_POSTS, "animated ascii posts"),
+        ("curator", "yanks_given", CURATOR_YANKS, "yanks given"),
+        ("legend", "yanks_received", LEGEND_YANKS, "yanks received"),
+    ):
+        progress[name] = (_count(stats, key), target, label)
+    return progress
+
+
+def build_badge_stats(
+    language_rows: Sequence[dict[str, Any]],
+    given_rows: Sequence[dict[str, Any]],
+    received_rows: Sequence[dict[str, Any]],
+    friend_rows: Sequence[dict[str, Any]],
+) -> dict[int, dict[str, int]]:
+    """Merge the four aggregate queries into one per-user counter map."""
+    stats: dict[int, dict[str, int]] = {}
+
+    def bucket(user_id: Any) -> dict[str, int]:
+        return stats.setdefault(int(user_id or 0), _empty_stats())
+
+    for row in language_rows:
+        entry = bucket(row.get("user_id"))
+        for key in ("program", "ascii", "animated", "random"):
+            entry[key] = _count(row, key)
+    for row in given_rows:
+        bucket(row.get("user_id"))["yanks_given"] = _count(row, "total")
+    for row in received_rows:
+        bucket(row.get("user_id"))["yanks_received"] = _count(row, "total")
+    for row in friend_rows:
+        bucket(row.get("user_id"))["friends"] = _count(row, "total")
+    return stats
+
+
+def decorate_user(
+    user: dict[str, Any], stats: dict[str, dict[str, int]]
+) -> dict[str, Any]:
+    """Attach the derived ``badges`` list and the counters behind it."""
+    row = dict(user)
+    try:
+        user_id = int(row.get("id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+    row_stats = dict(stats.get(user_id) or _empty_stats())
+    row["badge_stats"] = row_stats
+    row["badges"] = compute_badges(row, row_stats)
+    return row
+
+
 def owner_handle() -> str:
-    """The handle holding the [OWNER] role; ``ENAID_OWNER_HANDLE`` overrides it."""
+    """The handle holding the [owner] role; ``ENAID_OWNER_HANDLE`` overrides it."""
     configured = _OWNER_HANDLE or os.environ.get("ENAID_OWNER_HANDLE") or ""
     return configured.strip().lstrip("@").lower() or DEFAULT_OWNER_HANDLE
 
@@ -155,7 +426,7 @@ def github_link_error(row: dict[str, Any], github_id: int) -> str | None:
     """Why an existing handle may not be linked to this github id, if at all.
 
     A github account may re-open its own row, and may take over a row that has
-    no passcode (seeded, or created by github) or the official `[OWNER]` row.
+    no passcode (seeded, or created by github) or the official `[owner]` row.
     A handle somebody else protected with a passcode is never hijacked.
     """
     linked = int(row.get("github_id") or 0)
@@ -391,6 +662,10 @@ class SQLiteBackend:
             )
         if columns and "github_id" not in columns:
             self.conn.execute("ALTER TABLE users ADD COLUMN github_id INTEGER")
+        if columns and "extra_badges" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''"
+            )
         # upgrade feeds written before posts carried a yank count
         post_columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
@@ -463,24 +738,79 @@ class SQLiteBackend:
 
     # ------------------------------------------------------------------ users
 
+    def _badge_stats(self) -> dict[int, dict[str, int]]:
+        """Live counters every user's badge list is derived from."""
+        return build_badge_stats(
+            [dict(row) for row in self.conn.execute(BADGE_LANGUAGE_SQL)],
+            [dict(row) for row in self.conn.execute(BADGE_YANKS_GIVEN_SQL)],
+            [dict(row) for row in self.conn.execute(BADGE_YANKS_RECEIVED_SQL)],
+            [dict(row) for row in self.conn.execute(BADGE_FRIENDS_SQL)],
+        )
+
+    def _decorate(
+        self, users: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Attach lowercase badges to a batch of public user rows."""
+        stats = self._badge_stats()
+        return [decorate_user(user, stats) for user in users]
+
     async def get_user(self, username: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
             (username.strip().lstrip("@"),),
         ).fetchone()
-        return _public_user(row) if row else None
+        if row is None:
+            return None
+        return self._decorate([_public_user(row)])[0]
 
     async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM users WHERE id = ?", (user_id,)
         ).fetchone()
-        return _public_user(row) if row else None
+        if row is None:
+            return None
+        return self._decorate([_public_user(row)])[0]
 
     async def all_users(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM users ORDER BY username COLLATE NOCASE"
         ).fetchall()
-        return [_public_user(row) for row in rows]
+        return self._decorate([_public_user(row) for row in rows])
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str
+    ) -> dict[str, Any]:
+        """[owner]-only: append one custom lowercase badge to a user row."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can grant a badge")
+
+        name = normalize_granted_badge(badge)
+        target = self.conn.execute(
+            "SELECT extra_badges FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+
+        extras = parse_extra_badges(target["extra_badges"])
+        if name not in extras:
+            if len(extras) >= MAX_CUSTOM_BADGES:
+                raise EnaidError(
+                    f"that operator already holds {MAX_CUSTOM_BADGES} custom badges"
+                )
+            extras.append(name)
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET extra_badges = ? WHERE id = ?",
+                    (",".join(extras), int(user_id)),
+                )
+
+        user = await self.get_user_by_id(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return user
 
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
         """Verify an existing handle, or register an unknown one."""
@@ -661,7 +991,14 @@ class SQLiteBackend:
                JOIN users u ON u.id = p.user_id
                ORDER BY p.created_at DESC, p.id DESC"""
         ).fetchall()
-        return [dict(row) for row in rows]
+        authors = {int(user["id"]): user for user in await self.all_users()}
+        posts: list[dict[str, Any]] = []
+        for row in rows:
+            post = dict(row)
+            author = authors.get(int(post["user_id"]), {})
+            post["author_badges"] = list(author.get("badges") or [])
+            posts.append(post)
+        return posts
 
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
@@ -675,7 +1012,7 @@ class SQLiteBackend:
         return int(cursor.lastrowid or 0)
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
-        """Remove a post: its author, or an [OWNER], and nobody else."""
+        """Remove a post: its author, or an [owner], and nobody else."""
         actor = self.conn.execute(
             "SELECT is_owner FROM users WHERE id = ?", (int(user_id),)
         ).fetchone()
@@ -691,7 +1028,7 @@ class SQLiteBackend:
                 )
         if cursor.rowcount == 0:
             raise EnaidError(
-                "that post is gone, or only its author or an [OWNER] can delete it"
+                "that post is gone, or only its author or an [owner] can delete it"
             )
 
     async def yank_post(self, user_id: int, post_id: int) -> int:
@@ -726,14 +1063,14 @@ class SQLiteBackend:
         return int((row["yanks"] if row else 0) or 0)
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
-        """[OWNER] moderation: drop one account and everything it wrote."""
+        """[owner] moderation: drop one account and everything it wrote."""
         actor = self.conn.execute(
             "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
         ).fetchone()
         if actor is None or int(actor["is_owner"] or 0) != 1:
-            raise EnaidError("only an [OWNER] can ban a user")
+            raise EnaidError("only an [owner] can ban a user")
         if int(actor_id) == int(user_id):
-            raise EnaidError("an [OWNER] cannot ban their own account")
+            raise EnaidError("an [owner] cannot ban their own account")
 
         target = self.conn.execute(
             "SELECT is_owner FROM users WHERE id = ?", (int(user_id),)
@@ -741,7 +1078,7 @@ class SQLiteBackend:
         if target is None:
             raise EnaidError("no such user")
         if int(target["is_owner"] or 0) == 1:
-            raise EnaidError("cannot ban the [OWNER] account")
+            raise EnaidError("cannot ban the [owner] account")
 
         with self.conn:
             self.conn.execute(
@@ -797,7 +1134,7 @@ class SQLiteBackend:
             else:
                 peer["tag"] = "[+]"
             peers.append(peer)
-        return peers
+        return self._decorate(peers)
 
     async def friend_action(self, me_id: int, other_id: int) -> str:
         """Send or accept a request. Returns sent/accepted/pending/already/self."""
@@ -873,7 +1210,25 @@ class StateBackend:
         posts: Sequence[dict[str, Any]],
         links: Sequence[dict[str, Any]],
     ) -> None:
-        self._users = {int(user["id"]): _public_user(user) for user in users}
+        self._users = {}
+        for user in users:
+            row = _public_user(user)
+            stats = row.get("badge_stats")
+            if not isinstance(stats, dict):
+                stats = _empty_stats()
+            row["badge_stats"] = {
+                key: _count(stats, key) for key in _empty_stats()
+            }
+            badges = row.get("badges")
+            if not isinstance(badges, list):
+                # an older relay sends no badges: derive the provable ones here
+                badges = compute_badges(row, row["badge_stats"])
+            row["badges"] = [
+                name.strip().lower()
+                for name in badges
+                if isinstance(name, str) and name.strip()
+            ]
+            self._users[int(row["id"])] = row
         ordered = sorted(
             posts,
             key=lambda post: (str(post["created_at"]), int(post["id"])),
@@ -930,6 +1285,7 @@ class StateBackend:
             row["accent_color"] = author.get("accent_color", DEFAULT_ACCENT)
             row["author_owner"] = author.get("is_owner", 0)
             row["author_status"] = author.get("status", "offline")
+            row["author_badges"] = list(author.get("badges") or [])
             rows.append(row)
         return rows
 
@@ -959,6 +1315,11 @@ class StateBackend:
         raise NotImplementedError
 
     async def github_login(self, access_token: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str
+    ) -> dict[str, Any]:
         raise NotImplementedError
 
     async def friend_action(self, me_id: int, other_id: int) -> str:
@@ -1080,6 +1441,7 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN github_id INTEGER",
+            "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
         ):
             try:
@@ -1088,7 +1450,7 @@ class TursoBackend(StateBackend):
                 pass  # duplicate column: the database already has it
 
     async def refresh(self) -> None:
-        users, posts, links = await self._batch(
+        users, posts, links, languages, given, received, friends = await self._batch(
             [
                 ("SELECT * FROM users", ()),
                 (
@@ -1096,9 +1458,20 @@ class TursoBackend(StateBackend):
                     (),
                 ),
                 ("SELECT user_id, friend_id, status FROM friendships", ()),
+                (BADGE_LANGUAGE_SQL, ()),
+                (BADGE_YANKS_GIVEN_SQL, ()),
+                (BADGE_YANKS_RECEIVED_SQL, ()),
+                (BADGE_FRIENDS_SQL, ()),
             ]
         )
-        self._install(users["rows"], posts["rows"], links["rows"])
+        stats = build_badge_stats(
+            languages["rows"],
+            given["rows"],
+            received["rows"],
+            friends["rows"],
+        )
+        decorated = [decorate_user(user, stats) for user in users["rows"]]
+        self._install(decorated, posts["rows"], links["rows"])
 
     # ------------------------------------------------------------------ users
 
@@ -1246,6 +1619,41 @@ class TursoBackend(StateBackend):
             raise EnaidError("could not open that operator")
         return dict(user)
 
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str
+    ) -> dict[str, Any]:
+        """[owner]-only: append one custom lowercase badge to a user row."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can grant a badge")
+
+        name = normalize_granted_badge(badge)
+        target = await self.get_user_by_id(user_id)
+        if target is None:
+            raise EnaidError("no such user")
+
+        extras = parse_extra_badges(target.get("extra_badges"))
+        if name not in extras:
+            if len(extras) >= MAX_CUSTOM_BADGES:
+                raise EnaidError(
+                    f"that operator already holds {MAX_CUSTOM_BADGES} custom badges"
+                )
+            extras.append(name)
+            await self._write(
+                [
+                    (
+                        "UPDATE users SET extra_badges = ? WHERE id = ?",
+                        (",".join(extras), int(user_id)),
+                    )
+                ]
+            )
+            await self.refresh()
+
+        updated = await self.get_user_by_id(int(user_id))
+        if updated is None:
+            raise EnaidError("no such user")
+        return updated
+
     async def update_profile(
         self,
         user_id: int,
@@ -1308,7 +1716,7 @@ class TursoBackend(StateBackend):
         )
         if result[0]["affected"] == 0:
             raise EnaidError(
-                "that post is gone, or only its author or an [OWNER] can delete it"
+                "that post is gone, or only its author or an [owner] can delete it"
             )
         await self.refresh()
 
@@ -1343,17 +1751,17 @@ class TursoBackend(StateBackend):
         return count
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
-        """[OWNER] moderation: drop one account and everything it wrote."""
+        """[owner] moderation: drop one account and everything it wrote."""
         actor = await self.get_user_by_id(actor_id)
         if not is_owner(actor):
-            raise EnaidError("only an [OWNER] can ban a user")
+            raise EnaidError("only an [owner] can ban a user")
         if int(actor_id) == int(user_id):
-            raise EnaidError("an [OWNER] cannot ban their own account")
+            raise EnaidError("an [owner] cannot ban their own account")
         target = await self.get_user_by_id(user_id)
         if target is None:
             raise EnaidError("no such user")
         if is_owner(target):
-            raise EnaidError("cannot ban the [OWNER] account")
+            raise EnaidError("cannot ban the [owner] account")
 
         await self._write(
             [
@@ -1542,7 +1950,7 @@ class RelayBackend(StateBackend):
         await self.refresh()
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
-        """The worker re-checks author-or-[OWNER] against the signed token."""
+        """The worker re-checks author-or-[owner] against the signed token."""
         self._require_self(user_id)
         await self._call("delete_post", post_id=int(post_id))
         await self.refresh()
@@ -1563,6 +1971,22 @@ class RelayBackend(StateBackend):
         self._require_self(actor_id)
         await self._call("ban_user", user_id=int(user_id))
         await self.refresh()
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str
+    ) -> dict[str, Any]:
+        """The worker re-checks is_owner, then awards one custom badge."""
+        self._require_self(actor_id)
+        await self._call(
+            "grant_badge",
+            user_id=int(user_id),
+            badge=normalize_granted_badge(badge),
+        )
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return dict(user)
 
     async def _accept_friend(self, me_id: int, other_id: int) -> None:
         self._require_self(me_id)
@@ -1647,6 +2071,11 @@ class Database:
 
     async def ban_user(self, actor_id: int, user_id: int) -> None:
         await self.backend.ban_user(actor_id, user_id)
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str
+    ) -> dict[str, Any]:
+        return await self.backend.grant_badge(actor_id, user_id, badge)
 
     # friendships
     async def friend_count(self, user_id: int) -> int:
