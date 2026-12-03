@@ -1342,8 +1342,9 @@ const meRow = (fields = {}) => ({
 test("create_reply sanitizes and attaches a comment", async () => {
   const stub = tursoStub((sql) => {
     if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
-    if (sql.startsWith("SELECT id FROM posts")) {
-      return { cols: ["id"], rows: [[intCell(9)]] };
+    if (sql.includes("FROM posts WHERE id = ?")) {
+      // id + author: a reply alerts the post's author
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(2)]] };
     }
     if (sql.startsWith("INSERT INTO post_replies")) return { write: true };
     if (sql.includes("FROM post_replies r JOIN users")) {
@@ -1384,8 +1385,9 @@ test("create_reply sanitizes and attaches a comment", async () => {
 test("create_reply refuses filtered text before writing", async () => {
   const stub = tursoStub((sql) => {
     if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
-    if (sql.startsWith("SELECT id FROM posts")) {
-      return { cols: ["id"], rows: [[intCell(9)]] };
+    if (sql.includes("FROM posts WHERE id = ?")) {
+      // id + author: a reply alerts the post's author
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(2)]] };
     }
     return null;
   });
@@ -1898,8 +1900,9 @@ test("a correct passcode login upgrades a legacy SHA-256 hash", async () => {
 test("reply and DM bodies cannot smuggle 8-bit CSI or C1 controls", async () => {
   const stub = tursoStub((sql) => {
     if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
-    if (sql.startsWith("SELECT id FROM posts")) {
-      return { cols: ["id"], rows: [[intCell(9)]] };
+    if (sql.includes("FROM posts WHERE id = ?")) {
+      // id + author: a reply alerts the post's author
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(2)]] };
     }
     if (sql.startsWith("INSERT INTO post_replies")) return { write: true };
     if (sql.includes("FROM post_replies r JOIN users")) {
@@ -1946,8 +1949,9 @@ test("post, reply and DM writes are rate limited per account", async () => {
     if (sql.startsWith("INSERT INTO posts")) return { write: true };
     if (sql.startsWith("INSERT INTO post_replies")) return { write: true };
     if (sql.startsWith("INSERT INTO direct_messages")) return { write: true };
-    if (sql.startsWith("SELECT id FROM posts")) {
-      return { cols: ["id"], rows: [[intCell(9)]] };
+    if (sql.includes("FROM posts WHERE id = ?")) {
+      // id + author: a reply alerts the post's author
+      return { cols: ["id", "user_id"], rows: [[intCell(9), intCell(2)]] };
     }
     if (sql.includes("FROM post_replies r JOIN users")) {
       return {
@@ -2666,8 +2670,14 @@ test("since_version gets a stamp and only the live unread count", async () => {
     assert.equal(data.dm_conversations, undefined);
 
     const fresh = stub.reads.slice(seen);
-    assert.equal(fresh.length, 2, "just the session row and the unread count");
+    // the session row, the heartbeat, and the two live unread counters --
+    // never the shared feed
+    assert.equal(fresh.length, 4, "session, heartbeat, unread and alert counts");
     assert.ok(fresh.every((entry) => !entry.sql.includes("FROM posts ORDER BY")));
+    assert.ok(
+      fresh.some((entry) => entry.sql.startsWith("UPDATE users SET last_seen_at")),
+    );
+    assert.ok(fresh.some((entry) => entry.sql.includes("FROM notifications")));
     assert.match(response.headers.get("etag"), /^"\d+"$/);
   } finally {
     stub.restore();
