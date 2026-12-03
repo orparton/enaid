@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS users (
     -- bumped on logout, ban and [mod] demotion: a session token carries the
     -- version it was minted with, and an older one no longer authenticates
     token_version INTEGER NOT NULL DEFAULT 0,
+    -- live presence: the unix second of the last heartbeat, and the temporary
+    -- state the operator was in ("", "posting", "in sandbox"). Presence is
+    -- derived from the age of last_seen_at, never stored as an online flag.
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    activity TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
 );
 
@@ -99,6 +104,20 @@ CREATE TABLE IF NOT EXISTS friendships (
     CHECK (user_id != friend_id)
 );
 
+-- One row per alert an operator should see: a reply, a yank, an @mention or
+-- a friend request. Self-actions are never recorded, and every insert prunes
+-- the recipient down to the newest ALERT_LIMIT (50) rows.
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('reply', 'yank', 'mention', 'friend')),
+    post_id INTEGER,
+    snippet TEXT NOT NULL DEFAULT '',
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
     WHERE github_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC);
@@ -109,3 +128,5 @@ CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient
     ON direct_messages (recipient_id, is_read);
 CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
     ON direct_messages (sender_id, id);
+CREATE INDEX IF NOT EXISTS idx_notifications_user
+    ON notifications (user_id, id DESC);

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sqlite3
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from rich.text import Text
@@ -18,6 +21,8 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Input, Static
 
+import modals as modals_module
+import widgets as widgets_module
 from ascii_anim import sanitize_ansi, sanitize_text
 from db import (
     HANDLE_RE,
@@ -42,6 +47,7 @@ from widgets import (
     MUTED,
     ModerationModal,
     filter_posts,
+    presence_text,
     search_posts,
     ConfirmDeleteModal,
     EditProfileModal,
@@ -55,8 +61,8 @@ from widgets import (
     sandbox_language,
     TEXT,
     badges_text,
-    status_tag,
 )
+from modals import AlertsModal
 
 LOGO = r""" ___ _ __   __ _(_) __| |
 / _ \ '_ \ / _` | |/ _` |
@@ -81,6 +87,138 @@ DEEP_IDLE_SYNC_SECONDS = 60
 DEEP_IDLE_AFTER_SECONDS = 300
 
 
+# ---------------------------------------------------------------- themes
+#
+# Five retro CRT/terminal palettes. Every one carries the same five slots, so
+# switching re-points Textual's CSS variables and the Rich colours widgets
+# render with, and a rebuild repaints the whole screen in the new phosphor.
+THEME_ORDER = ("amber", "matrix", "cyber", "dracula", "mono")
+DEFAULT_THEME = "amber"
+THEMES: dict[str, dict[str, str]] = {
+    "amber": {
+        "background": "#0c0c0c",
+        "surface": "#141414",
+        "text": "#d4d4d4",
+        "muted": "#4a4a4a",
+        "accent": "#ffb000",
+        "secondary": "#8a6a2f",
+    },
+    "matrix": {
+        "background": "#000600",
+        "surface": "#04120a",
+        "text": "#b8ffb8",
+        "muted": "#2f7d3a",
+        "accent": "#35ff69",
+        "secondary": "#1f9d4a",
+    },
+    "cyber": {
+        "background": "#05060f",
+        "surface": "#0b1020",
+        "text": "#d7e7ff",
+        "muted": "#3d4a6b",
+        "accent": "#00e5ff",
+        "secondary": "#ff2fd0",
+    },
+    "dracula": {
+        "background": "#1c1b26",
+        "surface": "#282a36",
+        "text": "#f8f8f2",
+        "muted": "#6272a4",
+        "accent": "#bd93f9",
+        "secondary": "#ff79c6",
+    },
+    "mono": {
+        "background": "#000000",
+        "surface": "#101010",
+        "text": "#ffffff",
+        "muted": "#808080",
+        "accent": "#ffffff",
+        "secondary": "#c0c0c0",
+    },
+}
+
+
+def theme_key(name: Any) -> str:
+    """A known theme key, falling back to the amber CRT default."""
+    candidate = str(name or "").strip().lower()
+    return candidate if candidate in THEMES else DEFAULT_THEME
+
+
+def next_theme(name: Any) -> str:
+    """The palette `t` cycles to next, wrapping after mono."""
+    index = THEME_ORDER.index(theme_key(name))
+    return THEME_ORDER[(index + 1) % len(THEME_ORDER)]
+
+
+def build_theme(name: str) -> Theme:
+    """One Textual theme from a palette slot table."""
+    key = theme_key(name)
+    palette = THEMES[key]
+    return Theme(
+        name=f"enaid-{key}",
+        primary=palette["accent"],
+        secondary=palette["secondary"],
+        warning=palette["accent"],
+        error=palette["accent"],
+        success=palette["text"],
+        accent=palette["accent"],
+        foreground=palette["text"],
+        background=palette["background"],
+        surface=palette["surface"],
+        panel=palette["muted"],
+        boost=palette["surface"],
+        dark=True,
+    )
+
+
+# The chosen theme is a local preference, never something the relay sees.
+def config_dir() -> Path:
+    """``$XDG_CONFIG_HOME/enaid`` or ``~/.config/enaid``."""
+    override = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(override) if override else Path.home() / ".config"
+    return base / "enaid"
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def load_theme_preference(path: str | Path | None = None) -> str:
+    """The saved theme key, or the amber default when nothing is readable."""
+    target = Path(path) if path is not None else config_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_THEME
+    if not isinstance(data, dict):
+        return DEFAULT_THEME
+    return theme_key(data.get("theme"))
+
+
+def save_theme_preference(
+    name: Any, path: str | Path | None = None
+) -> str:
+    """Persist the chosen theme, keeping any other keys the file carries."""
+    key = theme_key(name)
+    target = Path(path) if path is not None else config_path()
+    data: dict[str, Any] = {}
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            data = existing
+    except (OSError, ValueError):
+        data = {}
+    data["theme"] = key
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        scratch = target.with_suffix(".tmp")
+        scratch.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        scratch.replace(target)
+    except OSError:
+        pass  # a read-only home must never take the app down
+    return key
+
+
 def sync_delay(idle_for: float) -> float:
     """The sync cadence for a client that has been idle this many seconds."""
     if idle_for >= DEEP_IDLE_AFTER_SECONDS:
@@ -102,6 +240,8 @@ KEYBINDS = [
     ("d", "delete"),
     ("r", "reply"),
     ("i", "inbox"),
+    ("a", "alerts"),
+    ("t", "theme"),
     ("tab", "filter"),
     ("q", "quit"),
 ]
@@ -109,28 +249,41 @@ KEYBINDS = [
 # Only the [owner] and appointed [mod]s can pin or moderate, so these keys
 # appear only there -- inserted just before the tab/quit pair.
 MOD_KEYBINDS = [("p", "pin"), ("x", "mod")]
-MOD_KEYBIND_INDEX = 12
 
 
 def keybar_text(
-    moderator: bool = False, unread: int = 0, runnable: bool = False
+    moderator: bool = False,
+    unread: int = 0,
+    runnable: bool = False,
+    alerts: int = 0,
 ) -> Text:
-    """The footer: every key, plus the unread count and `v` when it applies."""
+    """The footer: every key, plus the live unread counts and `v`."""
+    counts = {"i": unread, "a": alerts}
+    labels = {"i": "inbox", "a": "alerts"}
     entries: list[tuple[str, str]] = [
-        (keys, f"inbox ({unread})" if keys == "i" and unread > 0 else label)
+        (
+            keys,
+            f"{labels[keys]} ({counts[keys]})"
+            if keys in counts and counts[keys] > 0
+            else label,
+        )
         for keys, label in KEYBINDS
     ]
     extra = list(MOD_KEYBINDS) if moderator else []
     if runnable:
         extra.insert(0, ("v", "run"))
     if extra:
-        entries[MOD_KEYBIND_INDEX:MOD_KEYBIND_INDEX] = extra
+        spot = next(
+            (index for index, (keys, _label) in enumerate(entries) if keys == "tab"),
+            len(entries),
+        )
+        entries[spot:spot] = extra
 
     bar = Text()
     for index, (keys, label) in enumerate(entries):
         if index:
             bar.append("  ", style=MUTED)
-        alert = keys == "i" and unread > 0
+        alert = keys in counts and counts[keys] > 0
         bar.append(keys, style=f"bold {AMBER}" if alert else f"bold {TEXT}")
         bar.append(":" + label, style=AMBER if alert else MUTED)
     return bar
@@ -141,6 +294,7 @@ def _fingerprint(
     posts: list[dict[str, Any]],
     peers: list[dict[str, Any]],
     unread: int = 0,
+    alerts: int = 0,
 ) -> tuple[Any, ...]:
     """One comparable value for a whole view of the world.
 
@@ -157,6 +311,7 @@ def _fingerprint(
         me.get("is_mod", 0),
         tuple(me.get("badges") or ()),
         int(unread or 0),
+        int(alerts or 0),
         tuple(
             (
                 post["id"],
@@ -179,6 +334,10 @@ def _fingerprint(
                 peer["tag"],
                 peer.get("is_owner", 0),
                 peer.get("github_id", 0),
+                # presence and activity move every heartbeat, so a peer that
+                # posts or goes idle repaints the directory on the next tick
+                peer.get("last_seen_at", 0),
+                peer.get("activity", ""),
                 tuple(peer.get("badges") or ()),
             )
             for peer in peers
@@ -270,14 +429,12 @@ class LoginScreen(Screen):
             seeds.append(f"\n  [!] {exc}", style=TEXT)
         for user in users:
             accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else TEXT
-            status = sanitize_text(user["status"])
+            custom = sanitize_text(user["status"])
             seeds.append("\n  ")
-            seeds.append(
-                status_tag(status),
-                style=TEXT if status == "online" else MUTED,
-            )
+            seeds.append_text(presence_text(user))
             seeds.append(f" @{sanitize_text(user['username'])}", style=accent)
-            seeds.append(f"  {status}", style=MUTED)
+            if custom:
+                seeds.append(f"  {custom}", style=MUTED)
         self.query_one("#login-seeds", Static).update(seeds)
 
     def _error(self, message: str) -> None:
@@ -369,6 +526,8 @@ class MainScreen(Screen):
         Binding("d", "delete_post", "delete", show=False),
         Binding("r", "reply", "reply", show=False),
         Binding("i", "inbox", "inbox", show=False),
+        Binding("a", "alerts", "alerts", show=False),
+        Binding("t", "theme", "theme", show=False),
         Binding("v", "run_sandbox", "run", show=False),
         Binding("x", "mod", "mod", show=False),
         Binding("p", "pin_post", "pin", show=False),
@@ -405,8 +564,9 @@ class MainScreen(Screen):
         self._search = ""
         # a directory pick pins [ PROFILE ] to that operator until `m`
         self._profile_user_id: int | None = None
-        # unread DMs, shown in the footer and refreshed on every sync tick
+        # unread DMs and alerts, shown in the footer and refreshed every tick
         self._unread = 0
+        self._alerts = 0
         # adaptive polling: full speed while the keyboard is in use, slower
         # once nobody has touched it for a while
         self._sync_timer: Any = None
@@ -488,6 +648,7 @@ class MainScreen(Screen):
                     is_moderator(self.app.operator or {}),
                     self._unread,
                     runnable_post(self.feed.current_post()),
+                    self._alerts,
                 )
             )
         except NoMatches:
@@ -499,10 +660,17 @@ class MainScreen(Screen):
         except EnaidError:
             return 0
 
+    async def _alert_count(self, me_id: int) -> int:
+        try:
+            return max(0, int(await self.app.db.unread_alert_count(int(me_id))))
+        except EnaidError:
+            return 0
+
     def _who_text(self, user: dict[str, Any]) -> Text:
         who = Text()
         who.append(f"@{user['username']}", style=f"bold {TEXT}")
-        who.append("  [ONLINE]", style=TEXT)
+        who.append("  ")
+        who.append_text(presence_text(user))
         who.append_text(badges_text(user, limit=3))
         return who
 
@@ -524,13 +692,18 @@ class MainScreen(Screen):
         me = await db.get_user_by_id(self.app.operator["id"])
         if me is None:
             return
+        # every reload is also this terminal's heartbeat
+        await db.touch_presence(me["id"])
         posts = await db.list_posts()
         peers = await db.list_users(me["id"])
         self._posts = posts
         self._peers = peers
         self._unread = await self._unread_count(me["id"])
+        self._alerts = await self._alert_count(me["id"])
         self.app.set_operator(me)
-        self._fingerprint = _fingerprint(me, posts, peers, self._unread)
+        self._fingerprint = _fingerprint(
+            me, posts, peers, self._unread, self._alerts
+        )
         self.query_one("#who", Static).update(self._who_text(me))
         await self.feed.load(self._visible(posts), select_id=select_id)
         await self._load_peers(peers)
@@ -550,9 +723,12 @@ class MainScreen(Screen):
         me = await db.get_user_by_id(self.app.operator["id"])
         if me is not None:
             self._unread = await self._unread_count(me["id"])
+            self._alerts = await self._alert_count(me["id"])
             peers = await db.list_users(me["id"])
             self._peers = peers
-            self._fingerprint = _fingerprint(me, posts, peers, self._unread)
+            self._fingerprint = _fingerprint(
+                me, posts, peers, self._unread, self._alerts
+            )
         if flash:
             self.flash(flash)
         else:
@@ -565,12 +741,13 @@ class MainScreen(Screen):
             return
         self.app.set_operator(me)
         self._unread = await self._unread_count(me["id"])
+        self._alerts = await self._alert_count(me["id"])
         peers = await db.list_users(me["id"])
         self._peers = peers
         await self._load_peers(peers)
         await self._sync_profile()
         self._fingerprint = _fingerprint(
-            me, await db.list_posts(), peers, self._unread
+            me, await db.list_posts(), peers, self._unread, self._alerts
         )
 
     # --------------------------------------------------------------- live sync
@@ -618,11 +795,13 @@ class MainScreen(Screen):
             me = await db.get_user_by_id(self.app.operator["id"])
             if me is None:
                 return
+            await db.touch_presence(me["id"])
             posts = await db.list_posts()
             peers = await db.list_users(me["id"])
             unread = await self._unread_count(me["id"])
+            alerts = await self._alert_count(me["id"])
 
-            fingerprint = _fingerprint(me, posts, peers, unread)
+            fingerprint = _fingerprint(me, posts, peers, unread, alerts)
             if fingerprint == self._fingerprint:
                 self._sync_error = None
                 return
@@ -634,6 +813,7 @@ class MainScreen(Screen):
             self._posts = posts
             self._peers = peers
             self._unread = unread
+            self._alerts = alerts
             self.app.set_operator(me)
             self.query_one("#who", Static).update(self._who_text(me))
             await self.feed.load(self._visible(posts), select_id=select_id)
@@ -1161,6 +1341,34 @@ class MainScreen(Screen):
         else:
             self._set_keybar()
 
+    # --------------------------------------------------------------- v0.4
+
+    def action_alerts(self) -> None:
+        """`a`: the [ ALERTS ] inbox; opening it marks everything read."""
+        self.app.push_screen(
+            AlertsModal(self.app.operator or {}), self._after_alerts
+        )
+
+    def _after_alerts(self, post_id: int | None) -> None:
+        self._note_activity()
+        self.run_worker(self._reload_after_alerts(post_id), group="alerts")
+
+    async def _reload_after_alerts(self, post_id: int | None) -> None:
+        """Repaint the footer, and jump the feed to the alert's post."""
+        await self._reload_posts()
+        self._fingerprint = None  # the read/unread state just moved
+        if post_id:
+            await self.feed.load(self._visible(self._posts), select_id=int(post_id))
+            await self._sync_profile(self.feed.current_post())
+            self.flash("jumped to alert")
+
+    def action_theme(self) -> None:
+        """`t`: cycle amber -> matrix -> cyber -> dracula -> mono, live."""
+        name = self.app.cycle_theme()
+        self.app.notify(f"theme: {name}", timeout=1.5)
+        self._fingerprint = None
+        self.run_worker(self._reload_all(), group="theme")
+
 
 class EnaidApp(App[None]):
     CSS_PATH = "enaid.tcss"
@@ -1170,6 +1378,7 @@ class EnaidApp(App[None]):
         super().__init__()
         self.startup_error: str | None = None
         self.operator: dict[str, Any] | None = None
+        self._theme_name = DEFAULT_THEME
         try:
             self.db = configure(env_file=env_file)
         except EnaidError as exc:
@@ -1177,25 +1386,39 @@ class EnaidApp(App[None]):
             self.startup_error = str(exc)
             self.db = Database()
 
+    def apply_theme(self, name: Any) -> str:
+        """Switch every colour source to one palette and return its key.
+
+        Textual's CSS variables follow ``self.theme``; the Rich colours the
+        widgets build strings with live as module globals, so both are moved.
+        """
+        global AMBER, BG, MUTED, SURFACE, TEXT
+        key = theme_key(name)
+        palette = THEMES[key]
+        self.theme = f"enaid-{key}"
+        self._theme_name = key
+        widgets_module.apply_palette(palette)
+        for module in (modals_module, sys.modules[__name__]):
+            for attr, slot in (
+                ("AMBER", "accent"),
+                ("BG", "background"),
+                ("SURFACE", "surface"),
+                ("TEXT", "text"),
+                ("MUTED", "muted"),
+            ):
+                setattr(module, attr, palette[slot])
+        return key
+
+    def cycle_theme(self) -> str:
+        """Advance one palette, and remember the choice for next launch."""
+        key = self.apply_theme(next_theme(getattr(self, "_theme_name", DEFAULT_THEME)))
+        save_theme_preference(key)
+        return key
+
     async def on_mount(self) -> None:
-        self.register_theme(
-            Theme(
-                name="enaid",
-                primary=AMBER,
-                secondary=MUTED,
-                warning=AMBER,
-                error=AMBER,
-                success=TEXT,
-                accent=TEXT,
-                foreground=TEXT,
-                background=BG,
-                surface=SURFACE,
-                panel=BG,
-                boost=SURFACE,
-                dark=True,
-            )
-        )
-        self.theme = "enaid"
+        for name in THEME_ORDER:
+            self.register_theme(build_theme(name))
+        self.apply_theme(load_theme_preference())
         try:
             await self.db.connect()
             await self.db.initialize()
