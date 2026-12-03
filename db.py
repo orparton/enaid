@@ -1,0 +1,4131 @@
+"""Persistence for enaid: public relay, direct Turso, or offline SQLite.
+
+Three modes behind one async API:
+
+* **relay**  -- ``ENAID_API_URL`` points at the Cloudflare Worker in ``relay/``.
+  The worker holds the Turso credentials, so the public repo holds none. With
+  nothing configured at all, this is what a fresh clone uses: ``DEFAULT_API_URL``
+  is the public relay, so ``python main.py`` joins the shared network out of
+  the box.
+* **turso**  -- ``TURSO_DB_URL`` + ``TURSO_AUTH_TOKEN`` speak to Turso's HTTP
+  ``/v2/pipeline`` endpoint directly. Pure HTTP: no libsql, no C compiler.
+* **sqlite** -- ``ENAID_OFFLINE=1``: a local ``enaid.db``, exactly as before.
+
+Every method the UI calls is a coroutine. The offline backend finishes without
+awaiting anything, and the networked ones await ``httpx``, so a slow round trip
+never freezes Textual's event loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import os
+import re
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Sequence
+from urllib.parse import urlsplit
+
+try:  # the offline backend works even without httpx installed
+    import httpx
+except ImportError:  # pragma: no cover - exercised only on bare installs
+    httpx = None  # type: ignore[assignment]
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+DB_PATH = PACKAGE_DIR / "enaid.db"
+SCHEMA_PATH = PACKAGE_DIR / "schema.sql"
+
+HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,16}$")
+HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -"
+ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+STATUSES = ("online", "away", "offline")
+PASSCODE_MIN = 6
+PASSCODE_MAX = 128
+# 30,000 rounds keeps PBKDF2 inside the Workers free-tier CPU budget; workerd
+# accepts up to 100,000, so hashes made with a higher count still verify.
+PBKDF2_ITERATIONS = 30_000
+PBKDF2_PREFIX = "pbkdf2_sha256"
+COMMON_PASSCODES = frozenset(
+    {
+        "123456",
+        "1234567",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "111111",
+        "11111111",
+        "000000",
+        "password",
+        "password1",
+        "passw0rd",
+        "qwerty",
+        "qwerty123",
+        "abc123",
+        "letmein",
+        "welcome",
+        "admin",
+        "iloveyou",
+        "monkey",
+        "dragon",
+    }
+)
+WEAK_PASSCODE_ERROR = (
+    "Choose a stronger passcode (cannot match username or common passwords)."
+)
+_PBKDF2_MAX_ITERATIONS = 1_000_000
+FEED_LIMIT = 60
+MAX_REPLY = 500
+MAX_DM = 1000
+REPLY_LIMIT = 2000
+DM_LIMIT = 500
+
+TIME_FORMAT = "%Y-%m-%d %H:%M"
+DEFAULT_ACCENT = "#7bd88f"
+# New operators start with no bio at all; /e is where they write one.
+NEW_OPERATOR_BIO = ""
+
+# The public relay a fresh clone talks to when nothing is configured.
+DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
+# The reserved official handle. Matching it never grants [owner]: the amber
+# badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
+# relay's ENAID_OWNER_BOOTSTRAP. A fresh registration of it is refused.
+DEFAULT_OWNER_HANDLE = "orparton"
+OWNER_BADGE = "[owner]"
+
+# GitHub login runs the standard OAuth device flow, which needs only a public
+# client id (no secret ever ships): the operator types a short code on github
+# and the relay/sidecar verifies the token straight against api.github.com.
+DEFAULT_GITHUB_CLIENT_ID = "Ov23li5FFUm5csIGl72A"
+GITHUB_SCOPE = "read:user"
+GITHUB_DEVICE_URL = "https://github.com/login/device/code"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+GITHUB_USER_URL = "https://api.github.com/user"
+GITHUB_VERIFY_URL = "https://github.com/login/device"
+GITHUB_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+GITHUB_BADGE = "[gh]"
+GITHUB_TOKEN_MAX = 255
+GITHUB_LOCK_ERROR = (
+    "Account is locked to GitHub login. Use [ login with github ]."
+)
+
+# Moderation. Handles an [owner] banned are locked forever; submissions are
+# checked against ENAID_BLOCKED_TERMS, a comma-separated list the operator
+# controls. No word list is stored in this repository: the relay layers the
+# curated BurntRouter/filtered-word-lists tier on top, and talking to the
+# database directly uses the operator's own terms here.
+BANNED_USERNAME_ERROR = "This username has been permanently banned."
+OWNER_DELETE_ERROR = "Owner account cannot be deleted from the client."
+BLOCKED_CONTENT_ERROR = "Submission blocked by content filter."
+CODE_SAFETY_ERROR = "Post rejected by code safety filter."
+NON_PROGRAM_LANGUAGES = frozenset({"ascii", "ascii-art", "random"})
+BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS"
+_LEET_TABLE = str.maketrans(
+    {
+        "@": "a",
+        "4": "a",
+        "3": "e",
+        "1": "i",
+        "!": "i",
+        "0": "o",
+        "$": "s",
+        "5": "s",
+        "7": "t",
+    }
+)
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+# Terminal escapes and control characters never belong in a reply or a DM.
+# Mirrors ascii_anim.sanitize_text: SGR colour is not wanted here either, so
+# every escape sequence goes, leaving plain, single-font text.
+_UNSAFE_BODY = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[P^_X][^\x1b]*(?:\x1b\\)?"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[@-~]"
+    r"|\x1b"
+    # C0, DEL and the C1 range: U+009B is an 8-bit CSI, so it is an escape too
+    r"|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]"
+)
+
+# ------------------------------------------------------------------- badges
+#
+# A badge is earned from live activity, never stored as a flag: the lists in
+# this section are derived whenever a user row leaves the backend. Custom
+# badges an [owner] hands out live in users.extra_badges, comma-separated.
+BADGE_ORDER = (
+    "owner",
+    "mod",
+    "gh",
+    "early",
+    "coder",
+    "artist",
+    "yanker",
+    "social",
+    "yanked",
+    "polymath",
+    "architect",
+    "animator",
+    "curator",
+    "legend",
+)
+
+# Compact rows (feed headers, [ USERS ]) show the first three of these.
+BADGE_PRIORITY = (
+    "owner",
+    "mod",
+    "legend",
+    "gh",
+    "architect",
+    "animator",
+    "polymath",
+    "curator",
+    "yanked",
+    "yanker",
+    "coder",
+    "artist",
+    "social",
+    "early",
+)
+
+EARLY_USER_MAX = 25
+CODER_POSTS = 3
+ARTIST_POSTS = 2
+YANKER_YANKS = 10
+SOCIAL_FRIENDS = 3
+YANKED_YANKS = 5
+ARCHITECT_POSTS = 15
+ANIMATOR_POSTS = 5
+CURATOR_YANKS = 30
+LEGEND_YANKS = 1000
+# an animated ascii post carries one of these markers in its body
+MAX_CUSTOM_BADGES = 8
+CUSTOM_BADGE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+RESERVED_BADGES = frozenset(BADGE_ORDER)
+
+# Aggregate post activity per operator, shared by SQLite and Turso.
+BADGE_LANGUAGE_SQL = """
+    SELECT user_id,
+           SUM(CASE WHEN language IN ('ascii', 'ascii-art') THEN 1 ELSE 0 END) AS ascii,
+           SUM(CASE WHEN language IN ('ascii', 'ascii-art')
+                     AND (code_snippet LIKE '%---FRAME---%'
+                          OR code_snippet LIKE '%window.frames%')
+                    THEN 1 ELSE 0 END) AS animated,
+           SUM(CASE WHEN language = 'random' THEN 1 ELSE 0 END) AS random,
+           SUM(CASE WHEN language NOT IN ('ascii', 'ascii-art', 'random')
+                    THEN 1 ELSE 0 END) AS program
+      FROM posts
+     GROUP BY user_id
+"""
+# Yanks on your own post are refused by every writer, and these counts also
+# ignore any such row written before that guard, so [yanker]/[yanked]/[legend]
+# only ever measure other operators' presses.
+BADGE_YANKS_GIVEN_SQL = """
+    SELECT y.user_id AS user_id, COUNT(*) AS total
+      FROM post_yanks y JOIN posts p ON p.id = y.post_id
+     WHERE y.user_id <> p.user_id
+     GROUP BY y.user_id
+"""
+BADGE_YANKS_RECEIVED_SQL = """
+    SELECT p.user_id AS user_id, COUNT(*) AS total
+      FROM post_yanks y JOIN posts p ON p.id = y.post_id
+     WHERE y.user_id <> p.user_id
+     GROUP BY p.user_id
+"""
+BADGE_FRIENDS_SQL = """
+    SELECT user_id, COUNT(*) AS total
+      FROM friendships
+     WHERE status = 'accepted'
+     GROUP BY user_id
+"""
+
+# Set by configure() so an explicit env mapping works as well as .env.
+_OWNER_HANDLE: str | None = None
+_OWNER_GITHUB_ID: int | None = None
+
+
+class EnaidError(RuntimeError):
+    """Anything the UI can show to the operator."""
+
+
+class AuthError(EnaidError):
+    """The handle exists and the passcode did not match."""
+
+
+# --------------------------------------------------------------------- helpers
+
+
+def _fmt(moment: datetime) -> str:
+    return moment.strftime(TIME_FORMAT)
+
+
+def hash_passcode(
+    passcode: str,
+    salt: str | None = None,
+    iterations: int = PBKDF2_ITERATIONS,
+) -> str:
+    """PBKDF2-HMAC-SHA256 in ``pbkdf2_sha256$<iterations>$<salt>$<digest>``.
+
+    ``relay/worker.js`` derives the same bytes with WebCrypto, so a hash made
+    offline verifies over the relay and vice versa. The iteration count lives
+    in the string, which lets an old hash be verified and then upgraded.
+    """
+    salt = salt or os.urandom(16).hex()
+    iterations = max(1, int(iterations))
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        passcode.encode("utf-8"),
+        bytes.fromhex(salt),
+        iterations,
+    ).hex()
+    return f"{PBKDF2_PREFIX}${iterations}${salt}${digest}"
+
+
+def _legacy_hash_passcode(passcode: str, salt: str) -> str:
+    """The pre-PBKDF2 ``sha256$<salt>$<digest>`` form, for old rows only."""
+    digest = hashlib.sha256((salt + passcode).encode("utf-8")).hexdigest()
+    return f"sha256${salt}${digest}"
+
+
+def verify_passcode(passcode: str, stored: str) -> bool:
+    parts = (stored or "").split("$")
+    if len(parts) == 4 and parts[0] == PBKDF2_PREFIX:
+        try:
+            iterations = int(parts[1])
+            bytes.fromhex(parts[2])
+        except (TypeError, ValueError):
+            return False
+        if not 1 <= iterations <= _PBKDF2_MAX_ITERATIONS:
+            return False
+        candidate = hash_passcode(passcode, parts[2], iterations)
+        return hmac.compare_digest(candidate, stored)
+    if len(parts) == 3 and parts[0] == "sha256" and parts[1]:
+        return hmac.compare_digest(_legacy_hash_passcode(passcode, parts[1]), stored)
+    return False
+
+
+def passcode_needs_rehash(stored: str) -> bool:
+    """Whether a stored hash is legacy or weaker than today's work factor."""
+    parts = (stored or "").split("$")
+    if len(parts) != 4 or parts[0] != PBKDF2_PREFIX:
+        return True
+    try:
+        return int(parts[1]) < PBKDF2_ITERATIONS
+    except (TypeError, ValueError):
+        return True
+
+
+def validate_new_user(username: str, passcode: str) -> None:
+    if not HANDLE_RE.fullmatch(username):
+        raise EnaidError(HANDLE_RULE)
+    if not PASSCODE_MIN <= len(passcode) <= PASSCODE_MAX:
+        raise EnaidError(f"passcode must be {PASSCODE_MIN}-{PASSCODE_MAX} chars")
+
+
+def is_weak_passcode(passcode: str, username: str) -> bool:
+    """Whether a passcode is too common or simply repeats the handle."""
+    candidate = passcode.strip().casefold()
+    return (
+        candidate == username.strip().casefold()
+        or candidate in COMMON_PASSCODES
+    )
+
+
+def validate_passcode_strength(username: str, passcode: str) -> None:
+    """Applied only when an account first gets a passcode."""
+    if is_weak_passcode(passcode, username):
+        raise EnaidError(WEAK_PASSCODE_ERROR)
+
+
+def _public_user(row: Any) -> dict[str, Any]:
+    """A user row as the UI sees it: no password hash, no token generation."""
+    data = dict(row)
+    data.pop("passcode_hash", None)
+    data.pop("token_version", None)
+    return data
+
+
+def _empty_stats() -> dict[str, int]:
+    return {
+        "program": 0,
+        "ascii": 0,
+        "animated": 0,
+        "random": 0,
+        "yanks_given": 0,
+        "friends": 0,
+        "yanks_received": 0,
+    }
+
+
+def _count(stats: dict[str, Any], key: str) -> int:
+    try:
+        return max(0, int(stats.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+# Keys stored in users.extra_badges, lowercased and validated on the way in.
+def parse_extra_badges(raw: Any) -> list[str]:
+    """Split ``extra_badges`` into valid, lowercase, de-duplicated names."""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    names: list[str] = []
+    for piece in raw.split(","):
+        name = piece.strip().lower()
+        if not CUSTOM_BADGE_RE.fullmatch(name):
+            continue
+        if name in RESERVED_BADGES or name in names:
+            continue
+        names.append(name)
+        if len(names) >= MAX_CUSTOM_BADGES:
+            break
+    return names
+
+
+def normalize_granted_badge(badge: Any) -> str:
+    """Validate one custom badge name an [owner] wants to award."""
+    name = str(badge or "").strip().lower()
+    if not CUSTOM_BADGE_RE.fullmatch(name):
+        raise EnaidError("badge must be 1-24 chars: a-z, 0-9, _ or -")
+    if name in RESERVED_BADGES:
+        raise EnaidError("that badge is earned, not granted")
+    return name
+
+
+def early_member_ids(users: Sequence[dict[str, Any]]) -> set[int]:
+    """Ids of the first EARLY_USER_MAX non-owner accounts, by id.
+
+    The official account never takes one of the community's early spots: an
+    [owner] registered first still leaves all 25 for everyone else.
+    """
+    ids: list[int] = []
+    for user in users:
+        try:
+            user_id = int(user.get("id") or 0)
+        except (TypeError, ValueError):
+            user_id = 0
+        if user_id > 0 and int(user.get("is_owner") or 0) != 1:
+            ids.append(user_id)
+    return set(sorted(ids)[:EARLY_USER_MAX])
+
+
+def _early_member(user_id: int, early_ids: set[int] | None) -> bool:
+    """Whether a non-owner id holds one of the first 25 community spots.
+
+    Without the account list, a lone row falls back to the raw id ceiling; the
+    owner exclusion is applied by the callers.
+    """
+    if early_ids is not None:
+        return user_id in early_ids
+    return 0 < user_id <= EARLY_USER_MAX
+
+
+def compute_badges(
+    user: dict[str, Any] | None,
+    stats: dict[str, Any] | None = None,
+    early_ids: set[int] | None = None,
+) -> list[str]:
+    """Every badge one operator has earned, lowercase, built-ins first.
+
+    ``stats`` carries the live counters the backend aggregated for that user;
+    a missing counter reads as zero, so an unenriched row still gets only the
+    identity badges it can prove.
+    """
+    user = user or {}
+    stats = stats or {}
+    try:
+        user_id = int(user.get("id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+
+    program = _count(stats, "program")
+    ascii_posts = _count(stats, "ascii")
+    animated = _count(stats, "animated")
+    random_posts = _count(stats, "random")
+    yanks_given = _count(stats, "yanks_given")
+    friends = _count(stats, "friends")
+    yanks_received = _count(stats, "yanks_received")
+
+    earned = set()
+    owner = int(user.get("is_owner") or 0) == 1
+    if owner:
+        earned.add("owner")
+    if int(user.get("is_mod") or 0) == 1:
+        earned.add("mod")
+    if int(user.get("github_id") or 0) > 0:
+        earned.add("gh")
+    if not owner and _early_member(user_id, early_ids):
+        earned.add("early")
+    if program >= CODER_POSTS:
+        earned.add("coder")
+    if ascii_posts >= ARTIST_POSTS:
+        earned.add("artist")
+    if yanks_given >= YANKER_YANKS:
+        earned.add("yanker")
+    if friends >= SOCIAL_FRIENDS:
+        earned.add("social")
+    if yanks_received >= YANKED_YANKS:
+        earned.add("yanked")
+    if program and ascii_posts and random_posts:
+        earned.add("polymath")
+    if program >= ARCHITECT_POSTS:
+        earned.add("architect")
+    if animated >= ANIMATOR_POSTS:
+        earned.add("animator")
+    if yanks_given >= CURATOR_YANKS:
+        earned.add("curator")
+    if yanks_received >= LEGEND_YANKS:
+        earned.add("legend")
+
+    return [name for name in BADGE_ORDER if name in earned] + parse_extra_badges(
+        user.get("extra_badges")
+    )
+
+
+def badge_progress(
+    user: dict[str, Any] | None, stats: dict[str, Any] | None = None
+) -> dict[str, tuple[int, int, str]]:
+    """``badge -> (current, target, unit)`` for the [ BADGES ] progress modal."""
+    user = user or {}
+    stats = stats or {}
+    try:
+        user_id = int(user.get("id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+
+    kinds = sum(
+        1
+        for key in ("program", "ascii", "random")
+        if _count(stats, key) > 0
+    )
+    progress: dict[str, tuple[int, int, str]] = {
+        "owner": (1 if int(user.get("is_owner") or 0) == 1 else 0, 1, "official account"),
+        "mod": (
+            1 if int(user.get("is_mod") or 0) == 1 else 0,
+            1,
+            "community moderator (appointed by owner)",
+        ),
+        "gh": (
+            1 if int(user.get("github_id") or 0) > 0 else 0,
+            1,
+            "github linked",
+        ),
+        "early": (
+            1
+            if not is_owner(user) and _early_member(user_id, None)
+            else 0,
+            1,
+            "first 25 community users (excludes owner)",
+        ),
+        "polymath": (kinds, 3, "post types (program, ascii, random)"),
+    }
+    for name, key, target, label in (
+        ("coder", "program", CODER_POSTS, "program posts"),
+        ("artist", "ascii", ARTIST_POSTS, "ascii posts"),
+        ("yanker", "yanks_given", YANKER_YANKS, "yanks given"),
+        ("social", "friends", SOCIAL_FRIENDS, "accepted friends"),
+        ("yanked", "yanks_received", YANKED_YANKS, "yanks received"),
+        ("architect", "program", ARCHITECT_POSTS, "program posts"),
+        ("animator", "animated", ANIMATOR_POSTS, "animated ascii posts"),
+        ("curator", "yanks_given", CURATOR_YANKS, "yanks given"),
+        ("legend", "yanks_received", LEGEND_YANKS, "yanks received"),
+    ):
+        progress[name] = (_count(stats, key), target, label)
+    return progress
+
+
+def build_badge_stats(
+    language_rows: Sequence[dict[str, Any]],
+    given_rows: Sequence[dict[str, Any]],
+    received_rows: Sequence[dict[str, Any]],
+    friend_rows: Sequence[dict[str, Any]],
+) -> dict[int, dict[str, int]]:
+    """Merge the four aggregate queries into one per-user counter map."""
+    stats: dict[int, dict[str, int]] = {}
+
+    def bucket(user_id: Any) -> dict[str, int]:
+        return stats.setdefault(int(user_id or 0), _empty_stats())
+
+    for row in language_rows:
+        entry = bucket(row.get("user_id"))
+        for key in ("program", "ascii", "animated", "random"):
+            entry[key] = _count(row, key)
+    for row in given_rows:
+        bucket(row.get("user_id"))["yanks_given"] = _count(row, "total")
+    for row in received_rows:
+        bucket(row.get("user_id"))["yanks_received"] = _count(row, "total")
+    for row in friend_rows:
+        bucket(row.get("user_id"))["friends"] = _count(row, "total")
+    return stats
+
+
+def decorate_user(
+    user: dict[str, Any],
+    stats: dict[str, dict[str, int]],
+    early_ids: set[int] | None = None,
+) -> dict[str, Any]:
+    """Attach the derived ``badges`` list and the counters behind it."""
+    row = dict(user)
+    try:
+        user_id = int(row.get("id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+    row_stats = dict(stats.get(user_id) or _empty_stats())
+    row["badge_stats"] = row_stats
+    row["badges"] = compute_badges(row, row_stats, early_ids)
+    return row
+
+
+def owner_handle() -> str:
+    """The reserved official handle; ``ENAID_OWNER_HANDLE`` overrides it.
+
+    Matching this handle no longer grants [owner]. It only reserves the name: a
+    fresh registration of it is refused, and an existing row keeps whatever
+    ``is_owner`` it already stored.
+    """
+    configured = _OWNER_HANDLE or os.environ.get("ENAID_OWNER_HANDLE") or ""
+    return configured.strip().lstrip("@").lower() or DEFAULT_OWNER_HANDLE
+
+
+def owner_github_id() -> int:
+    """The numeric github id allowed to hold [owner]; 0 when unconfigured."""
+    if _OWNER_GITHUB_ID is not None:
+        return int(_OWNER_GITHUB_ID)
+    try:
+        value = int((os.environ.get("ENAID_OWNER_GITHUB_ID") or "").strip())
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
+
+def is_owner(user: dict[str, Any] | None) -> bool:
+    """True for the official account, which may moderate the shared feed."""
+    return int((user or {}).get("is_owner") or 0) == 1
+
+
+def is_moderator(user: dict[str, Any] | None) -> bool:
+    """True for the [owner] and for any operator the owner appointed as [mod]."""
+    row = user or {}
+    return is_owner(row) or int(row.get("is_mod") or 0) == 1
+
+
+# --------------------------------------------------------------- github auth
+
+
+def github_client_id() -> str:
+    """The public device-flow app id; ``GITHUB_CLIENT_ID`` overrides it."""
+    return (os.environ.get("GITHUB_CLIENT_ID") or "").strip() or DEFAULT_GITHUB_CLIENT_ID
+
+
+def github_handle(login: str) -> str | None:
+    """A verified github login as an enaid handle, or None if unusable.
+
+    Lowercased, stripped of anything outside the handle alphabet, then cut to
+    the 16-character ceiling, so ``Some-Long-GitHub-Name`` still lands on a
+    handle the rest of the app already accepts.
+    """
+    raw = re.sub(r"[^a-z0-9_-]", "", (login or "").strip().lower())[:16]
+    return raw if HANDLE_RE.fullmatch(raw) else None
+
+
+def github_link_error(row: dict[str, Any], github_id: int) -> str | None:
+    """Why an existing handle may not be linked to this github id, if at all.
+
+    A github account may re-open its own row, and may take over a row that has
+    no passcode (seeded, or created by github) or the official `[owner]` row.
+    A handle somebody else protected with a passcode is never hijacked.
+    """
+    linked = int(row.get("github_id") or 0)
+    if linked == int(github_id):
+        return None
+    if linked:
+        return "that handle is already linked to a different github account"
+    if int(row.get("is_owner") or 0) == 1:
+        return None
+    if not str(row.get("passcode_hash") or ""):
+        return None
+    return "that handle is taken; sign in with its passcode"
+
+
+def github_only_locked(row: dict[str, Any] | None) -> bool:
+    """Whether passcode login is closed for this row.
+
+    ``github_only`` is the explicit lock; an [owner] row carrying a github id is
+    locked even when the flag was never set (a row from before it existed).
+    """
+    row = row or {}
+    if int(row.get("github_only") or 0) == 1:
+        return True
+    return int(row.get("is_owner") or 0) == 1 and int(row.get("github_id") or 0) > 0
+
+
+# -------------------------------------------------------- content moderation
+
+
+def normalize_for_filter(value: Any) -> str:
+    """Fold one input down to what a blocked-term match looks at.
+
+    Lowercase, common leetspeak mapped back to letters and separators removed,
+    so ``b@d-w0rd``, ``b4dw0rd`` and ``badword`` all land on the same compact
+    string. Deliberately lossy: a filter wants recall, not spelling.
+    """
+    return _NON_ALNUM.sub("", str(value or "").lower().translate(_LEET_TABLE))
+
+
+def blocked_terms(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    """The operator's blocked terms, from ``ENAID_BLOCKED_TERMS``."""
+    source = os.environ if env is None else env
+    raw = str(source.get(BLOCKED_TERMS_ENV) or "")
+    return tuple(
+        term
+        for term in (normalize_for_filter(piece) for piece in raw.split(","))
+        if term
+    )
+
+
+def has_blocked_content(
+    values: Sequence[Any], env: dict[str, str] | None = None
+) -> bool:
+    """Whether any value carries a blocked term in plain or disguised form."""
+    terms = blocked_terms(env)
+    if not terms:
+        return False
+    for value in values:
+        haystack = normalize_for_filter(value)
+        if haystack and any(term in haystack for term in terms):
+            return True
+    return False
+
+
+def check_blocked(*values: Any, env: dict[str, str] | None = None) -> None:
+    """Raise the clean, retryable error when a submission is filtered."""
+    if has_blocked_content(values, env):
+        raise EnaidError(BLOCKED_CONTENT_ERROR)
+
+
+# Static malware screen for program posts. Deliberately blunt: a code feed has
+# no reason to carry a fork bomb, a shell, or a key-harvesting path. The relay
+# runs the same list, and these local checks keep offline/Turso modes honest.
+_UNSAFE_CODE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # fork bombs: `:(){ :|:& };:` and the same bomb under any name
+        r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&?\s*;?\s*\}\s*;?\s*\1",
+        # a process-spawning call in an unbounded loop
+        r"(?:while\s*\(?\s*(?:true|1)\s*\)?|for\s*\(\s*;\s*;\s*\))"
+        r"[\s\S]{0,200}?(?:fork\s*\(|subprocess\.|Popen|spawn\s*\("
+        r"|CreateProcess|Process\s*\()",
+        # reverse shells and raw socket backdoors
+        r"/dev/(?:tcp|udp)/",
+        r"\b(?:nc|ncat|netcat)\b[^\n;|&]{0,80}\s-e\s",
+        r"\b(?:bash|sh|zsh|ksh)\s+-i\s*>&",
+        r"\bsocat\b[^\n]{0,160}\b(?:exec|system):",
+        # credential and system-file harvesting
+        r"(?:^|[\s'\"`=:(/])\.ssh(?:/|\b)",
+        r"/etc/(?:shadow|sudoers)\b",
+        r"\.wrangler\b",
+        r"\bTURSO_AUTH_TOKEN\b",
+        r"\bENAID_SESSION_SECRET\b",
+        r"\bid_(?:rsa|ed25519)\b",
+        r"\.aws/credentials\b",
+        # base64 decode piped to a shell, or eval/exec of decoded bytes
+        r"\bbase64\s+(?:-d|--decode|-D)\b[^\n|]{0,80}\|\s*(?:sudo\s+)?(?:ba|z|k|da)?sh\b",
+        r"\b(?:exec|eval|system|popen)\s*\(\s*(?:base64\s*\.\s*)?"
+        r"(?:__import__\s*\(\s*['\"]base64['\"]\s*\)\s*\.\s*)?b64decode\s*\(",
+        r"\b(?:exec|eval)\s*\(\s*(?:atob|Buffer\.from\s*\([^)]*,\s*['\"]base64['\"]\s*\))\s*\(",
+        # obvious destructive payloads
+        r"\brm\s+-[A-Za-z]*r[A-Za-z]*f[A-Za-z]*\s+(?:/|~)(?=\s|$|[;&|])",
+        r"\bdd\s+if=/dev/(?:zero|random)\s+of=/dev/(?:sd|nvme|hd|vd)",
+    )
+)
+
+
+def unsafe_program_code(language: str, code: str) -> bool:
+    """Whether a program post carries an obvious attack tool."""
+    if str(language or "").strip().lower() in NON_PROGRAM_LANGUAGES:
+        return False
+    if any(pattern.search(code or "") for pattern in _UNSAFE_CODE_PATTERNS):
+        return True
+    lowered = str(code or "").lower()
+    return (
+        "socket.socket" in lowered
+        and ".connect(" in lowered
+        and any(
+            marker in lowered
+            for marker in (
+                "dup2(",
+                "/bin/sh",
+                "/bin/bash",
+                "subprocess.",
+                "pty.spawn",
+            )
+        )
+    )
+
+
+def check_code_safety(language: str, code: str) -> None:
+    """Raise the clean error for a destructive or obfuscated program."""
+    if unsafe_program_code(language, code):
+        raise EnaidError(CODE_SAFETY_ERROR)
+
+
+def sanitize_body(value: Any) -> str:
+    """Strip terminal escapes and control characters from a reply or DM."""
+    return _UNSAFE_BODY.sub("", str(value or "")).strip()
+
+
+def clean_body(value: Any, limit: int, label: str) -> str:
+    """Sanitize one reply/message body and enforce its length ceiling."""
+    body = sanitize_body(value)
+    if not body:
+        raise EnaidError(f"a {label} is required")
+    if len(body) > limit:
+        raise EnaidError(f"a {label} must be under {limit} chars")
+    return body
+
+
+def build_dm_conversations(
+    messages: Sequence[dict[str, Any]],
+    me_id: int,
+    users: Any,
+) -> list[dict[str, Any]]:
+    """Group flat DM rows into the two-pane inbox's conversation threads."""
+    me = int(me_id)
+    if isinstance(users, dict):
+        lookup = {int(key): value for key, value in users.items()}
+    else:
+        lookup = {int(user.get("id") or 0): user for user in users}
+
+    threads: dict[int, dict[str, Any]] = {}
+    for message in messages:
+        sender = int(message.get("sender_id") or 0)
+        recipient = int(message.get("recipient_id") or 0)
+        if me not in (sender, recipient):
+            continue
+        peer_id = recipient if sender == me else sender
+        thread = threads.setdefault(
+            peer_id,
+            {
+                "peer_id": peer_id,
+                "username": "",
+                "accent_color": DEFAULT_ACCENT,
+                "unread": 0,
+                "messages": [],
+                "last_at": "",
+            },
+        )
+        thread["messages"].append(dict(message))
+        if recipient == me and int(message.get("is_read") or 0) == 0:
+            thread["unread"] += 1
+        thread["last_at"] = str(message.get("created_at") or "")
+
+    for peer_id, thread in threads.items():
+        peer = lookup.get(peer_id) or {}
+        if peer:
+            thread["username"] = str(peer.get("username") or "")
+            thread["accent_color"] = str(
+                peer.get("accent_color") or DEFAULT_ACCENT
+            )
+        thread["messages"].sort(
+            key=lambda message: (
+                str(message.get("created_at") or ""),
+                int(message.get("id") or 0),
+            )
+        )
+
+    return sorted(
+        threads.values(),
+        key=lambda thread: (thread["last_at"], thread["peer_id"]),
+        reverse=True,
+    )
+
+
+def _normalized_handle(username: Any) -> str:
+    """The form a handle is stored and looked up in ``banned_usernames``."""
+    return str(username or "").strip().lstrip("@").lower()
+
+
+def _github_token(access_token: Any) -> str:
+    token = access_token.strip() if isinstance(access_token, str) else ""
+    if not token or len(token) > GITHUB_TOKEN_MAX:
+        raise EnaidError("a github access token is required")
+    return token
+
+
+def _seconds(value: Any, default: int, floor: int, ceiling: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(floor, min(number, ceiling))
+
+
+async def _github_post(url: str, payload: dict[str, str]) -> dict[str, Any]:
+    """One JSON POST to github; tests replace this to stay off the network."""
+    if httpx is None:  # pragma: no cover - only on bare installs
+        raise EnaidError("httpx is required for github login: pip install httpx")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(
+                url, data=payload, headers={"accept": "application/json"}
+            )
+    except Exception as exc:
+        raise EnaidError(f"github unreachable ({type(exc).__name__})") from exc
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise EnaidError("github sent a non-JSON reply") from exc
+    if not isinstance(data, dict):
+        raise EnaidError("github sent an unexpected reply")
+    return data
+
+
+async def _github_sleep(seconds: float) -> None:
+    """One device-flow poll pause; tests patch this to keep the loop instant."""
+    await asyncio.sleep(seconds)
+
+
+async def github_device_start(client_id: str | None = None) -> dict[str, Any]:
+    """Ask github for a device code and the code the operator must type."""
+    data = await _github_post(
+        GITHUB_DEVICE_URL,
+        {"client_id": client_id or github_client_id(), "scope": GITHUB_SCOPE},
+    )
+    user_code = str(data.get("user_code") or "").strip()
+    device_code = str(data.get("device_code") or "").strip()
+    if data.get("error") or not user_code or not device_code:
+        reason = data.get("error_description") or data.get("error") or "no device code"
+        raise EnaidError(f"github login unavailable ({reason})")
+    return {
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": str(data.get("verification_uri") or GITHUB_VERIFY_URL),
+        "expires_in": _seconds(data.get("expires_in"), 900, 60, 900),
+        "interval": _seconds(data.get("interval"), 5, 1, 30),
+    }
+
+
+async def github_device_wait(
+    device_code: str,
+    *,
+    client_id: str | None = None,
+    interval: int = 5,
+    expires_in: int = 900,
+) -> str:
+    """Poll github until the operator approves, then return the access token."""
+    delay = _seconds(interval, 5, 1, 30)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _seconds(expires_in, 900, 60, 900)
+    while True:
+        await _github_sleep(delay)
+        data = await _github_post(
+            GITHUB_TOKEN_URL,
+            {
+                "client_id": client_id or github_client_id(),
+                "device_code": device_code,
+                "grant_type": GITHUB_DEVICE_GRANT,
+            },
+        )
+        token = data.get("access_token")
+        if isinstance(token, str) and token.strip():
+            return token.strip()
+
+        error = str(data.get("error") or "")
+        if error == "authorization_pending":
+            pass  # nobody has typed the code yet
+        elif error == "slow_down":
+            delay = min(30, delay + 5)
+        elif error in ("expired_token", "access_denied"):
+            raise EnaidError("the github code expired; start the login again")
+        elif error:
+            raise EnaidError(f"github login failed ({error})")
+        else:
+            raise EnaidError("github returned no access token")
+
+        if loop.time() >= deadline:
+            raise EnaidError("the github code expired; start the login again")
+
+
+async def github_profile(access_token: str) -> tuple[int, str]:
+    """Verify a token against api.github.com; returns (github id, handle)."""
+    token = _github_token(access_token)
+    if httpx is None:  # pragma: no cover - only on bare installs
+        raise EnaidError("httpx is required for github login: pip install httpx")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(
+                GITHUB_USER_URL,
+                headers={
+                    "authorization": f"Bearer {token}",
+                    "accept": "application/vnd.github+json",
+                    "user-agent": "enaid",
+                },
+            )
+    except Exception as exc:
+        raise EnaidError(f"github unreachable ({type(exc).__name__})") from exc
+
+    if getattr(response, "status_code", 200) != 200:
+        raise EnaidError("github rejected that token; sign in with github again")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise EnaidError("github sent a non-JSON reply") from exc
+    if not isinstance(data, dict):
+        raise EnaidError("github sent an unexpected reply")
+
+    try:
+        github_id = int(data.get("id"))
+    except (TypeError, ValueError):
+        raise EnaidError("github sent no account id") from None
+    handle = github_handle(str(data.get("login") or ""))
+    if handle is None:
+        raise EnaidError("that github account name cannot be an enaid handle")
+    return github_id, handle
+
+
+def schema_statements() -> list[str]:
+    """schema.sql split into statements Turso's pipeline can run one by one."""
+    if not SCHEMA_PATH.exists():
+        raise EnaidError(f"schema.sql is missing from {PACKAGE_DIR}")
+    text = "\n".join(
+        line for line in SCHEMA_PATH.read_text(encoding="utf-8").splitlines()
+        if not line.strip().startswith("--")
+    )
+    return [chunk.strip() for chunk in text.split(";") if chunk.strip()]
+
+
+def tag_peers(
+    users: Sequence[dict[str, Any]],
+    links: dict[tuple[int, int], str],
+    me_id: int,
+) -> list[dict[str, Any]]:
+    """Every other operator, ordered online-first, tagged [+] [~] [=]."""
+    peers: list[dict[str, Any]] = []
+    for user in users:
+        if int(user["id"]) == me_id:
+            continue
+        peer = dict(user)
+        outgoing = links.get((me_id, int(peer["id"])))
+        incoming = links.get((int(peer["id"]), me_id))
+        if "accepted" in (outgoing, incoming):
+            peer["tag"] = "[=]"
+        elif "pending" in (outgoing, incoming):
+            peer["tag"] = "[~]"
+        else:
+            peer["tag"] = "[+]"
+        peers.append(peer)
+    peers.sort(key=lambda p: (p["status"] != "online", p["username"].lower()))
+    return peers
+
+
+# ----------------------------------------------------------------- sqlite mode
+
+
+class SQLiteBackend:
+    """Offline mode: one connection against ``enaid.db``."""
+
+    mode = "offline"
+    label = "offline sqlite"
+
+    def __init__(self, path: str | Path = DB_PATH) -> None:
+        self.path = Path(path)
+        self._conn: sqlite3.Connection | None = None
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("database is not connected")
+        return self._conn
+
+    async def connect(self) -> None:
+        if self._conn is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._restrict_file_permissions()
+
+    def _restrict_file_permissions(self) -> None:
+        """Keep the local feed, DMs and hashes readable only by this user.
+
+        SQLite creates the database with the process umask, which is commonly
+        world-readable (0644). A shared machine must not let another local
+        account open enaid.db and read private messages.
+        """
+        if os.name != "posix":
+            return
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            candidate = Path(f"{self.path}{suffix}")
+            try:
+                if candidate.exists():
+                    os.chmod(candidate, 0o600)
+            except OSError:
+                pass  # best effort: a filesystem may not support modes
+
+    async def initialize(self) -> None:
+        await self.connect()
+        # Columns added after the first release. The ALTERs run before the
+        # schema so an index over a new column also works on an old file.
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(users)")
+        }
+        if columns and "passcode_hash" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''"
+            )
+        if columns and "created_at" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
+            )
+        if columns and "is_owner" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0"
+            )
+        if columns and "is_mod" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN is_mod INTEGER DEFAULT 0"
+            )
+        if columns and "github_id" not in columns:
+            self.conn.execute("ALTER TABLE users ADD COLUMN github_id INTEGER")
+        if columns and "github_login" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''"
+            )
+        if columns and "github_only" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0"
+            )
+        if columns and "extra_badges" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''"
+            )
+        if columns and "token_version" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+            )
+        # upgrade feeds written before posts carried a yank count
+        post_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
+        }
+        if post_columns and "yanks" not in post_columns:
+            self.conn.execute(
+                "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0"
+            )
+        if post_columns and "is_pinned" not in post_columns:
+            self.conn.execute(
+                "ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0"
+            )
+        for statement in schema_statements():
+            self.conn.execute(statement)
+        banned_columns = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(banned_usernames)")
+        }
+        if banned_columns and "banned_by" not in banned_columns:
+            self.conn.execute(
+                "ALTER TABLE banned_usernames"
+                " ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'"
+            )
+        count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if count == 0:
+            self._seed()
+        self.conn.commit()
+
+    async def refresh(self) -> None:
+        """Local file: nothing to poll."""
+        return None
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    # ---------------------------------------------------------------- seeding
+
+    def _seed(self) -> None:
+        ids: dict[str, int] = {}
+        for user in SEED_USERS:
+            cursor = self.conn.execute(
+                """INSERT INTO users (username, bio, ascii_avatar, accent_color, status)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    user["username"],
+                    user["bio"],
+                    user["ascii_avatar"],
+                    user["accent_color"],
+                    user["status"],
+                ),
+            )
+            ids[user["username"]] = int(cursor.lastrowid)
+
+        now = datetime.now().replace(second=0, microsecond=0)
+        for post in SEED_POSTS:
+            self.conn.execute(
+                """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    ids[post["author"]],
+                    post["caption"],
+                    post["code_snippet"],
+                    post["language"],
+                    _fmt(now - timedelta(minutes=post["minutes_ago"])),
+                ),
+            )
+
+        # hexwitch and crt_kid are already friends (stored in both directions).
+        self.conn.executemany(
+            "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'accepted')",
+            [
+                (ids["hexwitch"], ids["crt_kid"]),
+                (ids["crt_kid"], ids["hexwitch"]),
+            ],
+        )
+        # tty_wizard has an incoming request waiting for hexwitch.
+        self.conn.execute(
+            "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'pending')",
+            (ids["tty_wizard"], ids["hexwitch"]),
+        )
+
+    # ------------------------------------------------------------------ users
+
+    def _badge_stats(self) -> dict[int, dict[str, int]]:
+        """Live counters every user's badge list is derived from."""
+        return build_badge_stats(
+            [dict(row) for row in self.conn.execute(BADGE_LANGUAGE_SQL)],
+            [dict(row) for row in self.conn.execute(BADGE_YANKS_GIVEN_SQL)],
+            [dict(row) for row in self.conn.execute(BADGE_YANKS_RECEIVED_SQL)],
+            [dict(row) for row in self.conn.execute(BADGE_FRIENDS_SQL)],
+        )
+
+    def _early_ids(self) -> set[int]:
+        """The community's first 25 spots, read from the table itself.
+
+        Asked separately so a single-row lookup still knows the real ranking,
+        not just the ids in the batch it is decorating.
+        """
+        rows = self.conn.execute(
+            "SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ?",
+            (EARLY_USER_MAX,),
+        ).fetchall()
+        return {int(row["id"]) for row in rows}
+
+    def _decorate(
+        self, users: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Attach lowercase badges to a batch of public user rows."""
+        stats = self._badge_stats()
+        return [
+            decorate_user(user, stats, early_ids=self._early_ids())
+            for user in users
+        ]
+
+    async def get_user(self, username: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+            (username.strip().lstrip("@"),),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._decorate([_public_user(row)])[0]
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return self._decorate([_public_user(row)])[0]
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM users ORDER BY username COLLATE NOCASE"
+        ).fetchall()
+        return self._decorate([_public_user(row) for row in rows])
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
+    ) -> dict[str, Any]:
+        """[owner]-only: grant or remove one custom lowercase badge."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can grant a badge")
+
+        name = normalize_granted_badge(badge)
+        target = self.conn.execute(
+            "SELECT extra_badges FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+
+        extras = parse_extra_badges(target["extra_badges"])
+        if remove:
+            if name not in extras:
+                raise EnaidError("that operator does not hold that badge")
+            extras = [item for item in extras if item != name]
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET extra_badges = ? WHERE id = ?",
+                    (",".join(extras), int(user_id)),
+                )
+        elif name not in extras:
+            if len(extras) >= MAX_CUSTOM_BADGES:
+                raise EnaidError(
+                    f"that operator already holds {MAX_CUSTOM_BADGES} custom badges"
+                )
+            extras.append(name)
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET extra_badges = ? WHERE id = ?",
+                    (",".join(extras), int(user_id)),
+                )
+
+        user = await self.get_user_by_id(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return user
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        """[owner]-only: appoint or dismiss one [mod]."""
+        actor = self.conn.execute(
+            "SELECT is_owner FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or int(actor["is_owner"] or 0) != 1:
+            raise EnaidError("only an [owner] can change moderator status")
+
+        target = self.conn.execute(
+            "SELECT username, is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError("the [owner] account cannot be a moderator")
+
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET is_mod = ? WHERE id = ?",
+                (1 if is_mod else 0, int(user_id)),
+            )
+        user = await self.get_user_by_id(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return user
+
+    def _username_banned(self, username: str) -> bool:
+        """Whether an [owner] ever banned this handle for good."""
+        row = self.conn.execute(
+            "SELECT 1 FROM banned_usernames WHERE username = ?",
+            (_normalized_handle(username),),
+        ).fetchone()
+        return row is not None
+
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        """Verify an existing handle, or register an unknown one."""
+        username = username.strip().lstrip("@")
+        # a banned handle is refused before shape checks, so casing never slips
+        if self._username_banned(username):
+            raise EnaidError(BANNED_USERNAME_ERROR)
+        validate_new_user(username, passcode)
+        check_blocked(username)
+
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)
+        ).fetchone()
+
+        if row is not None and github_only_locked(dict(row)):
+            raise EnaidError(GITHUB_LOCK_ERROR)
+
+        if row is None:
+            # the official handle is claimed through github (with
+            # ENAID_OWNER_GITHUB_ID) or create_user, never by first registration
+            if owner_handle() == username.casefold():
+                raise EnaidError("that handle is reserved for the official account")
+            validate_passcode_strength(username, passcode)
+            with self.conn:
+                self.conn.execute(
+                    """INSERT INTO users
+                         (username, passcode_hash, bio, ascii_avatar, accent_color,
+                          status)
+                       VALUES (?, ?, ?, ?, ?, 'online')""",
+                    (
+                        username,
+                        hash_passcode(passcode),
+                        NEW_OPERATOR_BIO,
+                        DEFAULT_AVATAR,
+                        DEFAULT_ACCENT,
+                    ),
+                )
+        elif not row["passcode_hash"]:
+            # a seeded handle with no passcode may be claimed once -- except the
+            # reserved official handle, which must already carry is_owner
+            if owner_handle() == username.casefold() and not is_owner(dict(row)):
+                raise EnaidError("that handle is reserved for the official account")
+            validate_passcode_strength(username, passcode)
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                    (hash_passcode(passcode), row["id"]),
+                )
+        elif not verify_passcode(passcode, row["passcode_hash"]):
+            raise AuthError("passcode rejected for that handle")
+        elif passcode_needs_rehash(row["passcode_hash"]):
+            # transparently upgrade a legacy SHA-256 hash on a correct login
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                    (hash_passcode(passcode), row["id"]),
+                )
+
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET status = 'online' WHERE username = ? COLLATE NOCASE",
+                (username,),
+            )
+        # matching the official handle never grants is_owner: the role is only
+        # kept by a row that already stored it, or granted by github id/bootstrap
+        user = await self.get_user(username)
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return user
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        """Open (or create) the operator a verified github account belongs to."""
+        github_id, handle = await github_profile(access_token)
+        if self._username_banned(handle):
+            raise EnaidError(BANNED_USERNAME_ERROR)
+        check_blocked(handle)
+
+        row = self.conn.execute(
+            "SELECT * FROM users WHERE github_id = ?", (github_id,)
+        ).fetchone()
+        if row is None:
+            row = self.conn.execute(
+                "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (handle,)
+            ).fetchone()
+            if row is not None:
+                # the reserved handle belongs to the configured github account;
+                # a random github user must not be able to claim it
+                if handle == owner_handle() and github_id != owner_github_id():
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
+                problem = github_link_error(dict(row), github_id)
+                if problem:
+                    raise EnaidError(problem)
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE users SET github_id = ? WHERE id = ?",
+                        (github_id, row["id"]),
+                    )
+            else:
+                official = 1 if github_id == owner_github_id() else 0
+                if handle == owner_handle() and not official:
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
+                with self.conn:
+                    self.conn.execute(
+                        """INSERT INTO users
+                             (username, passcode_hash, bio, ascii_avatar,
+                              accent_color, status, is_owner, github_id,
+                              github_login)
+                           VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)""",
+                        (
+                            handle,
+                            # a github account is never claimable by passcode
+                            hash_passcode(os.urandom(24).hex()),
+                            NEW_OPERATOR_BIO,
+                            DEFAULT_AVATAR,
+                            DEFAULT_ACCENT,
+                            official,
+                            github_id,
+                            handle,
+                        ),
+                    )
+                row = self.conn.execute(
+                    "SELECT * FROM users WHERE github_id = ?", (github_id,)
+                ).fetchone()
+
+        if row is None:
+            raise EnaidError("could not open that operator")
+
+        user_id = int(row["id"])
+        owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
+        official = is_owner(dict(row)) or owner_matches
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET status = 'online' WHERE id = ?", (user_id,)
+            )
+            if owner_matches and not is_owner(dict(row)):
+                self.conn.execute(
+                    "UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,)
+                )
+            if official:
+                self.conn.execute(
+                    "UPDATE users SET github_only = 1 WHERE id = ?", (user_id,)
+                )
+
+        user = await self.get_user_by_id(user_id)
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return user
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        """Attach a verified github account to an existing passcode account.
+
+        The handle, posts, yanks and [owner] flag are untouched: only
+        ``github_id``/``github_login`` change, which is what awards [gh].
+        """
+        github_id, handle = await github_profile(access_token)
+
+        taken = self.conn.execute(
+            "SELECT id FROM users WHERE github_id = ?", (github_id,)
+        ).fetchone()
+        if taken is not None and int(taken["id"]) != int(user_id):
+            raise EnaidError("GitHub account already linked to another user")
+
+        target = self.conn.execute(
+            "SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+
+        # the official account auto-locks; everyone else keeps their choice
+        official = 1 if int(target["is_owner"] or 0) == 1 else 0
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users SET github_id = ?, github_login = ?,
+                          github_only = CASE WHEN ? = 1 THEN 1 ELSE github_only END
+                   WHERE id = ?""",
+                (github_id, handle, official, int(user_id)),
+            )
+        user = await self.get_user_by_id(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return user
+
+    async def create_user(
+        self,
+        username: str,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str = "online",
+        passcode: str | None = None,
+    ) -> dict[str, Any]:
+        handle = username.strip().lstrip("@")
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO users
+                     (username, passcode_hash, bio, ascii_avatar, accent_color,
+                      status, is_owner)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    handle,
+                    hash_passcode(passcode) if passcode else "",
+                    bio,
+                    ascii_avatar,
+                    accent_color,
+                    status,
+                    1 if owner_handle() == handle.casefold() else 0,
+                ),
+            )
+        user = await self.get_user(username)
+        if user is None:
+            raise EnaidError("user insert failed")
+        return user
+
+    async def update_profile(
+        self,
+        user_id: int,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str,
+        github_only: int | None = None,
+    ) -> None:
+        check_blocked(bio, status)
+        accent_color = sanitize_body(accent_color).strip().lower()
+        if not ACCENT_RE.fullmatch(accent_color):
+            raise EnaidError("accent must be a hex color like #7bd88f")
+        if github_only is not None and int(github_only):
+            target = self.conn.execute(
+                "SELECT github_id FROM users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if target is None:
+                raise EnaidError("no such user")
+            if int(target["github_id"] or 0) <= 0:
+                raise EnaidError(
+                    "link a github account before locking passcode login"
+                )
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users
+                   SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?,
+                       github_only = COALESCE(?, github_only)
+                   WHERE id = ?""",
+                (
+                    bio,
+                    ascii_avatar,
+                    accent_color,
+                    status,
+                    None if github_only is None else int(bool(github_only)),
+                    user_id,
+                ),
+            )
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET status = ? WHERE id = ?", (status, user_id)
+            )
+
+    async def delete_account(self, user_id: int) -> None:
+        """Self-serve deletion: one account and everything it left behind.
+
+        The [owner] row is never deleted through this door, and the handle is
+        deliberately left out of ``banned_usernames``: a deleted operator may
+        register again later.
+        """
+        target = self.conn.execute(
+            "SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError(OWNER_DELETE_ERROR)
+
+        with self.conn:
+            self.conn.execute(
+                """DELETE FROM post_yanks
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                """DELETE FROM post_replies
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                "DELETE FROM direct_messages WHERE sender_id = ? OR recipient_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                "DELETE FROM posts WHERE user_id = ?", (int(user_id),)
+            )
+            self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
+
+    # ------------------------------------------------------------------ posts
+
+    def _replies_by_post(self) -> dict[int, list[dict[str, Any]]]:
+        """Every reply in the feed snapshot, grouped by post, oldest first."""
+        rows = self.conn.execute(
+            """SELECT r.*, u.username, u.accent_color, u.is_owner AS author_owner
+               FROM post_replies r
+               JOIN users u ON u.id = r.user_id
+               ORDER BY r.created_at ASC, r.id ASC
+               LIMIT ?""",
+            (REPLY_LIMIT,),
+        ).fetchall()
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            grouped.setdefault(int(row["post_id"]), []).append(dict(row))
+        return grouped
+
+    async def list_posts(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT p.*, u.username, u.accent_color, u.is_owner AS author_owner,
+                      u.status AS author_status,
+                      (SELECT COUNT(*) FROM post_replies r
+                        WHERE r.post_id = p.id) AS reply_count
+               FROM posts p
+               JOIN users u ON u.id = p.user_id
+               ORDER BY p.created_at DESC, p.id DESC"""
+        ).fetchall()
+        authors = {int(user["id"]): user for user in await self.all_users()}
+        replies = self._replies_by_post()
+        posts: list[dict[str, Any]] = []
+        for row in rows:
+            post = dict(row)
+            author = authors.get(int(post["user_id"]), {})
+            post["author_badges"] = list(author.get("badges") or [])
+            post["replies"] = replies.get(int(post["id"]), [])
+            post["reply_count"] = max(
+                len(post["replies"]), int(post.get("reply_count") or 0)
+            )
+            posts.append(post)
+        return posts
+
+    async def list_replies(self, post_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT r.*, u.username, u.accent_color, u.is_owner AS author_owner
+               FROM post_replies r
+               JOIN users u ON u.id = r.user_id
+               WHERE r.post_id = ?
+               ORDER BY r.created_at ASC, r.id ASC
+               LIMIT ?""",
+            (int(post_id), REPLY_LIMIT),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        """Add one comment to a post after sanitizing and filtering it."""
+        body = clean_body(body, MAX_REPLY, "reply")
+        check_blocked(body)
+        found = self.conn.execute(
+            "SELECT id FROM posts WHERE id = ?", (int(post_id),)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO post_replies (post_id, user_id, body, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (int(post_id), int(user_id), body, _fmt(datetime.now())),
+            )
+        reply_id = int(cursor.lastrowid or 0)
+        for reply in await self.list_replies(int(post_id)):
+            if int(reply["id"]) == reply_id:
+                return reply
+        raise EnaidError("could not save that reply")
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        """Remove a reply: its author, a [mod] or an [owner]."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        moderator_flag = (
+            1 if actor is not None and is_moderator(dict(actor)) else 0
+        )
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM post_replies WHERE id = ? AND (user_id = ? OR ? = 1)",
+                (int(reply_id), int(actor_id), moderator_flag),
+            )
+        if cursor.rowcount == 0:
+            raise EnaidError(
+                "that reply is gone, or only its author or a moderator can delete it"
+            )
+
+    # -------------------------------------------------------- direct messages
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        """Send one private message after sanitizing and filtering it."""
+        body = clean_body(body, MAX_DM, "message")
+        check_blocked(body)
+        if int(sender_id) == int(recipient_id):
+            raise EnaidError("you cannot message yourself")
+        target = self.conn.execute(
+            "SELECT id FROM users WHERE id = ?", (int(recipient_id),)
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such operator")
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO direct_messages
+                     (sender_id, recipient_id, body, is_read, created_at)
+                   VALUES (?, ?, ?, 0, ?)""",
+                (int(sender_id), int(recipient_id), body, _fmt(datetime.now())),
+            )
+        return int(cursor.lastrowid or 0)
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        """Mark every message addressed to this operator as read."""
+        with self.conn:
+            cursor = self.conn.execute(
+                """UPDATE direct_messages SET is_read = 1
+                   WHERE recipient_id = ? AND is_read = 0""",
+                (int(user_id),),
+            )
+        return max(0, int(cursor.rowcount or 0))
+
+    def _dm_messages(self, user_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT * FROM direct_messages
+               WHERE sender_id = ? OR recipient_id = ?
+               ORDER BY created_at ASC, id ASC
+               LIMIT ?""",
+            (int(user_id), int(user_id), DM_LIMIT),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    async def dm_conversations(
+        self, user_id: int
+    ) -> list[dict[str, Any]]:
+        users = await self.all_users()
+        return build_dm_conversations(
+            self._dm_messages(int(user_id)), int(user_id), users
+        )
+
+    async def unread_dm_count(self, user_id: int) -> int:
+        row = self.conn.execute(
+            """SELECT COUNT(*) FROM direct_messages
+               WHERE recipient_id = ? AND is_read = 0""",
+            (int(user_id),),
+        ).fetchone()
+        return int(row[0] if row else 0)
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        check_blocked(caption, code_snippet)
+        check_code_safety(language, code_snippet)
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (user_id, caption, code_snippet, language, _fmt(datetime.now())),
+            )
+        return int(cursor.lastrowid or 0)
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        """Remove a post: its author, a [mod] or an [owner]."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        moderator_flag = (
+            1 if actor is not None and is_moderator(dict(actor)) else 0
+        )
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
+                (int(post_id), int(user_id), moderator_flag),
+            )
+            if cursor.rowcount:
+                self.conn.execute(
+                    "DELETE FROM post_yanks WHERE post_id = ?", (int(post_id),)
+                )
+        if cursor.rowcount == 0:
+            raise EnaidError(
+                "that post is gone, or only its author or a moderator can delete it"
+            )
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        """[owner]/[mod]: toggle one post as the feed's single pinned post.
+
+        Pinning always clears the previous pin first, so at most one post is
+        ever pinned; pressing again on the pinned post unpins it.
+        """
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can pin a post")
+
+        post_id = int(post_id)
+        found = self.conn.execute(
+            "SELECT is_pinned FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+
+        pinned = 0 if int(found["is_pinned"] or 0) == 1 else 1
+        with self.conn:
+            if pinned:
+                self.conn.execute("UPDATE posts SET is_pinned = 0 WHERE is_pinned = 1")
+                self.conn.execute(
+                    "UPDATE posts SET is_pinned = 1 WHERE id = ?", (post_id,)
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE posts SET is_pinned = 0 WHERE id = ?", (post_id,)
+                )
+        return bool(pinned)
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        """Count one yank per operator, then return the post's total.
+
+        ``post_yanks`` is the source of truth: the insert is deduped, and the
+        count is recomputed from it, so pressing ``y`` twice copies twice but
+        only ever counts once.
+        """
+        post_id = int(post_id)
+        found = self.conn.execute(
+            "SELECT id, user_id FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+        if int(found["user_id"]) == int(user_id):
+            raise EnaidError("you cannot yank your own post")
+
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)
+                   ON CONFLICT(user_id, post_id) DO NOTHING""",
+                (int(user_id), post_id),
+            )
+            self.conn.execute(
+                """UPDATE posts
+                   SET yanks = (SELECT COUNT(*) FROM post_yanks y
+                                 WHERE y.post_id = posts.id
+                                   AND y.user_id <> posts.user_id)
+                   WHERE id = ?""",
+                (post_id,),
+            )
+        row = self.conn.execute(
+            "SELECT yanks FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        return int((row["yanks"] if row else 0) or 0)
+
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        """[owner]/[mod] moderation: drop one account and everything it wrote."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can ban a user")
+        if int(actor_id) == int(user_id):
+            raise EnaidError("you cannot ban your own account")
+
+        target = self.conn.execute(
+            "SELECT username, is_owner, is_mod FROM users WHERE id = ?",
+            (int(user_id),),
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError("cannot ban the [owner] account")
+        if not is_owner(dict(actor)) and int(target["is_mod"] or 0) == 1:
+            raise EnaidError("a [mod] cannot ban another [mod]")
+
+        with self.conn:
+            # the handle outlives the row: record it, and who issued the ban,
+            # before the account goes
+            self.conn.execute(
+                """INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
+                   ON CONFLICT(username) DO NOTHING""",
+                (
+                    _normalized_handle(target["username"]),
+                    "owner" if is_owner(dict(actor)) else "mod",
+                ),
+            )
+            self.conn.execute(
+                """DELETE FROM post_yanks
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                """DELETE FROM post_replies
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                """DELETE FROM direct_messages
+                   WHERE sender_id = ? OR recipient_id = ?""",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute("DELETE FROM posts WHERE user_id = ?", (int(user_id),))
+            self.conn.execute(
+                "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        """[owner]/[mod]: lift a permanent handle ban."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can unban a username")
+
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        entry = self.conn.execute(
+            "SELECT banned_by FROM banned_usernames WHERE username = ?", (handle,)
+        ).fetchone()
+        if entry is None:
+            raise EnaidError("that handle is not banned")
+        # a legacy row has no provenance and is treated as an owner ban
+        if str(entry["banned_by"] or "owner") == "owner" and not is_owner(dict(actor)):
+            raise EnaidError("only an [owner] can lift an owner ban")
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM banned_usernames WHERE username = ?", (handle,)
+            )
+        return handle
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        """[owner]/[mod]: every permanently locked handle, sorted."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can list banned usernames")
+        rows = self.conn.execute(
+            "SELECT username FROM banned_usernames ORDER BY username"
+        ).fetchall()
+        return [str(row["username"]) for row in rows]
+
+    # ------------------------------------------------------------- friendships
+
+    def _link(self, user_id: int, friend_id: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT status FROM friendships WHERE user_id = ? AND friend_id = ?",
+            (user_id, friend_id),
+        ).fetchone()
+        return str(row["status"]) if row else None
+
+    async def friend_count(self, user_id: int) -> int:
+        row = self.conn.execute(
+            """SELECT COUNT(*) FROM friendships
+               WHERE user_id = ? AND status = 'accepted'""",
+            (user_id,),
+        ).fetchone()
+        return int(row[0])
+
+    async def list_users(self, me_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT u.*,
+                      (SELECT f.status FROM friendships f
+                        WHERE f.user_id = :me AND f.friend_id = u.id) AS outgoing,
+                      (SELECT f.status FROM friendships f
+                        WHERE f.user_id = u.id AND f.friend_id = :me) AS incoming
+               FROM users u
+               WHERE u.id != :me
+               ORDER BY (u.status = 'online') DESC, u.username COLLATE NOCASE""",
+            {"me": me_id},
+        ).fetchall()
+
+        peers: list[dict[str, Any]] = []
+        for row in rows:
+            peer = dict(row)
+            if "accepted" in (peer["outgoing"], peer["incoming"]):
+                peer["tag"] = "[=]"
+            elif "pending" in (peer["outgoing"], peer["incoming"]):
+                peer["tag"] = "[~]"
+            else:
+                peer["tag"] = "[+]"
+            peers.append(peer)
+        return self._decorate(peers)
+
+    async def friend_action(self, me_id: int, other_id: int) -> str:
+        """Send or accept a request. Returns sent/accepted/pending/already/self."""
+        if me_id == other_id:
+            return "self"
+
+        outgoing = self._link(me_id, other_id)
+        incoming = self._link(other_id, me_id)
+
+        if outgoing == "accepted" or incoming == "accepted":
+            return "already"
+        if incoming == "pending":
+            with self.conn:
+                self.conn.execute(
+                    """UPDATE friendships SET status = 'accepted'
+                       WHERE user_id = ? AND friend_id = ?""",
+                    (other_id, me_id),
+                )
+                self.conn.execute(
+                    """INSERT INTO friendships (user_id, friend_id, status)
+                       VALUES (?, ?, 'accepted')
+                       ON CONFLICT(user_id, friend_id) DO UPDATE SET status = 'accepted'""",
+                    (me_id, other_id),
+                )
+            return "accepted"
+        if outgoing == "pending":
+            return "pending"
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'pending')",
+                (me_id, other_id),
+            )
+        return "sent"
+
+
+# --------------------------------------------------------------------------
+# Shared read layer for the two networked modes: both pull one snapshot of
+# users/posts/friendships and derive the feed, the peer list and the friend
+# counts locally, so the wire format stays tiny and identical.
+# --------------------------------------------------------------------------
+
+
+class StateBackend:
+    mode = "remote"
+    label = "remote"
+
+    def __init__(self) -> None:
+        self._users: dict[int, dict[str, Any]] = {}
+        self._posts: list[dict[str, Any]] = []
+        self._links: dict[tuple[int, int], str] = {}
+        self._replies: dict[int, list[dict[str, Any]]] = {}
+        self._dms: list[dict[str, Any]] = []
+        self._unread: int | None = None
+        self._loaded = False
+        self._me_id: int | None = None
+        self._token: str | None = None
+
+    # --------------------------------------------------------------- plumbing
+
+    async def initialize(self) -> None:
+        await self.refresh()
+
+    async def connect(self) -> None:
+        return None
+
+    async def refresh(self) -> None:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        raise NotImplementedError
+
+    async def logout(self, user_id: int) -> None:
+        """Local modes hold no bearer token: just drop the session snapshot."""
+        self._me_id = None
+        self._loaded = False
+
+    def _install(
+        self,
+        users: Sequence[dict[str, Any]],
+        posts: Sequence[dict[str, Any]],
+        links: Sequence[dict[str, Any]],
+        dms: Sequence[dict[str, Any]] | None = None,
+        unread: int | None = None,
+    ) -> None:
+        early_ids = early_member_ids(users)
+        self._users = {}
+        for user in users:
+            row = _public_user(user)
+            stats = row.get("badge_stats")
+            if not isinstance(stats, dict):
+                stats = _empty_stats()
+            row["badge_stats"] = {
+                key: _count(stats, key) for key in _empty_stats()
+            }
+            badges = row.get("badges")
+            if not isinstance(badges, list):
+                # an older relay sends no badges: derive the provable ones here
+                badges = compute_badges(row, row["badge_stats"], early_ids)
+            row["badges"] = [
+                name.strip().lower()
+                for name in badges
+                if isinstance(name, str) and name.strip()
+            ]
+            self._users[int(row["id"])] = row
+        ordered = sorted(
+            posts,
+            key=lambda post: (str(post["created_at"]), int(post["id"])),
+            reverse=True,
+        )
+        # the pinned post stays in the snapshot even when it is old enough to
+        # fall past the newest-N window on a busy feed
+        window = ordered[:FEED_LIMIT] + [
+            post
+            for post in ordered[FEED_LIMIT:]
+            if int(post.get("is_pinned") or 0) == 1
+        ]
+        self._posts = []
+        self._replies = {}
+        for post in window:
+            row = dict(post)
+            # a relay from before yank counts existed sends no column at all
+            row["yanks"] = max(0, int(row.get("yanks") or 0))
+            row["is_pinned"] = 1 if int(row.get("is_pinned") or 0) else 0
+            replies = row.get("replies")
+            row["replies"] = (
+                [dict(reply) for reply in replies if isinstance(reply, dict)]
+                if isinstance(replies, list)
+                else []
+            )
+            row["reply_count"] = max(
+                len(row["replies"]), int(row.get("reply_count") or 0)
+            )
+            self._replies[int(row["id"])] = row["replies"]
+            self._posts.append(row)
+        self._links = {
+            (int(link["user_id"]), int(link["friend_id"])): str(link["status"])
+            for link in links
+        }
+        self._dms = [dict(message) for message in (dms or [])]
+        self._unread = None if unread is None else max(0, int(unread))
+        self._loaded = True
+
+    async def _ensure(self) -> None:
+        if not self._loaded:
+            await self.refresh()
+
+    async def _invalidate(self) -> None:
+        self._loaded = False
+
+    # ------------------------------------------------------------------ reads
+
+    async def get_user(self, username: str) -> dict[str, Any] | None:
+        await self._ensure()
+        handle = username.strip().lstrip("@").casefold()
+        for user in self._users.values():
+            if str(user.get("username", "")).casefold() == handle:
+                return dict(user)
+        return None
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        await self._ensure()
+        user = self._users.get(int(user_id))
+        return dict(user) if user else None
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        await self._ensure()
+        return sorted(
+            (dict(user) for user in self._users.values()),
+            key=lambda user: str(user.get("username", "")).lower(),
+        )
+
+    async def list_posts(self) -> list[dict[str, Any]]:
+        await self._ensure()
+        rows: list[dict[str, Any]] = []
+        for post in self._posts:
+            row = dict(post)
+            author = self._users.get(int(row["user_id"]), {})
+            row["username"] = author.get("username", "unknown")
+            row["accent_color"] = author.get("accent_color", DEFAULT_ACCENT)
+            row["author_owner"] = author.get("is_owner", 0)
+            row["author_status"] = author.get("status", "offline")
+            row["author_badges"] = list(author.get("badges") or [])
+            rows.append(row)
+        return rows
+
+    async def list_replies(self, post_id: int) -> list[dict[str, Any]]:
+        await self._ensure()
+        return [dict(reply) for reply in self._replies.get(int(post_id), [])]
+
+    async def dm_conversations(
+        self, user_id: int
+    ) -> list[dict[str, Any]]:
+        await self._ensure()
+        return build_dm_conversations(self._dms, int(user_id), self._users)
+
+    async def unread_dm_count(self, user_id: int) -> int:
+        await self._ensure()
+        me = int(user_id)
+        if self._unread is not None and me == int(self._me_id or 0):
+            return self._unread
+        return sum(
+            1
+            for message in self._dms
+            if int(message.get("recipient_id") or 0) == me
+            and int(message.get("is_read") or 0) == 0
+        )
+
+    async def friend_count(self, user_id: int) -> int:
+        await self._ensure()
+        return sum(
+            1
+            for (owner, _friend), status in self._links.items()
+            if owner == int(user_id) and status == "accepted"
+        )
+
+    async def list_users(self, me_id: int) -> list[dict[str, Any]]:
+        await self._ensure()
+        return tag_peers(list(self._users.values()), self._links, int(me_id))
+
+    def _set_yanks(self, post_id: int, count: int) -> None:
+        """Keep the local snapshot honest without rebuilding the whole feed."""
+        for post in self._posts:
+            if int(post["id"]) == int(post_id):
+                post["yanks"] = max(0, int(count))
+                return
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        raise NotImplementedError
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        raise NotImplementedError
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        raise NotImplementedError
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        raise NotImplementedError
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        raise NotImplementedError
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        raise NotImplementedError
+
+    async def delete_account(self, user_id: int) -> None:
+        raise NotImplementedError
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        raise NotImplementedError
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        raise NotImplementedError
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def friend_action(self, me_id: int, other_id: int) -> str:
+        if int(me_id) == int(other_id):
+            return "self"
+        await self._ensure()
+        me_id, other_id = int(me_id), int(other_id)
+
+        outgoing = self._links.get((me_id, other_id))
+        incoming = self._links.get((other_id, me_id))
+
+        if outgoing == "accepted" or incoming == "accepted":
+            return "already"
+        if incoming == "pending":
+            await self._accept_friend(me_id, other_id)
+            return "accepted"
+        if outgoing == "pending":
+            return "pending"
+        await self._request_friend(me_id, other_id)
+        return "sent"
+
+    async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        raise NotImplementedError
+
+    async def _request_friend(self, me_id: int, other_id: int) -> None:
+        raise NotImplementedError
+
+
+# ------------------------------------------------------------------ turso mode
+
+
+class TursoBackend(StateBackend):
+    """Direct mode: Turso's /v2/pipeline over plain HTTP."""
+
+    mode = "turso"
+    label = "turso direct"
+
+    def __init__(self, db_url: str, auth_token: str, timeout: float = 15.0) -> None:
+        super().__init__()
+        if httpx is None:  # pragma: no cover
+            raise EnaidError("httpx is required for turso mode: pip install httpx")
+        self.pipeline_url = _pipeline_url(db_url)
+        self._auth_token = auth_token
+        self._client = httpx.AsyncClient(timeout=timeout)
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    # -------------------------------------------------------------- transport
+
+    async def _batch(
+        self, statements: Sequence[tuple[str, Sequence[Any]]]
+    ) -> list[dict[str, Any]]:
+        requests: list[dict[str, Any]] = []
+        for sql, args in statements:
+            stmt: dict[str, Any] = {"sql": sql}
+            if args:
+                stmt["args"] = [_encode_value(arg) for arg in args]
+            requests.append({"type": "execute", "stmt": stmt})
+        requests.append({"type": "close"})
+
+        try:
+            response = await self._client.post(
+                self.pipeline_url,
+                json={"requests": requests},
+                headers={"Authorization": f"Bearer {self._auth_token}"},
+            )
+        except Exception as exc:  # httpx raises a family of transport errors
+            raise EnaidError(f"turso unreachable ({type(exc).__name__})") from exc
+
+        if response.status_code != 200:
+            raise EnaidError(
+                f"turso http {response.status_code}: {response.text[:180]}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise EnaidError("turso sent a non-JSON reply") from exc
+
+        results = payload.get("results") or []
+        decoded: list[dict[str, Any]] = []
+        for index, _statement in enumerate(statements):
+            entry = results[index] if index < len(results) else {}
+            if entry.get("type") != "ok":
+                message = (entry.get("error") or {}).get("message", "statement failed")
+                raise EnaidError(f"turso: {message}")
+            result = (entry.get("response") or {}).get("result") or {}
+            columns = [col.get("name") for col in result.get("cols") or []]
+            rows = [
+                {columns[i]: _decode_value(cell) for i, cell in enumerate(row)}
+                for row in result.get("rows") or []
+            ]
+            raw_id = result.get("last_insert_rowid")
+            decoded.append(
+                {
+                    "rows": rows,
+                    "affected": int(result.get("affected_row_count") or 0),
+                    "last_insert_rowid": int(raw_id) if raw_id is not None else None,
+                }
+            )
+        return decoded
+
+    async def _write(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[dict[str, Any]]:
+        """Multi-statement mutation, wrapped so Turso applies it atomically."""
+        results = await self._batch([("BEGIN", ())] + list(statements) + [("COMMIT", ())])
+        return results[1:-1]
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        """Read one operator straight from the database, never from a snapshot.
+
+        ``is_owner`` and ``is_mod`` decide every privileged action, so they are
+        always the stored values: a [mod] dismissed on another machine loses
+        its powers on the very next request instead of keeping them until this
+        client's next ``refresh()``.
+        """
+        found = await self._batch(
+            [("SELECT * FROM users WHERE id = ?", (int(user_id),))]
+        )
+        rows = found[0]["rows"]
+        return dict(rows[0]) if rows else None
+
+    # ----------------------------------------------------------------- schema
+
+    async def initialize(self) -> None:
+        # migrations first: the schema indexes a column older tables lack
+        await self._migrate()
+        await self._batch([(statement, ()) for statement in schema_statements()])
+        await self.refresh()
+
+    async def _migrate(self) -> None:
+        """Add columns that pre-date this client; existing tables are untouched."""
+        for ddl in (
+            "ALTER TABLE users ADD COLUMN passcode_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN is_mod INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN github_id INTEGER",
+            "ALTER TABLE users ADD COLUMN github_login TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN github_only INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'",
+        ):
+            try:
+                await self._batch([(ddl, ())])
+            except EnaidError:
+                pass  # duplicate column: the database already has it
+
+    async def refresh(self) -> None:
+        me = int(self._me_id or 0)
+        (
+            users,
+            posts,
+            links,
+            languages,
+            given,
+            received,
+            friends,
+            replies,
+            dms,
+        ) = await self._batch(
+            [
+                ("SELECT * FROM users", ()),
+                (
+                    f"SELECT * FROM posts ORDER BY created_at DESC, id DESC LIMIT {FEED_LIMIT}",
+                    (),
+                ),
+                ("SELECT user_id, friend_id, status FROM friendships", ()),
+                (BADGE_LANGUAGE_SQL, ()),
+                (BADGE_YANKS_GIVEN_SQL, ()),
+                (BADGE_YANKS_RECEIVED_SQL, ()),
+                (BADGE_FRIENDS_SQL, ()),
+                (
+                    """SELECT r.*, u.username, u.accent_color,
+                              u.is_owner AS author_owner
+                       FROM post_replies r
+                       JOIN users u ON u.id = r.user_id
+                       ORDER BY r.created_at ASC, r.id ASC
+                       LIMIT ?""",
+                    (REPLY_LIMIT,),
+                ),
+                (
+                    """SELECT * FROM direct_messages
+                       WHERE sender_id = ? OR recipient_id = ?
+                       ORDER BY created_at ASC, id ASC
+                       LIMIT ?""",
+                    (me, me, DM_LIMIT),
+                ),
+            ]
+        )
+        stats = build_badge_stats(
+            languages["rows"],
+            given["rows"],
+            received["rows"],
+            friends["rows"],
+        )
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for reply in replies["rows"]:
+            grouped.setdefault(int(reply.get("post_id") or 0), []).append(reply)
+        for post in posts["rows"]:
+            post_replies = grouped.get(int(post.get("id") or 0), [])
+            post["replies"] = post_replies
+            post["reply_count"] = len(post_replies)
+
+        early_ids = early_member_ids(users["rows"])
+        decorated = [
+            decorate_user(user, stats, early_ids=early_ids) for user in users["rows"]
+        ]
+        self._install(
+            decorated,
+            posts["rows"],
+            links["rows"],
+            dms=dms["rows"],
+        )
+
+    # ------------------------------------------------------------------ users
+
+    async def _username_banned(self, username: str) -> bool:
+        """Whether an [owner] ever banned this handle for good."""
+        found = await self._batch(
+            [
+                (
+                    "SELECT username FROM banned_usernames WHERE username = ?",
+                    (_normalized_handle(username),),
+                )
+            ]
+        )
+        return bool(found[0]["rows"])
+
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        username = username.strip().lstrip("@")
+        # a banned handle is refused before shape checks, so casing never slips
+        if await self._username_banned(username):
+            raise EnaidError(BANNED_USERNAME_ERROR)
+        validate_new_user(username, passcode)
+        check_blocked(username)
+
+        found = await self._batch(
+            [("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,))]
+        )
+        row = found[0]["rows"][0] if found[0]["rows"] else None
+        if row is not None and github_only_locked(row):
+            raise EnaidError(GITHUB_LOCK_ERROR)
+
+        if row is None:
+            # the official handle is claimed through github (with
+            # ENAID_OWNER_GITHUB_ID) or create_user, never by first registration
+            if owner_handle() == username.casefold():
+                raise EnaidError("that handle is reserved for the official account")
+            validate_passcode_strength(username, passcode)
+            inserted = await self._write(
+                [
+                    (
+                        """INSERT INTO users
+                             (username, passcode_hash, bio, ascii_avatar, accent_color,
+                              status)
+                           VALUES (?, ?, ?, ?, ?, 'online')""",
+                        (
+                            username,
+                            hash_passcode(passcode),
+                            NEW_OPERATOR_BIO,
+                            DEFAULT_AVATAR,
+                            DEFAULT_ACCENT,
+                        ),
+                    )
+                ]
+            )
+            user_id = inserted[0]["last_insert_rowid"]
+        elif not row.get("passcode_hash"):
+            # a seeded handle may be claimed once -- except the reserved handle
+            if owner_handle() == username.casefold() and not is_owner(dict(row)):
+                raise EnaidError("that handle is reserved for the official account")
+            validate_passcode_strength(username, passcode)
+            await self._write(
+                [
+                    (
+                        "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                        (hash_passcode(passcode), row["id"]),
+                    )
+                ]
+            )
+            user_id = int(row["id"])
+        elif not verify_passcode(passcode, str(row["passcode_hash"])):
+            raise AuthError("passcode rejected for that handle")
+        else:
+            user_id = int(row["id"])
+            if passcode_needs_rehash(str(row["passcode_hash"])):
+                # transparently upgrade a legacy SHA-256 hash on a correct login
+                await self._write(
+                    [
+                        (
+                            "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                            (hash_passcode(passcode), user_id),
+                        )
+                    ]
+                )
+
+        if not user_id:
+            raise EnaidError("could not open that operator")
+
+        # matching the official handle never grants is_owner: the role is only
+        # kept by a row that already stored it, or granted by github id/bootstrap
+        updates: list[tuple[str, Sequence[Any]]] = [
+            ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
+        ]
+        await self._write(updates)
+        self._me_id = int(user_id)
+        await self.refresh()
+
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return dict(user)
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        """Verify the github token here, then link or create the row in Turso."""
+        github_id, handle = await github_profile(access_token)
+        if await self._username_banned(handle):
+            raise EnaidError(BANNED_USERNAME_ERROR)
+        check_blocked(handle)
+
+        found = await self._batch(
+            [("SELECT * FROM users WHERE github_id = ?", (github_id,))]
+        )
+        row = found[0]["rows"][0] if found[0]["rows"] else None
+
+        if row is None:
+            looked = await self._batch(
+                [
+                    (
+                        "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+                        (handle,),
+                    )
+                ]
+            )
+            row = looked[0]["rows"][0] if looked[0]["rows"] else None
+            if row is not None:
+                if handle == owner_handle() and github_id != owner_github_id():
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
+                problem = github_link_error(row, github_id)
+                if problem:
+                    raise EnaidError(problem)
+                await self._write(
+                    [
+                        (
+                            "UPDATE users SET github_id = ? WHERE id = ?",
+                            (github_id, int(row["id"])),
+                        )
+                    ]
+                )
+                row = dict(row, github_id=github_id)
+            else:
+                official = 1 if github_id == owner_github_id() else 0
+                if handle == owner_handle() and not official:
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
+                inserted = await self._write(
+                    [
+                        (
+                            """INSERT INTO users
+                                 (username, passcode_hash, bio, ascii_avatar,
+                                  accent_color, status, is_owner, github_id,
+                                  github_login)
+                               VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)""",
+                            (
+                                handle,
+                                # a github account is never claimable by passcode
+                                hash_passcode(os.urandom(24).hex()),
+                                NEW_OPERATOR_BIO,
+                                DEFAULT_AVATAR,
+                                DEFAULT_ACCENT,
+                                official,
+                                github_id,
+                                handle,
+                            ),
+                        )
+                    ]
+                )
+                row = {
+                    "id": int(inserted[0]["last_insert_rowid"] or 0),
+                    "username": handle,
+                }
+
+        user_id = int(row["id"])
+        if not user_id:
+            raise EnaidError("could not open that operator")
+
+        owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
+        official = is_owner(dict(row)) or owner_matches
+        updates: list[tuple[str, Sequence[Any]]] = [
+            ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
+        ]
+        if owner_matches and not is_owner(dict(row)):
+            updates.append(
+                ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
+            )
+        if official:
+            updates.append(
+                ("UPDATE users SET github_only = 1 WHERE id = ?", (user_id,))
+            )
+        await self._write(updates)
+
+        self._me_id = user_id
+        await self.refresh()
+        user = self._users.get(user_id)
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return dict(user)
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        """Attach a verified github account to an existing passcode account."""
+        github_id, handle = await github_profile(access_token)
+
+        taken = await self._batch(
+            [("SELECT id FROM users WHERE github_id = ?", (github_id,))]
+        )
+        row = taken[0]["rows"][0] if taken[0]["rows"] else None
+        if row is not None and int(row["id"]) != int(user_id):
+            raise EnaidError("GitHub account already linked to another user")
+
+        target = await self._batch(
+            [("SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),))]
+        )
+        if not target[0]["rows"]:
+            raise EnaidError("no such user")
+
+        # the official account auto-locks; everyone else keeps their choice
+        official = 1 if int(target[0]["rows"][0].get("is_owner") or 0) == 1 else 0
+        await self._write(
+            [
+                (
+                    """UPDATE users SET github_id = ?, github_login = ?,
+                              github_only = CASE WHEN ? = 1 THEN 1 ELSE github_only END
+                       WHERE id = ?""",
+                    (github_id, handle, official, int(user_id)),
+                )
+            ]
+        )
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return dict(user)
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
+    ) -> dict[str, Any]:
+        """[owner]-only: grant or remove one custom lowercase badge."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can grant a badge")
+
+        name = normalize_granted_badge(badge)
+        target = await self.get_user_by_id(user_id)
+        if target is None:
+            raise EnaidError("no such user")
+
+        extras = parse_extra_badges(target.get("extra_badges"))
+        if remove:
+            if name not in extras:
+                raise EnaidError("that operator does not hold that badge")
+            extras = [item for item in extras if item != name]
+            await self._write(
+                [
+                    (
+                        "UPDATE users SET extra_badges = ? WHERE id = ?",
+                        (",".join(extras), int(user_id)),
+                    )
+                ]
+            )
+            await self.refresh()
+        elif name not in extras:
+            if len(extras) >= MAX_CUSTOM_BADGES:
+                raise EnaidError(
+                    f"that operator already holds {MAX_CUSTOM_BADGES} custom badges"
+                )
+            extras.append(name)
+            await self._write(
+                [
+                    (
+                        "UPDATE users SET extra_badges = ? WHERE id = ?",
+                        (",".join(extras), int(user_id)),
+                    )
+                ]
+            )
+            await self.refresh()
+
+        updated = await self.get_user_by_id(int(user_id))
+        if updated is None:
+            raise EnaidError("no such user")
+        return updated
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        """[owner]-only: appoint or dismiss one [mod]."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_owner(actor):
+            raise EnaidError("only an [owner] can change moderator status")
+
+        target = await self.get_user_by_id(user_id)
+        if target is None:
+            raise EnaidError("no such user")
+        if is_owner(target):
+            raise EnaidError("the [owner] account cannot be a moderator")
+
+        await self._write(
+            [
+                (
+                    "UPDATE users SET is_mod = ? WHERE id = ?",
+                    (1 if is_mod else 0, int(user_id)),
+                )
+            ]
+        )
+        await self.refresh()
+        updated = await self.get_user_by_id(int(user_id))
+        if updated is None:
+            raise EnaidError("no such user")
+        return updated
+
+    async def update_profile(
+        self,
+        user_id: int,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str,
+        github_only: int | None = None,
+    ) -> None:
+        check_blocked(bio, status)
+        accent_color = sanitize_body(accent_color).strip().lower()
+        if not ACCENT_RE.fullmatch(accent_color):
+            raise EnaidError("accent must be a hex color like #7bd88f")
+        if github_only is not None and int(github_only):
+            target = await self._batch(
+                [("SELECT github_id FROM users WHERE id = ?", (int(user_id),))]
+            )
+            if not target[0]["rows"]:
+                raise EnaidError("no such user")
+            if int(target[0]["rows"][0].get("github_id") or 0) <= 0:
+                raise EnaidError(
+                    "link a github account before locking passcode login"
+                )
+        await self._write(
+            [
+                (
+                    """UPDATE users
+                       SET bio = ?, ascii_avatar = ?, accent_color = ?, status = ?,
+                           github_only = COALESCE(?, github_only)
+                       WHERE id = ?""",
+                    (
+                        bio,
+                        ascii_avatar,
+                        accent_color,
+                        status,
+                        None if github_only is None else int(bool(github_only)),
+                        int(user_id),
+                    ),
+                )
+            ]
+        )
+        await self.refresh()
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        await self._write(
+            [("UPDATE users SET status = ? WHERE id = ?", (status, int(user_id)))]
+        )
+        await self.refresh()
+
+    async def delete_account(self, user_id: int) -> None:
+        """Self-serve deletion: one account and everything it left behind."""
+        target = await self.get_user_by_id(int(user_id))
+        if target is None:
+            raise EnaidError("no such user")
+        if is_owner(target):
+            raise EnaidError(OWNER_DELETE_ERROR)
+
+        await self._write(
+            [
+                (
+                    """DELETE FROM post_yanks
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM post_replies
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM direct_messages
+                       WHERE sender_id = ? OR recipient_id = ?""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                    (int(user_id), int(user_id)),
+                ),
+                ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
+                ("DELETE FROM users WHERE id = ?", (int(user_id),)),
+            ]
+        )
+        await self.refresh()
+
+    # ------------------------------------------------------------------ posts
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        check_blocked(caption, code_snippet)
+        check_code_safety(language, code_snippet)
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
+                       VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (int(user_id), caption, code_snippet, language),
+                )
+            ]
+        )
+        await self.refresh()
+        return inserted[0]["last_insert_rowid"]
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        actor = await self.get_user_by_id(user_id)
+        result = await self._write(
+            [
+                (
+                    "DELETE FROM posts WHERE id = ? AND (user_id = ? OR ? = 1)",
+                    (
+                        int(post_id),
+                        int(user_id),
+                        1 if is_moderator(actor) else 0,
+                    ),
+                ),
+                (
+                    """DELETE FROM post_replies
+                       WHERE post_id = ?
+                         AND NOT EXISTS (SELECT 1 FROM posts WHERE id = ?)""",
+                    (int(post_id), int(post_id)),
+                ),
+                (
+                    """DELETE FROM post_yanks
+                       WHERE post_id = ?
+                         AND NOT EXISTS (SELECT 1 FROM posts WHERE id = ?)""",
+                    (int(post_id), int(post_id)),
+                ),
+            ]
+        )
+        if result[0]["affected"] == 0:
+            raise EnaidError(
+                "that post is gone, or only its author or a moderator can delete it"
+            )
+        await self.refresh()
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        """Count one yank per operator, then return the post's total."""
+        post_id = int(post_id)
+        found = await self._batch(
+            [("SELECT id, user_id FROM posts WHERE id = ?", (post_id,))]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("that post is already gone")
+        if int(rows[0].get("user_id") or 0) == int(user_id):
+            raise EnaidError("you cannot yank your own post")
+
+        results = await self._write(
+            [
+                (
+                    """INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)
+                       ON CONFLICT(user_id, post_id) DO NOTHING""",
+                    (int(user_id), post_id),
+                ),
+                (
+                    """UPDATE posts
+                       SET yanks = (SELECT COUNT(*) FROM post_yanks y
+                                     WHERE y.post_id = posts.id
+                                       AND y.user_id <> posts.user_id)
+                       WHERE id = ?""",
+                    (post_id,),
+                ),
+                ("SELECT yanks FROM posts WHERE id = ?", (post_id,)),
+            ]
+        )
+        rows = results[2]["rows"]
+        count = int((rows[0].get("yanks") if rows else 0) or 0)
+        self._set_yanks(post_id, count)
+        return count
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        """[owner]/[mod]: toggle one post as the feed's single pinned post."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can pin a post")
+
+        post_id = int(post_id)
+        found = await self._batch(
+            [("SELECT id, is_pinned FROM posts WHERE id = ?", (post_id,))]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("that post is already gone")
+
+        pinned = 0 if int(rows[0].get("is_pinned") or 0) == 1 else 1
+        if pinned:
+            statements = [
+                ("UPDATE posts SET is_pinned = 0 WHERE is_pinned = 1", ()),
+                ("UPDATE posts SET is_pinned = 1 WHERE id = ?", (post_id,)),
+            ]
+        else:
+            statements = [
+                ("UPDATE posts SET is_pinned = 0 WHERE id = ?", (post_id,)),
+            ]
+        await self._write(statements)
+        await self.refresh()
+        return bool(pinned)
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        """Add one comment to a post after sanitizing and filtering it."""
+        body = clean_body(body, MAX_REPLY, "reply")
+        check_blocked(body)
+        found = await self._batch(
+            [("SELECT id FROM posts WHERE id = ?", (int(post_id),))]
+        )
+        if not found[0]["rows"]:
+            raise EnaidError("that post is already gone")
+
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO post_replies (post_id, user_id, body, created_at)
+                       VALUES (?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (int(post_id), int(user_id), body),
+                )
+            ]
+        )
+        reply_id = int(inserted[0]["last_insert_rowid"] or 0)
+        await self.refresh()
+        for reply in self._replies.get(int(post_id), []):
+            if int(reply.get("id") or 0) == reply_id:
+                return dict(reply)
+        return {
+            "id": reply_id,
+            "post_id": int(post_id),
+            "user_id": int(user_id),
+            "body": body,
+        }
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        """Remove a reply: its author, a [mod] or an [owner]."""
+        actor = await self.get_user_by_id(actor_id)
+        moderator_flag = 1 if is_moderator(actor) else 0
+        result = await self._write(
+            [
+                (
+                    "DELETE FROM post_replies WHERE id = ? AND (user_id = ? OR ? = 1)",
+                    (int(reply_id), int(actor_id), moderator_flag),
+                )
+            ]
+        )
+        if result[0]["affected"] == 0:
+            raise EnaidError(
+                "that reply is gone, or only its author or a moderator can delete it"
+            )
+        await self.refresh()
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        """Send one private message after sanitizing and filtering it."""
+        body = clean_body(body, MAX_DM, "message")
+        check_blocked(body)
+        if int(sender_id) == int(recipient_id):
+            raise EnaidError("you cannot message yourself")
+        target = await self._batch(
+            [("SELECT id FROM users WHERE id = ?", (int(recipient_id),))]
+        )
+        if not target[0]["rows"]:
+            raise EnaidError("no such operator")
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO direct_messages
+                         (sender_id, recipient_id, body, is_read, created_at)
+                       VALUES (?, ?, ?, 0, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (int(sender_id), int(recipient_id), body),
+                )
+            ]
+        )
+        await self.refresh()
+        return int(inserted[0]["last_insert_rowid"] or 0)
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        """Mark every message addressed to this operator as read."""
+        result = await self._write(
+            [
+                (
+                    """UPDATE direct_messages SET is_read = 1
+                       WHERE recipient_id = ? AND is_read = 0""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        await self.refresh()
+        return max(0, int(result[0]["affected"] or 0))
+
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        """[owner]/[mod] moderation: drop one account and everything it wrote."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can ban a user")
+        if int(actor_id) == int(user_id):
+            raise EnaidError("you cannot ban your own account")
+        target = await self.get_user_by_id(user_id)
+        if target is None:
+            raise EnaidError("no such user")
+        if is_owner(target):
+            raise EnaidError("cannot ban the [owner] account")
+        if not is_owner(actor) and int(target.get("is_mod") or 0) == 1:
+            raise EnaidError("a [mod] cannot ban another [mod]")
+
+        await self._write(
+            [
+                # the handle outlives the row: record it, and who issued the
+                # ban, before the account goes
+                (
+                    """INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
+                       ON CONFLICT(username) DO NOTHING""",
+                    (
+                        _normalized_handle(target.get("username")),
+                        "owner" if is_owner(actor) else "mod",
+                    ),
+                ),
+                (
+                    """DELETE FROM post_yanks
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM post_replies
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM direct_messages
+                       WHERE sender_id = ? OR recipient_id = ?""",
+                    (int(user_id), int(user_id)),
+                ),
+                ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
+                (
+                    "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                    (int(user_id), int(user_id)),
+                ),
+                ("DELETE FROM users WHERE id = ?", (int(user_id),)),
+            ]
+        )
+        await self.refresh()
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        """[owner]/[mod]: lift a permanent handle ban."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can unban a username")
+
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        found = await self._batch(
+            [
+                (
+                    "SELECT banned_by FROM banned_usernames WHERE username = ?",
+                    (handle,),
+                )
+            ]
+        )
+        entry = found[0]["rows"][0] if found[0]["rows"] else None
+        if entry is None:
+            raise EnaidError("that handle is not banned")
+        # a legacy row has no provenance and is treated as an owner ban
+        if str(entry.get("banned_by") or "owner") == "owner" and not is_owner(actor):
+            raise EnaidError("only an [owner] can lift an owner ban")
+        result = await self._write(
+            [("DELETE FROM banned_usernames WHERE username = ?", (handle,))]
+        )
+        if result[0]["affected"] == 0:
+            raise EnaidError("that handle is not banned")
+        return handle
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        """[owner]/[mod]: every permanently locked handle, sorted."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can list banned usernames")
+        found = await self._batch(
+            [("SELECT username FROM banned_usernames ORDER BY username", ())]
+        )
+        return [str(row.get("username") or "") for row in found[0]["rows"]]
+
+    # ------------------------------------------------------------- friendships
+
+    async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        await self._write(
+            [
+                (
+                    "UPDATE friendships SET status = 'accepted' WHERE user_id = ? AND friend_id = ?",
+                    (other_id, me_id),
+                ),
+                (
+                    """INSERT INTO friendships (user_id, friend_id, status)
+                       VALUES (?, ?, 'accepted')
+                       ON CONFLICT(user_id, friend_id) DO UPDATE SET status = 'accepted'""",
+                    (me_id, other_id),
+                ),
+            ]
+        )
+        await self.refresh()
+
+    async def _request_friend(self, me_id: int, other_id: int) -> None:
+        await self._write(
+            [
+                (
+                    """INSERT INTO friendships (user_id, friend_id, status)
+                       VALUES (?, ?, 'pending')
+                       ON CONFLICT(user_id, friend_id) DO NOTHING""",
+                    (me_id, other_id),
+                ),
+            ]
+        )
+        await self.refresh()
+
+
+# ------------------------------------------------------------------ relay mode
+
+
+class RelayBackend(StateBackend):
+    """Public mode: talk only to the Cloudflare Worker, never to Turso."""
+
+    mode = "relay"
+
+    def __init__(self, api_url: str, timeout: float = 12.0) -> None:
+        super().__init__()
+        if httpx is None:  # pragma: no cover
+            raise EnaidError("httpx is required for relay mode: pip install httpx")
+        self.api_url = api_url.rstrip("/")
+        self._state_version: int | None = None
+        self._client = httpx.AsyncClient(timeout=timeout)
+
+    @property
+    def label(self) -> str:
+        """The login screen shows exactly which relay is receiving the login."""
+        host = urlsplit(self.api_url).hostname or self.api_url
+        return f"relay {host}"
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def _require_self(self, user_id: int | None) -> None:
+        """A relay session can only ever write as its own operator."""
+        if self._me_id is not None and user_id is not None and int(user_id) != self._me_id:
+            raise EnaidError("relay sessions can only act as the signed-in operator")
+
+    async def _call(self, action: str, **payload: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"action": action}
+        if self._token:
+            body["token"] = self._token
+        body.update(payload)
+
+        try:
+            response = await self._client.post(self.api_url, json=body)
+        except Exception as exc:
+            raise EnaidError(f"relay unreachable ({type(exc).__name__})") from exc
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise EnaidError(
+                f"relay http {response.status_code}: not an enaid relay"
+            ) from exc
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            message = (data or {}).get("error") if isinstance(data, dict) else None
+            if isinstance(data, dict) and data.get("code") == "auth":
+                raise AuthError(message or "passcode rejected for that handle")
+            raise EnaidError(message or f"relay http {response.status_code}")
+        return data
+
+    # ------------------------------------------------------------------ state
+
+    async def initialize(self) -> None:
+        await self.refresh()
+
+    async def refresh(self) -> None:
+        """Pull the shared snapshot, or skip it when the relay says untouched.
+
+        ``since_version`` lets the worker answer a routine poll with a stamp
+        instead of the whole feed; only the unread counter can differ per
+        operator in that case, and the worker sends that one live.
+        """
+        payload: dict[str, Any] = {}
+        if self._state_version is not None:
+            payload["since_version"] = self._state_version
+        data = await self._call("get_state", **payload)
+
+        version = data.get("version")
+        if isinstance(version, (int, str)) and str(version).isdigit():
+            self._state_version = int(version)
+
+        if data.get("unchanged"):
+            self._unread = max(0, int(data.get("unread_dm_count") or 0))
+            return
+
+        messages: list[dict[str, Any]] = []
+        for conversation in data.get("dm_conversations") or []:
+            if not isinstance(conversation, dict):
+                continue
+            peer_id = int(conversation.get("peer_id") or 0)
+            for message in conversation.get("messages") or []:
+                if not isinstance(message, dict):
+                    continue
+                row = dict(message)
+                row.setdefault("peer_id", peer_id)
+                messages.append(row)
+        users = list(data.get("users") or [])
+        # the public list strips github identity; the caller's own row arrives
+        # separately with the details its profile editor needs
+        me_row = data.get("me")
+        if isinstance(me_row, dict):
+            mine = _public_user(me_row)
+            me_id = int(mine.get("id") or 0)
+            replaced = False
+            for index, user in enumerate(users):
+                if isinstance(user, dict) and int(user.get("id") or 0) == me_id:
+                    users[index] = mine
+                    replaced = True
+                    break
+            if not replaced and me_id:
+                users.append(mine)
+        self._install(
+            users,
+            data.get("posts") or [],
+            data.get("friendships") or [],
+            dms=messages,
+            unread=int(data.get("unread_dm_count") or 0),
+        )
+
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        username = username.strip().lstrip("@")
+        validate_new_user(username, passcode)
+
+        data = await self._call(
+            "login_or_register", username=username, passcode=passcode
+        )
+        return await self._adopt_session(data)
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        """The worker verifies the github token and issues the usual session."""
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise EnaidError("a github access token is required")
+        data = await self._call("github_login", access_token=access_token.strip())
+        return await self._adopt_session(data)
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        """The worker verifies the token, then links it to the signed-in row."""
+        self._require_self(user_id)
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise EnaidError("a github access token is required")
+        await self._call("link_github", access_token=access_token.strip())
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("could not open that operator")
+        return dict(user)
+
+    async def _adopt_session(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Store a relay-issued token and reload the snapshot it unlocks."""
+        token = data.get("token")
+        user = data.get("user")
+        if not isinstance(token, str) or not token or not isinstance(user, dict):
+            raise EnaidError("relay returned an incomplete session")
+
+        self._token = token
+        self._me_id = int(user["id"])
+        # a new session must never inherit another snapshot's stamp
+        self._state_version = None
+        self._users[self._me_id] = _public_user(user)
+        self._loaded = False
+        await self.refresh()
+
+        stored = self._users.get(self._me_id)
+        if stored is None:
+            raise EnaidError("could not open that operator")
+        return dict(stored)
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        self._require_self(user_id)
+        check_code_safety(language, code_snippet)
+        data = await self._call(
+            "create_post",
+            caption=caption,
+            code_snippet=code_snippet,
+            language=language,
+        )
+        await self.refresh()
+        post_id = data.get("id")
+        return int(post_id) if isinstance(post_id, (int, str)) and str(post_id).isdigit() else None
+
+    async def update_profile(
+        self,
+        user_id: int,
+        *,
+        bio: str,
+        ascii_avatar: str,
+        accent_color: str,
+        status: str,
+        github_only: int | None = None,
+    ) -> None:
+        # The worker scopes this to the token owner; check it on this side too.
+        self._require_self(user_id)
+        payload: dict[str, Any] = {
+            "bio": bio,
+            "ascii_avatar": ascii_avatar,
+            "accent_color": accent_color,
+            "status": status,
+        }
+        if github_only is not None:
+            payload["github_only"] = int(bool(github_only))
+        await self._call("update_profile", **payload)
+        await self.refresh()
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        self._require_self(user_id)
+        await self._call("update_profile", status=status)
+        await self.refresh()
+
+    async def logout(self, user_id: int) -> None:
+        """Revoke this session on the relay, then forget it locally.
+
+        The worker bumps users.token_version, so every token minted before the
+        sign-out stops working -- including a copy that leaked elsewhere.
+        """
+        self._require_self(user_id)
+        try:
+            await self._call("logout")
+        finally:
+            self._token = None
+            self._me_id = None
+            self._state_version = None
+            self._users = {}
+            self._posts = []
+            self._links = {}
+            self._replies = {}
+            self._dms = []
+            self._unread = None
+            self._loaded = False
+
+    async def bootstrap_owner(
+        self, user_id: int, bootstrap: str
+    ) -> dict[str, Any]:
+        """Present the relay's ENAID_OWNER_BOOTSTRAP secret to earn [owner]."""
+        self._require_self(user_id)
+        data = await self._call("bootstrap_owner", bootstrap=bootstrap)
+        user = data.get("user")
+        if not isinstance(user, dict):
+            raise EnaidError("relay returned no operator")
+        stored = _public_user(user)
+        self._users[int(stored["id"])] = stored
+        await self.refresh()
+        return dict(self._users.get(int(stored["id"])) or stored)
+
+    async def delete_account(self, user_id: int) -> None:
+        """The worker deletes the token owner's row, then this session ends.
+
+        No user_id or username is sent: the relay derives the target strictly
+        from the verified session token.
+        """
+        self._require_self(user_id)
+        await self._call("delete_account")
+        self._token = None
+        self._me_id = None
+        self._state_version = None
+        self._users = {}
+        self._posts = []
+        self._links = {}
+        self._replies = {}
+        self._dms = []
+        self._unread = None
+        self._loaded = False
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        """The worker re-checks author-or-[owner] against the signed token."""
+        self._require_self(user_id)
+        await self._call("delete_post", post_id=int(post_id))
+        await self.refresh()
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        """The worker dedups per operator and returns the authoritative count."""
+        self._require_self(user_id)
+        data = await self._call("yank_post", post_id=int(post_id))
+        try:
+            count = max(0, int(data.get("yanks")))
+        except (TypeError, ValueError):
+            raise EnaidError("relay returned no yank count") from None
+        self._set_yanks(int(post_id), count)
+        return count
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        """The worker re-checks is_owner, then toggles the single pinned post."""
+        self._require_self(actor_id)
+        data = await self._call("pin_post", post_id=int(post_id))
+        await self.refresh()
+        return bool(int(data.get("pinned") or 0))
+
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        """The worker re-checks is_owner against the signed token."""
+        self._require_self(actor_id)
+        await self._call("ban_user", user_id=int(user_id))
+        await self.refresh()
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        """The worker re-checks is_owner, then lifts one handle ban."""
+        self._require_self(actor_id)
+        data = await self._call("unban_username", username=_normalized_handle(username))
+        await self.refresh()
+        return str(data.get("username") or _normalized_handle(username))
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
+    ) -> dict[str, Any]:
+        """The worker re-checks is_owner, then grants or removes one badge."""
+        self._require_self(actor_id)
+        await self._call(
+            "grant_badge",
+            user_id=int(user_id),
+            badge=normalize_granted_badge(badge),
+            remove=1 if remove else 0,
+        )
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return dict(user)
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        """The worker re-checks is_owner, then promotes or demotes one [mod]."""
+        self._require_self(actor_id)
+        await self._call(
+            "set_mod", user_id=int(user_id), is_mod=1 if is_mod else 0
+        )
+        await self.refresh()
+        user = self._users.get(int(user_id))
+        if user is None:
+            raise EnaidError("no such user")
+        return dict(user)
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        """The worker sanitizes, filters and rate-limits the reply."""
+        self._require_self(user_id)
+        data = await self._call("create_reply", post_id=int(post_id), body=body)
+        await self.refresh()
+        reply = data.get("reply")
+        return dict(reply) if isinstance(reply, dict) else {}
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        """The worker re-checks author-or-[owner] against the signed token."""
+        self._require_self(actor_id)
+        await self._call("delete_reply", reply_id=int(reply_id))
+        await self.refresh()
+
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        """The worker sanitizes, filters and rate-limits the message."""
+        self._require_self(sender_id)
+        data = await self._call(
+            "send_dm", recipient_id=int(recipient_id), body=body
+        )
+        await self.refresh()
+        try:
+            return int(data.get("id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        """The worker only ever marks the signed-in operator's inbox."""
+        self._require_self(user_id)
+        data = await self._call("mark_dms_read")
+        await self.refresh()
+        try:
+            return max(0, int(data.get("marked") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        """The worker includes the locked handles in an owner's get_state."""
+        self._require_self(actor_id)
+        data = await self._call("get_state")
+        handles = data.get("banned_usernames")
+        return [str(handle) for handle in handles] if isinstance(handles, list) else []
+
+    async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        self._require_self(me_id)
+        await self._call("toggle_friend", target_id=int(other_id))
+        await self.refresh()
+
+    async def _request_friend(self, me_id: int, other_id: int) -> None:
+        self._require_self(me_id)
+        await self._call("toggle_friend", target_id=int(other_id))
+        await self.refresh()
+
+
+# --------------------------------------------------------------------- facade
+
+
+class Database:
+    """One stable API over whichever backend the environment selected."""
+
+    def __init__(self, backend: Any | None = None) -> None:
+        self.backend: Any = backend or SQLiteBackend(DB_PATH)
+
+    @property
+    def mode(self) -> str:
+        return str(getattr(self.backend, "mode", "offline"))
+
+    @property
+    def label(self) -> str:
+        return str(getattr(self.backend, "label", self.mode))
+
+    # lifecycle
+    async def connect(self) -> None:
+        await self.backend.connect()
+
+    async def initialize(self) -> None:
+        await self.backend.initialize()
+
+    async def refresh(self) -> None:
+        await self.backend.refresh()
+
+    async def close(self) -> None:
+        await self.backend.close()
+
+    # users
+    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+        return await self.backend.login_or_register(username, passcode)
+
+    async def github_login(self, access_token: str) -> dict[str, Any]:
+        return await self.backend.github_login(access_token)
+
+    async def link_github(
+        self, user_id: int, access_token: str
+    ) -> dict[str, Any]:
+        return await self.backend.link_github(user_id, access_token)
+
+    async def get_user(self, username: str) -> dict[str, Any] | None:
+        return await self.backend.get_user(username)
+
+    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        return await self.backend.get_user_by_id(user_id)
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        return await self.backend.all_users()
+
+    async def create_user(self, username: str, **fields: Any) -> dict[str, Any]:
+        return await self.backend.create_user(username, **fields)
+
+    async def update_profile(self, user_id: int, **fields: Any) -> None:
+        await self.backend.update_profile(user_id, **fields)
+
+    async def set_status(self, user_id: int, status: str) -> None:
+        await self.backend.set_status(user_id, status)
+
+    async def delete_account(self, user_id: int) -> None:
+        await self.backend.delete_account(user_id)
+
+    async def logout(self, user_id: int) -> None:
+        await self.backend.logout(user_id)
+
+    async def bootstrap_owner(
+        self, user_id: int, bootstrap: str
+    ) -> dict[str, Any]:
+        method = getattr(self.backend, "bootstrap_owner", None)
+        if method is None:
+            raise EnaidError("owner bootstrap is only available over the relay")
+        return await method(user_id, bootstrap)
+
+    # posts
+    async def list_posts(self) -> list[dict[str, Any]]:
+        return await self.backend.list_posts()
+
+    async def add_post(
+        self, user_id: int, caption: str, code_snippet: str, language: str
+    ) -> int | None:
+        return await self.backend.add_post(user_id, caption, code_snippet, language)
+
+    async def delete_post(self, user_id: int, post_id: int) -> None:
+        await self.backend.delete_post(user_id, post_id)
+
+    async def yank_post(self, user_id: int, post_id: int) -> int:
+        return await self.backend.yank_post(user_id, post_id)
+
+    async def pin_post(self, actor_id: int, post_id: int) -> bool:
+        return await self.backend.pin_post(actor_id, post_id)
+
+    async def ban_user(self, actor_id: int, user_id: int) -> None:
+        await self.backend.ban_user(actor_id, user_id)
+
+    async def unban_username(self, actor_id: int, username: str) -> str:
+        return await self.backend.unban_username(actor_id, username)
+
+    async def grant_badge(
+        self, actor_id: int, user_id: int, badge: str, remove: bool = False
+    ) -> dict[str, Any]:
+        return await self.backend.grant_badge(
+            actor_id, user_id, badge, remove=remove
+        )
+
+    async def set_mod(
+        self, actor_id: int, user_id: int, is_mod: bool = True
+    ) -> dict[str, Any]:
+        return await self.backend.set_mod(actor_id, user_id, is_mod=is_mod)
+
+    async def banned_usernames(self, actor_id: int) -> list[str]:
+        return await self.backend.banned_usernames(actor_id)
+
+    # replies
+    async def list_replies(self, post_id: int) -> list[dict[str, Any]]:
+        return await self.backend.list_replies(post_id)
+
+    async def create_reply(
+        self, user_id: int, post_id: int, body: str
+    ) -> dict[str, Any]:
+        return await self.backend.create_reply(user_id, post_id, body)
+
+    async def delete_reply(self, actor_id: int, reply_id: int) -> None:
+        await self.backend.delete_reply(actor_id, reply_id)
+
+    # direct messages
+    async def send_dm(
+        self, sender_id: int, recipient_id: int, body: str
+    ) -> int:
+        return await self.backend.send_dm(sender_id, recipient_id, body)
+
+    async def mark_dms_read(self, user_id: int) -> int:
+        return await self.backend.mark_dms_read(user_id)
+
+    async def dm_conversations(
+        self, user_id: int
+    ) -> list[dict[str, Any]]:
+        return await self.backend.dm_conversations(user_id)
+
+    async def unread_dm_count(self, user_id: int) -> int:
+        return await self.backend.unread_dm_count(user_id)
+
+    # friendships
+    async def friend_count(self, user_id: int) -> int:
+        return await self.backend.friend_count(user_id)
+
+    async def list_users(self, me_id: int) -> list[dict[str, Any]]:
+        return await self.backend.list_users(me_id)
+
+    async def friend_action(self, me_id: int, other_id: int) -> str:
+        return await self.backend.friend_action(me_id, other_id)
+
+
+def _pipeline_url(db_url: str) -> str:
+    """``libsql://db-org.turso.io`` -> ``https://db-org.turso.io/v2/pipeline``."""
+    url = (db_url or "").strip().rstrip("/")
+    if not url:
+        raise EnaidError("TURSO_DB_URL is empty")
+    url = (
+        url.replace("libsql://", "https://", 1)
+        .replace("wss://", "https://", 1)
+        .replace("ws://", "http://", 1)
+    )
+    if not url.startswith(("http://", "https://")):
+        raise EnaidError("TURSO_DB_URL must be a libsql:// or https:// url")
+    if url.startswith("http://"):
+        host = urlsplit(url).hostname
+        if host not in {"localhost", "127.0.0.1", "::1"}:
+            raise EnaidError(
+                "TURSO_DB_URL must use https:// (http:// is only for localhost)"
+            )
+    return f"{url}/v2/pipeline"
+
+
+def _encode_value(value: Any) -> dict[str, Any]:
+    """Hrana value encoding: integers travel as strings."""
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):
+        return {"type": "integer", "value": "1" if value else "0"}
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}
+    if isinstance(value, float):
+        return {"type": "float", "value": value}
+    if isinstance(value, (bytes, bytearray)):
+        return {
+            "type": "blob",
+            "base64": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+    return {"type": "text", "value": str(value)}
+
+
+def _decode_value(cell: Any) -> Any:
+    if not isinstance(cell, dict):
+        return None
+    kind = cell.get("type")
+    if kind == "integer":
+        return int(cell.get("value") or 0)
+    if kind == "float":
+        return float(cell.get("value") or 0.0)
+    if kind == "blob":
+        return base64.b64decode(cell.get("base64") or "")
+    if kind == "null" or kind is None:
+        return None
+    return cell.get("value")
+
+
+def _remote_url(raw: str, name: str, schemes: Sequence[str]) -> str:
+    """Validate a credentialed endpoint, refusing plain HTTP off this machine.
+
+    A relay URL decides where a passcode and session token are sent, and a
+    Turso URL carries a database token; both must be TLS unless they point at
+    loopback for local testing.
+    """
+    parsed = urlsplit(raw)
+    if parsed.scheme not in schemes:
+        allowed = " or ".join(f"{scheme}://" for scheme in schemes)
+        raise EnaidError(f"{name} must use {allowed}")
+    if not parsed.hostname:
+        raise EnaidError(f"{name} has no hostname")
+    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme in {"http", "ws"} and not local:
+        raise EnaidError(
+            f"{name} must use https:// (http:// is only allowed for localhost)"
+        )
+    return raw
+
+
+def configure(
+    env: dict[str, str] | None = None,
+    env_file: str | Path | None = None,
+) -> Database:
+    """Pick a backend from the environment, in the documented order.
+
+    A ``.env`` is read only from the installed package, or from the explicit
+    ``env_file`` (``--env-file``). The current working directory is never
+    searched: cloning an untrusted repository must not be able to redirect
+    ``ENAID_API_URL`` or ``GITHUB_CLIENT_ID``.
+    """
+    if env is None:
+        try:
+            from dotenv import load_dotenv
+        except ImportError:  # dotenv is optional; real env vars still work
+            pass
+        else:
+            if env_file is not None:
+                path = Path(env_file)
+                if not path.is_file():
+                    raise EnaidError(f"env file not found: {path}")
+                load_dotenv(path, override=False)
+            else:
+                load_dotenv(PACKAGE_DIR / ".env", override=False)
+
+    global _OWNER_HANDLE, _OWNER_GITHUB_ID
+
+    env = os.environ if env is None else env
+    _OWNER_HANDLE = (env.get("ENAID_OWNER_HANDLE") or "").strip().lstrip("@").lower()
+    _OWNER_GITHUB_ID = None
+    raw_owner_id = (env.get("ENAID_OWNER_GITHUB_ID") or "").strip()
+    if raw_owner_id:
+        try:
+            parsed_owner_id = int(raw_owner_id)
+        except ValueError:
+            raise EnaidError(
+                "ENAID_OWNER_GITHUB_ID must be a numeric github account id"
+            ) from None
+        if parsed_owner_id <= 0:
+            raise EnaidError(
+                "ENAID_OWNER_GITHUB_ID must be a numeric github account id"
+            )
+        _OWNER_GITHUB_ID = parsed_owner_id
+
+    api_url = (env.get("ENAID_API_URL") or "").strip()
+    db_url = (env.get("TURSO_DB_URL") or "").strip()
+    token = (env.get("TURSO_AUTH_TOKEN") or "").strip()
+    if api_url:
+        api_url = _remote_url(api_url, "ENAID_API_URL", ("https", "http"))
+    if db_url:
+        db_url = _remote_url(
+            db_url, "TURSO_DB_URL", ("libsql", "https", "wss", "http", "ws")
+        )
+    offline = (env.get("ENAID_OFFLINE") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+    if offline:
+        return Database(SQLiteBackend(DB_PATH))
+    if api_url:
+        return Database(RelayBackend(api_url))
+    if db_url and token:
+        return Database(TursoBackend(db_url, token))
+    if db_url or token:
+        raise EnaidError("set both TURSO_DB_URL and TURSO_AUTH_TOKEN, or neither")
+
+    # Nothing configured: a fresh clone joins the shared public network.
+    return Database(RelayBackend(DEFAULT_API_URL))
+
+
+# -------------------------------------------------------------------- avatars
+
+DEFAULT_AVATAR = r"""
+      .----------------------.
+     /                        \
+    /  .------------------.    \
+   /  /  enaid@new ~ $     \    \
+  /  /   > whoami           \    \
+ /  /    > _                \    \
+/  /________________________\    \
+|                                |
+|   [ ]                    [ ]   |
+|                                |
+|  ############################  |
+|  #      NEW OPERATOR        #  |
+|  ############################  |
+ \______________________________/
+""".strip("\n")
+
+CRT_AVATAR = r"""
+      ______________________
+     /                      \
+    /  .------------------.  \
+   /  /  enaid@crt ~ $     \  \
+  /  /   > cat /dev/tape    \  \
+ /  /    > _                 \  \
+/  /_________________________\  \
+|                              |
+|   [o]                  [o]   |
+|                              |
+|  ##########################  |
+|  #    60HZ // PHOSPHOR    #  |
+|  ##########################  |
+ \____________________________/
+""".strip("\n")
+
+SKULL_AVATAR = r"""
+        .--------------------.
+       /                      \
+      /   .----------------.   \
+     /   /  .------------.  \   \
+    |   |  /  ##########  \  |   |
+    |   | |  ##  ####  ## |  |   |
+    |   | |  ##########  |  |   |
+    |   |  \  ##########  /  |   |
+    |   |   '------------'   |   |
+    |   |     |_|    |_|     |   |
+     \   \   /|        |\   /   /
+      \   '--' '------' '--'  /
+       \    VISOR // 2077    /
+        '--------------------'
+""".strip("\n")
+
+WIZARD_AVATAR = r"""
+             /\
+            /  \
+           /    \
+          /  /\  \
+         /  /  \  \
+        /  /    \  \
+       /  /  /\  \  \
+      /  /  /  \  \  \
+     /  '--'    '--'  \
+    /    ~ ENAID ~     \
+   |   .-----------------.   |
+   |  / > _               \  |
+   |  |___________________| |
+    \_______________________/
+""".strip("\n")
+
+SEED_USERS = [
+    {
+        "username": "hexwitch",
+        "bio": "systems gremlin. rust, sockets, and bad ideas at 3am.",
+        "ascii_avatar": "@3d:skull",
+        "accent_color": "#ff5f5f",
+        "status": "online",
+    },
+    {
+        "username": "tty_wizard",
+        "bio": "lives in tmux. c and posix until the heat death of the universe.",
+        "ascii_avatar": WIZARD_AVATAR,
+        "accent_color": "#7bd88f",
+        "status": "online",
+    },
+    {
+        "username": "crt_kid",
+        "bio": "crt collector. low-level python, retro hardware, no clouds.",
+        "ascii_avatar": "@3d:knot",
+        "accent_color": "#5fafff",
+        "status": "away",
+    },
+]
+
+SEED_POSTS = [
+    {
+        "author": "tty_wizard",
+        "caption": "trefoil knot, 96 frames, 70-glyph ramp, 24-bit phosphor. pure stdlib math.",
+        "language": "ascii",
+        "minutes_ago": 3,
+        "code_snippet": "@3d:knot:speed=2",
+    },
+    {
+        "author": "hexwitch",
+        "caption": "token bucket in thirty lines. no async runtime, no deps.",
+        "language": "rust",
+        "minutes_ago": 12,
+        "code_snippet": """use std::time::{Duration, Instant};
+
+/// Fixed-capacity token bucket. One token per `refill` interval.
+pub struct Bucket {
+    capacity: f64,
+    tokens: f64,
+    refill: Duration,
+    last: Instant,
+}
+
+impl Bucket {
+    pub fn new(capacity: u32, refill: Duration) -> Self {
+        Self {
+            capacity: capacity as f64,
+            tokens: capacity as f64,
+            refill,
+            last: Instant::now(),
+        }
+    }
+
+    pub fn take(&mut self, n: f64) -> bool {
+        let elapsed = self.last.elapsed().as_secs_f64();
+        let rate = 1.0 / self.refill.as_secs_f64();
+        self.tokens = (self.tokens + elapsed * rate).min(self.capacity);
+        self.last = Instant::now();
+        if self.tokens >= n {
+            self.tokens -= n;
+            true
+        } else {
+            false
+        }
+    }
+}""",
+    },
+    {
+        "author": "tty_wizard",
+        "caption": "read(2) can return less than you asked for. this loop is the fix.",
+        "language": "c",
+        "minutes_ago": 61,
+        "code_snippet": """#include <errno.h>
+#include <unistd.h>
+
+/* Read exactly n bytes, retrying on EINTR and short reads.
+ * Returns bytes read, or -1 on a real error. */
+ssize_t read_full(int fd, void *buf, size_t n) {
+    size_t got = 0;
+
+    while (got < n) {
+        ssize_t rc = read(fd, (char *)buf + got, n - got);
+        if (rc == 0)
+            break;              /* clean EOF */
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;       /* signal, not failure */
+            return -1;
+        }
+        got += (size_t)rc;
+    }
+    return (ssize_t)got;
+}""",
+    },
+    {
+        "author": "crt_kid",
+        "caption": "bounded retry with full jitter. stops hammering dead endpoints.",
+        "language": "python",
+        "minutes_ago": 184,
+        "code_snippet": """import functools
+import random
+import time
+
+
+def backoff(attempts=5, base=0.25, cap=8.0):
+    \"\"\"Retry a callable with exponential backoff and full jitter.\"\"\"
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            for attempt in range(attempts):
+                try:
+                    return fn(*args, **kwargs)
+                except Exception:
+                    if attempt == attempts - 1:
+                        raise
+                    delay = min(cap, base * 2 ** attempt)
+                    time.sleep(random.uniform(0, delay))
+        return wrapper
+    return decorate""",
+    },
+]

@@ -1,0 +1,111 @@
+-- enaid schema -- one file for SQLite and Turso (libsql).
+--
+-- Applied automatically:
+--   * offline mode  -> Database.initialize() executes it against enaid.db
+--   * direct turso  -> executed over /v2/pipeline when the tables are missing
+--   * relay worker  -> executes the same statements once per isolate
+--
+-- Passcodes are never stored: only PBKDF2-HMAC-SHA256
+-- ("pbkdf2_sha256$<iterations>$<salt>$<digest>"). Legacy "sha256$..." rows
+-- still verify and are upgraded on the next correct login.
+-- is_owner marks the official account. A handle matching
+-- ENAID_OWNER_HANDLE no longer grants it: the role comes from an existing
+-- is_owner row, a verified ENAID_OWNER_GITHUB_ID match, or the
+-- ENAID_OWNER_BOOTSTRAP secret. It is never accepted from a client request.
+-- is_mod marks a community moderator the [owner] appointed; the backend sets
+-- it only through the owner-only set_mod action.
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    passcode_hash TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    ascii_avatar TEXT NOT NULL DEFAULT '',
+    accent_color TEXT NOT NULL DEFAULT '#7bd88f',
+    status TEXT NOT NULL DEFAULT 'offline',
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    is_mod INTEGER DEFAULT 0,
+    -- the verified github account id, once an operator signs in with github
+    github_id INTEGER,
+    -- the verified github login, kept so the profile can show who is linked
+    github_login TEXT NOT NULL DEFAULT '',
+    -- 1 closes passcode login: only the linked github account may sign in
+    github_only INTEGER DEFAULT 0,
+    -- comma-separated lowercase badges an [owner] has granted ("vip,bug-hunter");
+    -- earned badges are derived from activity and never stored here
+    extra_badges TEXT NOT NULL DEFAULT '',
+    -- bumped on logout, ban and [mod] demotion: a session token carries the
+    -- version it was minted with, and an older one no longer authenticates
+    token_version INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    caption TEXT NOT NULL,
+    code_snippet TEXT NOT NULL,
+    language TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    yanks INTEGER NOT NULL DEFAULT 0,
+    -- 1 for the one post an [owner] pinned to the top of the feed
+    is_pinned INTEGER DEFAULT 0
+);
+
+-- One row per (operator, post): the first yank bumps posts.yanks, every
+-- later press still copies the snippet but never counts twice.
+CREATE TABLE IF NOT EXISTS post_yanks (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, post_id)
+);
+
+-- Handles a moderator banned for good. The row outlives the account: banned
+-- operators may never register the same handle again, by passcode or github.
+-- banned_by records who issued it ('owner' or 'mod'), so a [mod] can only lift
+-- bans a [mod] issued; the safe default for legacy rows is 'owner'.
+CREATE TABLE IF NOT EXISTS banned_usernames (
+    username TEXT PRIMARY KEY,
+    banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    banned_by TEXT NOT NULL DEFAULT 'owner'
+);
+
+-- Comments on a post. A reply belongs to one post and one author, and can
+-- be removed by that author, a [mod] or an [owner].
+CREATE TABLE IF NOT EXISTS post_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- One row per private message. `is_read` flips when the recipient opens the
+-- inbox; the unread count is derived from it, never stored on the user row.
+CREATE TABLE IF NOT EXISTS direct_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS friendships (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+    PRIMARY KEY (user_id, friend_id),
+    CHECK (user_id != friend_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
+    WHERE github_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_post_yanks_post ON post_yanks (post_id);
+CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, status);
+CREATE INDEX IF NOT EXISTS idx_post_replies_post ON post_replies (post_id, id);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient
+    ON direct_messages (recipient_id, is_read);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
+    ON direct_messages (sender_id, id);
