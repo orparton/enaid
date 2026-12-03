@@ -77,6 +77,8 @@ BADGE_COLORS = {
     "legend": "#ff4d6d",
 }
 CUSTOM_BADGE_COLOR = "#a78bfa"
+# A saved post keeps a quiet gold marker; it is a private note, not a badge.
+SAVED_GOLD = "#d7af5f"
 BOLD_BADGES = frozenset({"owner", "legend", "polymath"})
 # Compact rows keep this many; [ PROFILE ] and [ BADGES ] show them all.
 COMPACT_BADGES = 3
@@ -342,7 +344,7 @@ def reply_badge(post: dict[str, Any]) -> str:
 
 
 # The feed's filter tabs, in the order `tab` cycles through them.
-FILTERS = ("all", "program", "ascii", "random", "friends", "top")
+FILTERS = ("all", "program", "ascii", "random", "friends", "top", "saved")
 
 # ------------------------------------------------------------- sandbox runner
 # The snippet goes to a remote, network-isolated Piston container. This module
@@ -577,13 +579,15 @@ def filter_posts(
     name: str,
     me_id: int = 0,
     friend_ids: Any = (),
+    saved_ids: Any = (),
 ) -> list[dict[str, Any]]:
     """The feed as one filter sees it.
 
     ``all`` keeps the backend's newest-first order, ``top`` re-sorts by the
-    persisted yank count, and ``friends`` is accepted friends plus your own
-    posts. Whatever the filter, a pinned post that survives it sits on top.
-    An unknown name falls back to ``all`` rather than showing nothing.
+    persisted yank count, ``friends`` is accepted friends plus your own posts,
+    and ``saved`` is the operator's private bookmark list. Whatever the filter,
+    a pinned post that survives it sits on top. An unknown name falls back to
+    ``all`` rather than showing nothing.
     """
     if name not in FILTERS:
         name = "all"
@@ -604,6 +608,11 @@ def filter_posts(
         people = {int(uid) for uid in friend_ids} | {int(me_id)}
         return pinned_first(
             [post for post in posts if int(post["user_id"]) in people]
+        )
+    if name == "saved":
+        saved = {int(post_id) for post_id in saved_ids}
+        return pinned_first(
+            [post for post in posts if int(post["id"]) in saved]
         )
     return pinned_first([post for post in posts if post_kind(post) == name])
 
@@ -1438,6 +1447,8 @@ class PostCard(Vertical):
         )
         if pinned(self.post):
             header.append("  [pinned]", style=f"bold {AMBER}")
+        if int(self.post.get("bookmarked") or 0):
+            header.append("  [saved]", style=f"bold {SAVED_GOLD}")
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
         header.append(f"  {yank_badge(self.post)}", style=MUTED)
         header.append(f"  {reply_badge(self.post)}", style=MUTED)

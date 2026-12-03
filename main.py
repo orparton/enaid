@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -47,6 +48,7 @@ from widgets import (
     MUTED,
     ModerationModal,
     filter_posts,
+    post_kind,
     presence_text,
     search_posts,
     ConfirmDeleteModal,
@@ -227,6 +229,113 @@ def sync_delay(idle_for: float) -> float:
         return float(IDLE_SYNC_SECONDS)
     return float(SYNC_SECONDS)
 
+
+# --------------------------------------------------------------- post export
+#
+# `s` writes the selected post to ~/enaid_exports. The extension follows what
+# the post actually is, and the body is the same sanitized text the feed shows:
+# no ANSI/control escapes in a program or random file, SGR colour kept only for
+# ASCII art (where the colour is the art).
+EXPORT_DIR = "enaid_exports"
+EXPORT_EXTENSIONS = {
+    "python": "py",
+    "py": "py",
+    "python3": "py",
+    "javascript": "js",
+    "js": "js",
+    "node": "js",
+    "typescript": "ts",
+    "ts": "ts",
+    "rust": "rs",
+    "rs": "rs",
+    "go": "go",
+    "golang": "go",
+    "c": "c",
+    "cpp": "cpp",
+    "c++": "cpp",
+    "cxx": "cpp",
+    "bash": "sh",
+    "sh": "sh",
+    "shell": "sh",
+    "html": "html",
+    "css": "css",
+}
+# any CSI/OSC introducer counts as ANSI art, even when the feed keeps only
+# SGR colour from the saved file
+_ANSI_RE = re.compile(r"\x1b[\[\]]|\x9b")
+
+
+def export_root() -> Path:
+    """``~/enaid_exports`` (or ``$ENAID_EXPORT_DIR`` for a custom location)."""
+    override = (os.environ.get("ENAID_EXPORT_DIR") or "").strip()
+    return Path(override).expanduser() if override else Path.home() / EXPORT_DIR
+
+
+def export_handle(value: Any) -> str:
+    """A handle safe for one filename, never a path fragment."""
+    handle = re.sub(r"[^a-z0-9_-]+", "_", str(value or "").lower()).strip("_")
+    return handle or "unknown"
+
+
+def export_extension(post: dict[str, Any]) -> str:
+    """The natural extension for this post's kind and language."""
+    kind = post_kind(post)
+    if kind == "ascii":
+        body = str(post.get("code_snippet") or "")
+        if body.lstrip().startswith("window.frames"):
+            return "js"
+        if _ANSI_RE.search(body):
+            return "ans"
+        return "txt"
+    if kind == "random":
+        return "txt"
+    tag = str(post.get("language") or "").strip().lower()
+    tag = tag[1:-1] if tag.startswith("[") and tag.endswith("]") else tag
+    return EXPORT_EXTENSIONS.get(tag, "txt")
+
+
+def export_filename(post: dict[str, Any]) -> str:
+    """``<author>_post_<id>.<ext>``, with both parts sanitized."""
+    post_id = int(post.get("id") or 0)
+    return f"{export_handle(post.get('username'))}_post_{post_id}.{export_extension(post)}"
+
+
+def export_body(post: dict[str, Any]) -> str:
+    """The post's content, sanitized for a file on disk."""
+    raw = str(post.get("code_snippet") or "")
+    text = sanitize_ansi(raw) if post_kind(post) == "ascii" else sanitize_text(raw)
+    return text if text.endswith("\n") else text + "\n"
+
+
+def export_post(post: dict[str, Any], directory: str | Path | None = None) -> Path:
+    """Write one post under ``directory`` (default ``~/enaid_exports``)."""
+    target = Path(directory) if directory is not None else export_root()
+    target.mkdir(parents=True, exist_ok=True)
+    path = target / export_filename(post)
+    path.write_text(export_body(post), encoding="utf-8")
+    return path
+
+
+def export_display(path: str | Path) -> str:
+    """``~/enaid_exports/...`` for a path under the home directory."""
+    try:
+        relative = Path(path).expanduser().resolve().relative_to(Path.home().resolve())
+    except (OSError, ValueError):
+        return str(path)
+    return f"~/{relative}"
+
+
+def _post_ids(values: Any) -> set[int]:
+    """Normalize a private id list from any backend without raising."""
+    ids: set[int] = set()
+    for value in values or ():
+        try:
+            ids.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
 KEYBINDS = [
     ("j/k", "scroll"),
     ("u", "users"),
@@ -237,6 +346,8 @@ KEYBINDS = [
     ("m", "my-profile"),
     ("b", "badges"),
     ("y", "yank"),
+    ("s", "save"),
+    ("*", "bookmark"),
     ("d", "delete"),
     ("r", "reply"),
     ("i", "inbox"),
@@ -310,6 +421,8 @@ def _fingerprint(
         me.get("is_owner", 0),
         me.get("is_mod", 0),
         tuple(me.get("badges") or ()),
+        # a bookmark toggled on another terminal repaints this one's markers
+        tuple(sorted(_post_ids(me.get("bookmarked_post_ids")))),
         int(unread or 0),
         int(alerts or 0),
         tuple(
@@ -523,6 +636,8 @@ class MainScreen(Screen):
         Binding("m", "my_profile", "my-profile", show=False),
         Binding("b", "badges", "badges", show=False),
         Binding("y", "yank_code", "yank", show=False),
+        Binding("s", "save_post", "save", show=False),
+        Binding("asterisk", "toggle_bookmark", "bookmark", show=False),
         Binding("d", "delete_post", "delete", show=False),
         Binding("r", "reply", "reply", show=False),
         Binding("i", "inbox", "inbox", show=False),
@@ -541,6 +656,7 @@ class MainScreen(Screen):
         Binding("4", "pick_filter('random')", "random", show=False),
         Binding("5", "pick_filter('friends')", "friends", show=False),
         Binding("6", "pick_filter('top')", "top", show=False),
+        Binding("7", "pick_filter('saved')", "saved", show=False),
         Binding("ctrl+l", "logout", "logout", show=False),
         Binding("q", "quit_app", "quit", show=False),
     ]
@@ -680,8 +796,12 @@ class MainScreen(Screen):
         friends = [
             int(peer["id"]) for peer in self._peers if peer.get("tag") == "[=]"
         ]
+        saved = _post_ids(me.get("bookmarked_post_ids"))
+        # the marker and the [saved] tab read the same per-post flag
+        for post in posts:
+            post["bookmarked"] = 1 if int(post.get("id") or 0) in saved else 0
         visible = filter_posts(
-            posts, self._filter, int(me.get("id") or 0), friends
+            posts, self._filter, int(me.get("id") or 0), friends, saved
         )
         return search_posts(visible, self._search)
 
@@ -715,17 +835,21 @@ class MainScreen(Screen):
 
     async def _reload_posts(self, flash: str | None = None) -> None:
         db = self.app.db
+        # refresh the operator first: [saved] markers and the saved filter are
+        # rendered from the bookmark list this reload is about to show
+        me = await db.get_user_by_id(self.app.operator["id"])
+        if me is not None:
+            self.app.set_operator(me)
         posts = await db.list_posts()
         self._posts = posts
         await self.feed.load(self._visible(posts))
         self._set_keybar()
         await self._sync_profile()
-        me = await db.get_user_by_id(self.app.operator["id"])
         if me is not None:
             self._unread = await self._unread_count(me["id"])
             self._alerts = await self._alert_count(me["id"])
-            peers = await db.list_users(me["id"])
-            self._peers = peers
+            self._peers = await db.list_users(me["id"])
+            peers = self._peers
             self._fingerprint = _fingerprint(
                 me, posts, peers, self._unread, self._alerts
             )
@@ -1167,6 +1291,40 @@ class MainScreen(Screen):
             self.flash(f"yank not saved: {exc}")
             return
         self.feed.update_yanks(post_id, count)
+
+    # --------------------------------------------------------- export + saves
+
+    def action_save_post(self) -> None:
+        """`s`: write the selected post into ``~/enaid_exports``."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        try:
+            path = export_post(post)
+        except OSError as exc:
+            self.flash(f"save failed: {exc}")
+            return
+        self.flash(f"saved -> {export_display(path)}")
+
+    async def action_toggle_bookmark(self) -> None:
+        """`*`: add or remove the selected post in my private saved list."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        try:
+            bookmarked = await self.app.db.toggle_bookmark(
+                self.app.operator["id"], post["id"]
+            )
+        except EnaidError as exc:
+            self.flash(f"bookmark: {exc}")
+            return
+        self._note_activity()
+        verb = "bookmarked" if bookmarked else "bookmark removed"
+        await self._reload_posts(
+            f"{verb} // @{post['username']} post #{post['id']}"
+        )
 
     # ------------------------------------------------------------------- pinned
 
