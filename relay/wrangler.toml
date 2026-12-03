@@ -1,0 +1,24 @@
+# Deploy the enaid relay for free on Cloudflare Workers.
+#
+#   cd relay
+#   npx wrangler login
+#   npx wrangler secret put TURSO_DB_URL
+#   npx wrangler secret put TURSO_AUTH_TOKEN
+#   npx wrangler secret put ENAID_SESSION_SECRET
+#   npx wrangler deploy
+#
+# Never put the values in this file: `wrangler secret` stores them encrypted on
+# Cloudflare, which is what keeps the public client free of credentials.
+
+name = "enaid-relay"
+main = "worker.js"
+compatibility_date = "2024-11-06"
+
+# Single worker, no bindings, no KV, no D1 -- Turso is reached over plain HTTPS.
+workers_dev = true
+
+# Plain, non-secret vars. The official handle is reserved, but it does not
+# grant [owner] on its own: see ENAID_OWNER_GITHUB_ID, or set the
+# ENAID_OWNER_BOOTSTRAP secret and call the bootstrap_owner action once.
+[vars]
+ENAID_OWNER_HANDLE = "orparton"

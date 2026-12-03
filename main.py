@@ -1,0 +1,1227 @@
+"""enaid - a terminal code-sharing social app."""
+
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+import time
+from typing import Any
+
+from rich.text import Text
+from textual import events, on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
+from textual.screen import Screen
+from textual.theme import Theme
+from textual.widgets import Input, Static
+
+from ascii_anim import sanitize_ansi, sanitize_text
+from db import (
+    HANDLE_RE,
+    HANDLE_RULE,
+    PASSCODE_MIN,
+    Database,
+    EnaidError,
+    configure,
+    is_moderator,
+)
+from widgets import (
+    AMBER,
+    BG,
+    FILTERS,
+    ActionLabel,
+    BadgesModal,
+    FeedPanel,
+    FeedTabs,
+    GitHubLoginModal,
+    HEX_RE,
+    InboxModal,
+    MUTED,
+    ModerationModal,
+    filter_posts,
+    search_posts,
+    ConfirmDeleteModal,
+    EditProfileModal,
+    NewPostModal,
+    PeersPanel,
+    ProfilePanel,
+    RepliesModal,
+    SURFACE,
+    SandboxRunnerModal,
+    runnable_post,
+    sandbox_language,
+    TEXT,
+    badges_text,
+    status_tag,
+)
+
+LOGO = r""" ___ _ __   __ _(_) __| |
+/ _ \ '_ \ / _` | |/ _` |
+|  __/ | | | (_| | | (_| |
+ \___|_| |_|\__,_|_|\__,_|"""
+
+# Below these sizes the stacked left column cannot show the whole portrait
+# next to the peer list (it is too short, or too narrow to fit the art), so
+# the compact layout takes over.
+COMPACT_HEIGHT = 40
+COMPACT_WIDTH = 110
+
+# How often the feed and peer list re-check the backend for other machines.
+# Eight seconds stays responsive, and the relay serves every terminal in a
+# colo from one five-second snapshot, so Turso sees a fraction of those polls.
+# After a minute with no keys the timer stretches to 30s, and after five
+# minutes to 60s, so an idle terminal barely touches the backend.
+SYNC_SECONDS = 8
+IDLE_SYNC_SECONDS = 30
+IDLE_AFTER_SECONDS = 60
+DEEP_IDLE_SYNC_SECONDS = 60
+DEEP_IDLE_AFTER_SECONDS = 300
+
+
+def sync_delay(idle_for: float) -> float:
+    """The sync cadence for a client that has been idle this many seconds."""
+    if idle_for >= DEEP_IDLE_AFTER_SECONDS:
+        return float(DEEP_IDLE_SYNC_SECONDS)
+    if idle_for >= IDLE_AFTER_SECONDS:
+        return float(IDLE_SYNC_SECONDS)
+    return float(SYNC_SECONDS)
+
+KEYBINDS = [
+    ("j/k", "scroll"),
+    ("u", "users"),
+    ("/", "search"),
+    ("n", "new-post"),
+    ("e", "edit-profile"),
+    ("f", "friend"),
+    ("m", "my-profile"),
+    ("b", "badges"),
+    ("y", "yank"),
+    ("d", "delete"),
+    ("r", "reply"),
+    ("i", "inbox"),
+    ("tab", "filter"),
+    ("q", "quit"),
+]
+
+# Only the [owner] and appointed [mod]s can pin or moderate, so these keys
+# appear only there -- inserted just before the tab/quit pair.
+MOD_KEYBINDS = [("p", "pin"), ("x", "mod")]
+MOD_KEYBIND_INDEX = 12
+
+
+def keybar_text(
+    moderator: bool = False, unread: int = 0, runnable: bool = False
+) -> Text:
+    """The footer: every key, plus the unread count and `v` when it applies."""
+    entries: list[tuple[str, str]] = [
+        (keys, f"inbox ({unread})" if keys == "i" and unread > 0 else label)
+        for keys, label in KEYBINDS
+    ]
+    extra = list(MOD_KEYBINDS) if moderator else []
+    if runnable:
+        extra.insert(0, ("v", "run"))
+    if extra:
+        entries[MOD_KEYBIND_INDEX:MOD_KEYBIND_INDEX] = extra
+
+    bar = Text()
+    for index, (keys, label) in enumerate(entries):
+        if index:
+            bar.append("  ", style=MUTED)
+        alert = keys == "i" and unread > 0
+        bar.append(keys, style=f"bold {AMBER}" if alert else f"bold {TEXT}")
+        bar.append(":" + label, style=AMBER if alert else MUTED)
+    return bar
+
+
+def _fingerprint(
+    me: dict[str, Any],
+    posts: list[dict[str, Any]],
+    peers: list[dict[str, Any]],
+    unread: int = 0,
+) -> tuple[Any, ...]:
+    """One comparable value for a whole view of the world.
+
+    The sync timer only rebuilds widgets when this changes, so an idle feed
+    costs nothing and the animation timer is never restarted for no reason.
+    """
+    return (
+        me["id"],
+        me["bio"],
+        me["ascii_avatar"],
+        me["accent_color"],
+        me["status"],
+        me.get("is_owner", 0),
+        me.get("is_mod", 0),
+        tuple(me.get("badges") or ()),
+        int(unread or 0),
+        tuple(
+            (
+                post["id"],
+                post["created_at"],
+                post["caption"],
+                int(post.get("yanks") or 0),
+                int(post.get("is_pinned") or 0),
+                int(post.get("reply_count") or 0),
+            )
+            for post in posts
+        ),
+        tuple(
+            (
+                peer["id"],
+                peer["username"],
+                peer["status"],
+                peer["bio"],
+                peer["ascii_avatar"],
+                peer["accent_color"],
+                peer["tag"],
+                peer.get("is_owner", 0),
+                peer.get("github_id", 0),
+                tuple(peer.get("badges") or ()),
+            )
+            for peer in peers
+        ),
+    )
+
+
+class LoginScreen(Screen):
+    """Handle + passcode login; unknown handles register on first use.
+
+    GitHub is the second door: the device flow proves the github identity, and
+    the relay (or a direct backend) turns it into the same sort of session.
+    """
+
+    # ctrl+g, not g: the handle field has focus and g is a handle character
+    BINDINGS = [
+        Binding("ctrl+q", "quit_app", "quit", show=False),
+        Binding("ctrl+g", "github_login", "github", show=False),
+    ]
+
+    def __init__(self, notice: str = "") -> None:
+        super().__init__()
+        self._busy = False
+        self.notice = notice
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="login-wrap"):
+            with Vertical(id="login-box"):
+                yield Static(Text(LOGO, style=f"bold {TEXT}"), id="login-logo")
+                yield Static(
+                    Text("terminal code social // user login", style=MUTED),
+                    id="login-tag",
+                )
+                yield Static(Text("handle", style=MUTED), classes="field-label")
+                yield Input(
+                    placeholder="@handle  (unknown handles register here)",
+                    max_length=16,
+                    id="login-handle",
+                    classes="compact-input",
+                )
+                yield Static(Text("passcode", style=MUTED), classes="field-label")
+                yield Input(
+                    placeholder=f"{PASSCODE_MIN}+ chars  (verifies, or becomes your passcode)",
+                    password=True,
+                    max_length=128,
+                    id="login-passcode",
+                    classes="compact-input",
+                )
+                yield Static("", id="login-error")
+                yield ActionLabel(
+                    "[ LOGIN WITH GITHUB ]",
+                    widget_id="login-github",
+                    classes="github-button",
+                )
+                yield Static("", id="login-seeds")
+                yield Static(
+                    Text(
+                        "enter: sign in / register   ctrl+g: github   ctrl+q: quit",
+                        style=MUTED,
+                    ),
+                    id="login-hint",
+                )
+
+    async def on_mount(self) -> None:
+        self.query_one("#login-box", Vertical).border_title = Text("[ ENAID // LOGIN ]")
+
+        tag = Text()
+        tag.append("backend  ", style=MUTED)
+        tag.append(self.app.db.label, style=TEXT)
+        if self.app.startup_error:
+            tag.append("\n[!] ", style=TEXT)
+            tag.append(self.app.startup_error, style=MUTED)
+        self.query_one("#login-tag", Static).update(tag)
+        if self.notice:
+            self.query_one("#login-error", Static).update(
+                Text(f"[+] {self.notice}", style=MUTED)
+            )
+
+        self.query_one("#login-handle", Input).focus()
+        await self._show_operators()
+
+    async def _show_operators(self) -> None:
+        seeds = Text()
+        seeds.append("registered users", style=MUTED)
+        try:
+            users = await self.app.db.all_users()
+        except EnaidError as exc:
+            users = []
+            seeds.append(f"\n  [!] {exc}", style=TEXT)
+        for user in users:
+            accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else TEXT
+            status = sanitize_text(user["status"])
+            seeds.append("\n  ")
+            seeds.append(
+                status_tag(status),
+                style=TEXT if status == "online" else MUTED,
+            )
+            seeds.append(f" @{sanitize_text(user['username'])}", style=accent)
+            seeds.append(f"  {status}", style=MUTED)
+        self.query_one("#login-seeds", Static).update(seeds)
+
+    def _error(self, message: str) -> None:
+        self.query_one("#login-error", Static).update(Text(f"[!] {message}", style=TEXT))
+
+    def action_github_login(self) -> None:
+        self.app.push_screen(GitHubLoginModal(), self._after_github)
+
+    @on(ActionLabel.Pressed, "#login-github")
+    def github_button_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self.action_github_login()
+
+    def _after_github(self, token: str | None) -> None:
+        if token:
+            self.run_worker(self._complete_github(token), group="login")
+
+    async def _complete_github(self, token: str) -> None:
+        """Swap the device-flow token for a signed-in operator."""
+        if self._busy:
+            return
+        self._busy = True
+        self.query_one("#login-error", Static).update(Text(""))
+        try:
+            user = await self.app.db.github_login(token)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+        finally:
+            self._busy = False
+
+        self.app.set_operator(user)
+        self.app.switch_screen(MainScreen())
+
+    @on(Input.Submitted)
+    async def handle_login(self, event: Input.Submitted) -> None:
+        if event.input.id == "login-handle":
+            self.query_one("#login-passcode", Input).focus()
+            return
+        await self._submit()
+
+    async def _submit(self) -> None:
+        if self._busy:
+            return
+
+        handle = self.query_one("#login-handle", Input).value.strip().lstrip("@")
+        passcode = self.query_one("#login-passcode", Input).value
+
+        if not HANDLE_RE.fullmatch(handle):
+            self._error(HANDLE_RULE)
+            self.query_one("#login-handle", Input).focus()
+            return
+        if len(passcode) < PASSCODE_MIN:
+            self._error(f"passcode must be at least {PASSCODE_MIN} chars")
+            self.query_one("#login-passcode", Input).focus()
+            return
+
+        self._busy = True
+        self.query_one("#login-error", Static).update(Text(""))
+        try:
+            user = await self.app.db.login_or_register(handle, passcode)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+        finally:
+            self._busy = False
+
+        self.app.set_operator(user)
+        self.app.switch_screen(MainScreen())
+
+    def action_quit_app(self) -> None:
+        self.app.exit()
+
+
+class MainScreen(Screen):
+    """Feed, profile, peers, and the keybind bar."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "scroll", show=False),
+        Binding("down", "cursor_down", "scroll", show=False),
+        Binding("k", "cursor_up", "scroll", show=False),
+        Binding("up", "cursor_up", "scroll", show=False),
+        Binding("n", "new_post", "new-post", show=False),
+        Binding("e", "edit_profile", "edit-profile", show=False),
+        Binding("f", "friend", "friend", show=False),
+        Binding("m", "my_profile", "my-profile", show=False),
+        Binding("b", "badges", "badges", show=False),
+        Binding("y", "yank_code", "yank", show=False),
+        Binding("d", "delete_post", "delete", show=False),
+        Binding("r", "reply", "reply", show=False),
+        Binding("i", "inbox", "inbox", show=False),
+        Binding("v", "run_sandbox", "run", show=False),
+        Binding("x", "mod", "mod", show=False),
+        Binding("p", "pin_post", "pin", show=False),
+        Binding("u", "focus_users", "users", show=False),
+        Binding("slash", "search", "search", show=False),
+        Binding("escape", "clear_search", "clear", show=False),
+        Binding("tab", "cycle_filter", "filter", show=False),
+        Binding("1", "pick_filter('all')", "all", show=False),
+        Binding("2", "pick_filter('program')", "program", show=False),
+        Binding("3", "pick_filter('ascii')", "ascii", show=False),
+        Binding("4", "pick_filter('random')", "random", show=False),
+        Binding("5", "pick_filter('friends')", "friends", show=False),
+        Binding("6", "pick_filter('top')", "top", show=False),
+        Binding("ctrl+l", "logout", "logout", show=False),
+        Binding("q", "quit_app", "quit", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pinned_self = False
+        self._flash_timer: Any = None
+        self._compact = False
+        self._syncing = False
+        self._sync_error: str | None = None
+        self._fingerprint: tuple[Any, ...] | None = None
+        # which feed filter is showing, and the peers it needs for [friends]
+        self._filter = "all"
+        self._peers: list[dict[str, Any]] = []
+        # posts this session already counted, so a repeat `y` copies without
+        # bumping the badge a second time
+        self._yanked: set[int] = set()
+        # the last snapshot the feed was built from, so `/` can narrow it live
+        self._posts: list[dict[str, Any]] = []
+        self._search = ""
+        # a directory pick pins [ PROFILE ] to that operator until `m`
+        self._profile_user_id: int | None = None
+        # unread DMs, shown in the footer and refreshed on every sync tick
+        self._unread = 0
+        # adaptive polling: full speed while the keyboard is in use, slower
+        # once nobody has touched it for a while
+        self._sync_timer: Any = None
+        self._sync_interval = float(SYNC_SECONDS)
+        self._last_activity = time.monotonic()
+
+    @property
+    def profile(self) -> ProfilePanel:
+        return self.query_one(ProfilePanel)
+
+    @property
+    def peers(self) -> PeersPanel:
+        return self.query_one("#peers", PeersPanel)
+
+    @property
+    def feed(self) -> FeedPanel:
+        return self.query_one(FeedPanel)
+
+    def compose(self) -> ComposeResult:
+        yield Horizontal(
+            Static(Text("enaid v0.1", style=f"bold {TEXT}"), id="brand"),
+            Static("", id="who"),
+            id="topbar",
+        )
+        with Horizontal(id="body"):
+            with Vertical(id="left"):
+                yield ProfilePanel()
+                yield PeersPanel()
+            with Vertical(id="right"):
+                yield FeedTabs()
+                yield Input(
+                    placeholder="search posts  //  word, [language], @handle   esc clears",
+                    id="feed-search",
+                    classes="compact-input",
+                )
+                yield FeedPanel()
+                yield PeersPanel(widget_id="peers-dock")
+        yield Static(keybar_text(), id="keybar")
+
+    async def on_mount(self) -> None:
+        self._apply_compact(self._is_compact(self.app.size.width, self.app.size.height))
+        self.query_one("#feed-search", Input).display = False
+        self._set_keybar()
+        self.set_focus(None)
+        self.feed.set_filter(self._filter)
+        await self._reload_all()
+        self._schedule_sync()
+
+    # ---------------------------------------------------------------- layout
+
+    def _is_compact(self, width: int, height: int) -> bool:
+        return height < COMPACT_HEIGHT or width < COMPACT_WIDTH
+
+    def _apply_compact(self, compact: bool) -> None:
+        """Swap between the stacked left column and the short-screen fallback."""
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.query_one("#body", Horizontal).set_class(compact, "compact")
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_compact(self._is_compact(event.size.width, event.size.height))
+
+    def on_screen_suspend(self, event: events.ScreenSuspend) -> None:
+        self.profile.pause_animation()
+        self.feed.pause_animation()
+
+    def on_screen_resume(self, event: events.ScreenResume) -> None:
+        self.profile.resume_animation()
+        self.feed.resume_animation()
+
+    # ------------------------------------------------------------------ data
+
+    def _set_keybar(self) -> None:
+        """Repaint the footer, including the unread count and `v:run`."""
+        try:
+            self.query_one("#keybar", Static).update(
+                keybar_text(
+                    is_moderator(self.app.operator or {}),
+                    self._unread,
+                    runnable_post(self.feed.current_post()),
+                )
+            )
+        except NoMatches:
+            pass
+
+    async def _unread_count(self, me_id: int) -> int:
+        try:
+            return max(0, int(await self.app.db.unread_dm_count(int(me_id))))
+        except EnaidError:
+            return 0
+
+    def _who_text(self, user: dict[str, Any]) -> Text:
+        who = Text()
+        who.append(f"@{user['username']}", style=f"bold {TEXT}")
+        who.append("  [ONLINE]", style=TEXT)
+        who.append_text(badges_text(user, limit=3))
+        return who
+
+    def _visible(self, posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The posts the active filter and live search show, in order."""
+        me = self.app.operator or {}
+        friends = [
+            int(peer["id"]) for peer in self._peers if peer.get("tag") == "[=]"
+        ]
+        visible = filter_posts(
+            posts, self._filter, int(me.get("id") or 0), friends
+        )
+        return search_posts(visible, self._search)
+
+    async def _reload_all(
+        self, select_id: int | None = None, flash: str | None = None
+    ) -> None:
+        db = self.app.db
+        me = await db.get_user_by_id(self.app.operator["id"])
+        if me is None:
+            return
+        posts = await db.list_posts()
+        peers = await db.list_users(me["id"])
+        self._posts = posts
+        self._peers = peers
+        self._unread = await self._unread_count(me["id"])
+        self.app.set_operator(me)
+        self._fingerprint = _fingerprint(me, posts, peers, self._unread)
+        self.query_one("#who", Static).update(self._who_text(me))
+        await self.feed.load(self._visible(posts), select_id=select_id)
+        await self._load_peers(peers)
+        await self._sync_profile()
+        if flash:
+            self.flash(flash)
+        else:
+            self._set_keybar()
+
+    async def _reload_posts(self, flash: str | None = None) -> None:
+        db = self.app.db
+        posts = await db.list_posts()
+        self._posts = posts
+        await self.feed.load(self._visible(posts))
+        self._set_keybar()
+        await self._sync_profile()
+        me = await db.get_user_by_id(self.app.operator["id"])
+        if me is not None:
+            self._unread = await self._unread_count(me["id"])
+            peers = await db.list_users(me["id"])
+            self._peers = peers
+            self._fingerprint = _fingerprint(me, posts, peers, self._unread)
+        if flash:
+            self.flash(flash)
+        else:
+            self._set_keybar()
+
+    async def _refresh_social(self) -> None:
+        db = self.app.db
+        me = await db.get_user_by_id(self.app.operator["id"])
+        if me is None:
+            return
+        self.app.set_operator(me)
+        self._unread = await self._unread_count(me["id"])
+        peers = await db.list_users(me["id"])
+        self._peers = peers
+        await self._load_peers(peers)
+        await self._sync_profile()
+        self._fingerprint = _fingerprint(
+            me, await db.list_posts(), peers, self._unread
+        )
+
+    # --------------------------------------------------------------- live sync
+
+    def on_key(self, event: events.Key) -> None:
+        """Any keypress means someone is here: poll at the full rate again."""
+        self._note_activity()
+
+    def _note_activity(self) -> None:
+        """A keypress, post, reply or DM just happened."""
+        self._last_activity = time.monotonic()
+        if not self.is_mounted:
+            return
+        if self._sync_interval != SYNC_SECONDS or self._sync_timer is None:
+            self._schedule_sync(SYNC_SECONDS)
+
+    def _sync_delay(self) -> float:
+        """8s while in use, 30s after a keyless minute, 60s after five."""
+        return sync_delay(time.monotonic() - self._last_activity)
+
+    def _schedule_sync(self, delay: float | None = None) -> None:
+        """Queue the next sync, replacing any tick still waiting."""
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+            self._sync_timer = None
+        self._sync_interval = self._sync_delay() if delay is None else float(delay)
+        self._sync_timer = self.set_timer(self._sync_interval, self._sync_tick)
+
+    def _sync_tick(self) -> None:
+        """Heartbeat: pull the shared feed, re-arming at the current cadence."""
+        self._sync_timer = None
+        self._schedule_sync()
+        if self._syncing or not self.is_mounted:
+            return
+        if self.app.screen is not self:
+            return  # a modal is open; never rebuild the feed under it
+        self._syncing = True
+        self.run_worker(self._sync_remote(), group="sync")
+
+    async def _sync_remote(self) -> None:
+        """Refresh, then touch the UI only when something actually changed."""
+        try:
+            db = self.app.db
+            await db.refresh()
+            me = await db.get_user_by_id(self.app.operator["id"])
+            if me is None:
+                return
+            posts = await db.list_posts()
+            peers = await db.list_users(me["id"])
+            unread = await self._unread_count(me["id"])
+
+            fingerprint = _fingerprint(me, posts, peers, unread)
+            if fingerprint == self._fingerprint:
+                self._sync_error = None
+                return
+
+            selected = self.feed.current_post()
+            select_id = selected["id"] if selected else None
+            self._fingerprint = fingerprint
+            self._sync_error = None
+            self._posts = posts
+            self._peers = peers
+            self._unread = unread
+            self.app.set_operator(me)
+            self.query_one("#who", Static).update(self._who_text(me))
+            await self.feed.load(self._visible(posts), select_id=select_id)
+            await self._load_peers(peers)
+            await self._sync_profile()
+            self._set_keybar()
+        except EnaidError as exc:
+            message = str(exc)
+            if message != self._sync_error:
+                self._sync_error = message
+                self.flash(f"sync: {message}")
+        except Exception:
+            pass  # a dropped sync must never take the app down
+        finally:
+            self._syncing = False
+
+    async def _load_peers(self, peers: list[dict[str, Any]]) -> None:
+        """Both peer panels exist; only one is shown per layout mode."""
+        for panel in self.query(PeersPanel):
+            await panel.load(peers)
+
+    async def _sync_profile(self, post: dict[str, Any] | None = None) -> None:
+        if post is None:
+            post = self.feed.current_post()
+
+        db = self.app.db
+        if self._profile_user_id is not None:
+            # a directory pick outranks both the feed cursor and `m`
+            user = await db.get_user_by_id(self._profile_user_id)
+        elif self._pinned_self or post is None:
+            user = await db.get_user_by_id(self.app.operator["id"])
+        else:
+            user = await db.get_user_by_id(post["user_id"])
+
+        if user is not None:
+            self.profile.show(user, await db.friend_count(user["id"]))
+
+    @on(FeedPanel.SelectionChanged)
+    async def feed_selection_changed(self, event: FeedPanel.SelectionChanged) -> None:
+        self._set_keybar()
+        if self._profile_user_id is None and not self._pinned_self:
+            await self._sync_profile(event.post)
+
+    # --------------------------------------------------------------- actions
+
+    def action_cursor_down(self) -> None:
+        self.feed.step(1)
+
+    def action_cursor_up(self) -> None:
+        self.feed.step(-1)
+
+    # ----------------------------------------------------------------- filters
+
+    def action_cycle_filter(self) -> None:
+        """`tab`: all -> program -> ascii -> random -> friends -> top -> all."""
+        index = FILTERS.index(self._filter) if self._filter in FILTERS else 0
+        self._set_filter(FILTERS[(index + 1) % len(FILTERS)])
+
+    def action_pick_filter(self, name: str) -> None:
+        """`1`-`6`: jump straight to one filter."""
+        self._set_filter(name)
+
+    @on(FeedTabs.Selected)
+    def feed_tab_selected(self, event: FeedTabs.Selected) -> None:
+        event.stop()
+        self._set_filter(event.value)
+
+    def _set_filter(self, name: str) -> None:
+        name = name if name in FILTERS else "all"
+        self._filter = name
+        try:
+            self.query_one(FeedTabs).set_value(name)
+        except NoMatches:
+            pass
+        self.feed.set_filter(name)
+        self.run_worker(self._apply_filter(), group="posts")
+
+    async def _apply_filter(self) -> None:
+        """Re-render the feed under the new filter, newest selection first."""
+        try:
+            posts = await self.app.db.list_posts()
+        except EnaidError as exc:
+            self.flash(f"filter: {exc}")
+            return
+        self._posts = posts
+        visible = self._visible(posts)
+        await self.feed.load(visible)
+        self._set_keybar()
+        await self._sync_profile()
+        count = len(visible)
+        self.flash(f"filter: {self._filter} // {count} post{'s' if count != 1 else ''}")
+
+    def action_new_post(self) -> None:
+        self.app.push_screen(NewPostModal(), self._after_new_post)
+
+    def _after_new_post(self, result: dict[str, Any] | None) -> None:
+        self._note_activity()
+        if not result:
+            return
+        self.run_worker(self._publish_post(result), group="posts")
+
+    async def _publish_post(self, result: dict[str, Any]) -> None:
+        self._note_activity()
+        try:
+            await self.app.db.add_post(
+                self.app.operator["id"],
+                result["caption"],
+                result["code"],
+                result["language"],
+            )
+        except EnaidError as exc:
+            self.flash(f"post failed: {exc}")
+            return
+        await self._reload_posts("post published")
+
+    async def action_edit_profile(self) -> None:
+        user = await self.app.db.get_user_by_id(self.app.operator["id"])
+        if user is not None:
+            self.app.push_screen(
+                EditProfileModal(
+                    user,
+                    on_linked=self._github_linked,
+                    on_delete=self._delete_account,
+                ),
+                self._after_edit_profile,
+            )
+
+    def _after_edit_profile(self, result: dict[str, Any] | None) -> None:
+        self._note_activity()
+        if not result:
+            return
+        self.run_worker(self._save_profile(result), group="profile")
+
+    def _delete_account(self) -> None:
+        """The [ EDIT PROFILE ] card confirmed: erase this operator for good."""
+        self.run_worker(self._purge_account(), group="profile")
+
+    async def _purge_account(self) -> None:
+        try:
+            await self.app.db.delete_account(self.app.operator["id"])
+        except (EnaidError, sqlite3.Error) as exc:
+            self.flash(f"account not deleted: {exc}")
+            return
+
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+            self._sync_timer = None
+        self.app.set_operator({})
+        self.app.switch_screen(
+            LoginScreen(notice="your account has been deleted")
+        )
+
+    def _github_linked(self, user: dict[str, Any]) -> None:
+        """A link completed under the modal: rebuild so [gh] shows at once."""
+        self.app.set_operator(user)
+        self.run_worker(self._reload_after_link(), group="profile")
+
+    async def _reload_after_link(self) -> None:
+        selected = self.feed.current_post()
+        select_id = selected["id"] if selected else None
+        await self._reload_all(
+            select_id=select_id, flash="github linked // [gh] earned"
+        )
+
+    async def _save_profile(self, result: dict[str, Any]) -> None:
+        db = self.app.db
+        fields: dict[str, Any] = {
+            "bio": result["bio"],
+            "ascii_avatar": result["ascii_avatar"],
+            "accent_color": result["accent_color"],
+            "status": result["status"],
+        }
+        if result.get("github_only") is not None:
+            fields["github_only"] = result["github_only"]
+        try:
+            await db.update_profile(self.app.operator["id"], **fields)
+        except EnaidError as exc:
+            self.flash(f"profile not saved: {exc}")
+            return
+
+        user = await db.get_user_by_id(self.app.operator["id"])
+        if user is not None:
+            self.app.set_operator(user)
+        selected = self.feed.current_post()
+        select_id = selected["id"] if selected else None
+        await self._reload_all(select_id=select_id, flash="profile updated")
+
+    def _focused_peer(self) -> dict[str, Any] | None:
+        """The [ USERS ] row keys act on, while that panel has focus."""
+        try:
+            panel = self._peer_panel()
+        except NoMatches:
+            return None
+        if not panel.has_focus:
+            return None
+        return panel.current_peer()
+
+    async def action_friend(self) -> None:
+        """`f`: friend the directory's selection, or the selected post's author."""
+        peer = self._focused_peer()
+        if peer is not None:
+            await self._friend_with(
+                int(peer["id"]), str(peer["username"]), "that user is you"
+            )
+            return
+
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        await self._friend_with(
+            int(post["user_id"]), str(post["username"]), "that post is yours"
+        )
+
+    async def _friend_with(
+        self, user_id: int, handle: str, own_message: str
+    ) -> None:
+        if user_id == int(self.app.operator["id"]):
+            self.flash(own_message)
+            return
+
+        try:
+            result = await self.app.db.friend_action(
+                self.app.operator["id"], user_id
+            )
+        except EnaidError as exc:
+            self.flash(f"friend: {exc}")
+            return
+        messages = {
+            "sent": f"friend request sent to @{handle}",
+            "accepted": f"friend request from @{handle} accepted",
+            "already": f"already friends with @{handle}",
+            "pending": f"request to @{handle} already pending",
+        }
+        self.flash(messages.get(result, "no friendship change"))
+        if result in ("sent", "accepted"):
+            self.run_worker(self._refresh_social(), group="social")
+
+    async def action_badges(self) -> None:
+        """`b`: the badge grid for whoever's profile is showing."""
+        db = self.app.db
+        post = self.feed.current_post()
+        if self._pinned_self or post is None:
+            user = await db.get_user_by_id(self.app.operator["id"])
+        else:
+            user = await db.get_user_by_id(post["user_id"])
+        if user is None:
+            self.flash("no operator selected")
+            return
+        friends = await db.friend_count(user["id"])
+        self.app.push_screen(BadgesModal(user, friends))
+
+    async def action_my_profile(self) -> None:
+        if self._profile_user_id is not None:
+            # `m` is the way back from a directory pick
+            self._profile_user_id = None
+            self._pinned_self = True
+        else:
+            self._pinned_self = not self._pinned_self
+        await self._sync_profile()
+        if self._pinned_self:
+            self.flash(f"profile pinned to @{self.app.operator['username']}")
+        else:
+            post = self.feed.current_post()
+            if post is not None:
+                self.flash(f"profile follows feed // @{post['username']}")
+            else:
+                self.flash("profile follows feed")
+
+    def action_run_sandbox(self) -> None:
+        """`v`: run the selected program in the remote, isolated sandbox."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        language = str(post.get("language") or "")
+        if sandbox_language(language) is None:
+            self.flash(f"run: {sanitize_text(language)} is not supported")
+            return
+        if not runnable_post(post):
+            self.flash("that post has no code to run")
+            return
+        self.app.push_screen(SandboxRunnerModal(post))
+
+    def action_delete_post(self) -> None:
+        """Ask once, then remove the selected post from the shared feed."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        if post["user_id"] != self.app.operator["id"] and not is_moderator(
+            self.app.operator
+        ):
+            self.flash("only the author or a moderator can delete that post")
+            return
+        post_id = post["id"]
+        self.app.push_screen(
+            ConfirmDeleteModal(post),
+            lambda confirmed: self._after_delete(confirmed, post_id),
+        )
+
+    def _after_delete(self, confirmed: bool | None, post_id: int) -> None:
+        self._note_activity()
+        if not confirmed:
+            self.flash("delete cancelled")
+            return
+        self.run_worker(self._delete_post(post_id), group="posts")
+
+    async def _delete_post(self, post_id: int) -> None:
+        try:
+            await self.app.db.delete_post(self.app.operator["id"], post_id)
+        except EnaidError as exc:
+            self.flash(f"delete failed: {exc}")
+            return
+        await self._reload_posts("post deleted")
+
+    def action_yank_code(self) -> None:
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        # clipboard text is pasted into shells: keep SGR colour, lose escapes
+        code = sanitize_ansi(post["code_snippet"])
+        self.app.copy_to_clipboard(code)
+        lines = len(code.splitlines())
+
+        # your own snippet still lands on the clipboard, but it never counts as
+        # a yank for you or toward your own [yanked] badge
+        if int(post["user_id"]) == int(self.app.operator["id"]):
+            self.flash(
+                f"your own post // {lines} lines -> clipboard (not counted)"
+            )
+            return
+
+        # optimistic badge first: one bump per post per session, then the
+        # backend's dedup table decides what the stored number really is
+        post_id = int(post["id"])
+        if post_id not in self._yanked:
+            self._yanked.add(post_id)
+            self.feed.update_yanks(post_id, int(post.get("yanks") or 0) + 1)
+        self.flash(f"yanked @{post['username']} // {lines} lines -> clipboard")
+        self.run_worker(self._sync_yank(post_id), group="yanks")
+
+    async def _sync_yank(self, post_id: int) -> None:
+        """Persist one yank in the background and adopt the stored count."""
+        try:
+            count = await self.app.db.yank_post(
+                self.app.operator["id"], post_id
+            )
+        except EnaidError as exc:
+            self.flash(f"yank not saved: {exc}")
+            return
+        self.feed.update_yanks(post_id, count)
+
+    # ------------------------------------------------------------------- pinned
+
+    async def action_pin_post(self) -> None:
+        """`p`: [owner]/[mod] pin/unpin of the selected post."""
+        if not is_moderator(self.app.operator):
+            self.flash("only an [owner] or [mod] can pin a post")
+            return
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        try:
+            pinned = await self.app.db.pin_post(
+                self.app.operator["id"], post["id"]
+            )
+        except EnaidError as exc:
+            self.flash(f"pin: {exc}")
+            return
+        await self._reload_posts(
+            "post pinned to the top" if pinned else "post unpinned"
+        )
+
+    # -------------------------------------------------------------------- users
+
+    def _peer_panel(self) -> PeersPanel:
+        """Whichever directory is on screen: the dock replaces it when compact."""
+        return self.query_one("#peers-dock" if self._compact else "#peers", PeersPanel)
+
+    def action_focus_users(self) -> None:
+        """`u`: move focus between the feed and the user directory."""
+        try:
+            panel = self._peer_panel()
+        except NoMatches:
+            return
+        if panel.has_focus:
+            self.feed.focus()
+            self.flash("feed focused")
+            return
+        panel.focus()
+        peer = panel.current_peer()
+        if peer is not None:
+            self.flash(f"users focused // @{peer['username']}")
+        else:
+            self.flash("users focused")
+
+    @on(PeersPanel.Activated)
+    async def peer_activated(self, event: PeersPanel.Activated) -> None:
+        """Enter (or a click) on a directory row loads that operator."""
+        event.stop()
+        self._profile_user_id = int(event.peer["id"])
+        self._pinned_self = False
+        await self._sync_profile()
+        self.flash(f"profile // @{event.peer['username']}")
+
+    # ------------------------------------------------------------------- search
+
+    def action_search(self) -> None:
+        """`/`: open the compact live-search bar above the feed."""
+        search = self.query_one("#feed-search", Input)
+        search.display = True
+        search.focus()
+
+    @on(Input.Changed, "#feed-search")
+    async def feed_search_changed(self, event: Input.Changed) -> None:
+        """Every keystroke narrows the feed; no backend round trip needed."""
+        event.stop()
+        if event.value == self._search:
+            return
+        self._search = event.value
+        await self.feed.load(self._visible(self._posts))
+        self._set_keybar()
+
+    @on(Input.Submitted, "#feed-search")
+    def feed_search_submitted(self, event: Input.Submitted) -> None:
+        """Enter keeps the term and gives the keyboard back to the feed."""
+        event.stop()
+        self.query_one("#feed-search", Input).display = False
+        self.set_focus(self.feed)
+
+    async def action_clear_search(self) -> None:
+        """`esc`: drop the term, close the bar, and show the whole feed again."""
+        search = self.query_one("#feed-search", Input)
+        if not self._search and not search.display:
+            return
+        self._search = ""
+        search.value = ""
+        search.display = False
+        self.set_focus(self.feed)
+        await self.feed.load(self._visible(self._posts))
+        self._set_keybar()
+
+    def action_quit_app(self) -> None:
+        self.app.exit()
+
+    def action_logout(self) -> None:
+        """`ctrl+l`: revoke this session and return to the login screen."""
+        self.run_worker(self._logout(), group="logout")
+
+    async def _logout(self) -> None:
+        me = self.app.operator or {}
+        try:
+            if me.get("id"):
+                await self.app.db.logout(int(me["id"]))
+        except EnaidError as exc:
+            # the token is dead locally either way; the relay may be offline
+            self.flash(str(exc))
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+            self._sync_timer = None
+        self.app.operator = None
+        self.app.switch_screen(LoginScreen("signed out"))
+
+    # ------------------------------------------------------------------ flash
+
+    def flash(self, message: str) -> None:
+        bar = self.query_one("#keybar", Static)
+        bar.update(Text(f">> {sanitize_text(message)}", style="reverse"))
+        if self._flash_timer is not None:
+            self._flash_timer.stop()
+        self._flash_timer = self.set_timer(2.5, self._restore_keybar)
+
+    def _restore_keybar(self) -> None:
+        if self.is_mounted:
+            self._set_keybar()
+
+    # ------------------------------------------------------------------- v0.3
+
+    def action_reply(self) -> None:
+        """`r`: open the selected post's [ REPLIES ] thread."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        self.app.push_screen(
+            RepliesModal(post, self.app.operator or {}), self._after_replies
+        )
+
+    def _after_replies(self, changed: bool | None) -> None:
+        self._note_activity()
+        if changed:
+            self.run_worker(self._reload_posts("replies updated"), group="replies")
+        else:
+            self._set_keybar()
+
+    def action_inbox(self) -> None:
+        """`i`: the two-pane private inbox."""
+        self.app.push_screen(InboxModal(self.app.operator or {}), self._after_inbox)
+
+    def _after_inbox(self, changed: bool | None) -> None:
+        self._note_activity()
+        self.run_worker(
+            self._reload_all(flash="inbox updated" if changed else None),
+            group="inbox",
+        )
+
+    def action_mod(self) -> None:
+        """`x`: the moderation console, open to the [owner] and [mod]s."""
+        if not is_moderator(self.app.operator or {}):
+            self.flash("only an [owner] or [mod] can open moderation")
+            return
+        self.app.push_screen(
+            ModerationModal(self.app.operator or {}), self._after_mod
+        )
+
+    def _after_mod(self, changed: bool | None) -> None:
+        self._note_activity()
+        if changed:
+            self.run_worker(
+                self._reload_all(flash="moderation updated"), group="mod"
+            )
+        else:
+            self._set_keybar()
+
+
+class EnaidApp(App[None]):
+    CSS_PATH = "enaid.tcss"
+    TITLE = "enaid"
+
+    def __init__(self, env_file: str | None = None) -> None:
+        super().__init__()
+        self.startup_error: str | None = None
+        self.operator: dict[str, Any] | None = None
+        try:
+            self.db = configure(env_file=env_file)
+        except EnaidError as exc:
+            # misconfigured .env: keep the app usable and show the reason
+            self.startup_error = str(exc)
+            self.db = Database()
+
+    async def on_mount(self) -> None:
+        self.register_theme(
+            Theme(
+                name="enaid",
+                primary=AMBER,
+                secondary=MUTED,
+                warning=AMBER,
+                error=AMBER,
+                success=TEXT,
+                accent=TEXT,
+                foreground=TEXT,
+                background=BG,
+                surface=SURFACE,
+                panel=BG,
+                boost=SURFACE,
+                dark=True,
+            )
+        )
+        self.theme = "enaid"
+        try:
+            await self.db.connect()
+            await self.db.initialize()
+        except EnaidError as exc:
+            self.startup_error = str(exc)
+        self.push_screen(LoginScreen())
+
+    async def on_unmount(self) -> None:
+        await self.db.close()
+
+    def set_operator(self, user: dict[str, Any]) -> None:
+        self.operator = user
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the app; ``--env-file`` is the only file a login may be read from."""
+    parser = argparse.ArgumentParser(prog="enaid", add_help=True)
+    parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        default=None,
+        help="read configuration from this file instead of the package .env",
+    )
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    EnaidApp(env_file=args.env_file).run()
+
+
+if __name__ == "__main__":
+    main()
