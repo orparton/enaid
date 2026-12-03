@@ -1410,6 +1410,14 @@ class SQLiteBackend:
             for user in users
         ]
 
+    def _bookmarked_ids(self, user_id: int) -> list[int]:
+        """The post ids one operator saved; never another operator's list."""
+        rows = self.conn.execute(
+            "SELECT post_id FROM post_bookmarks WHERE user_id = ? ORDER BY post_id",
+            (int(user_id),),
+        ).fetchall()
+        return [int(row["post_id"]) for row in rows]
+
     async def get_user(self, username: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
@@ -1425,7 +1433,11 @@ class SQLiteBackend:
         ).fetchone()
         if row is None:
             return None
-        return self._decorate([_public_user(row)])[0]
+        user = self._decorate([_public_user(row)])[0]
+        # bookmarks belong to the row they were saved under, so asking for one
+        # operator can only ever return that operator's own list
+        user["bookmarked_post_ids"] = self._bookmarked_ids(int(user_id))
+        return user
 
     async def all_users(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -2224,7 +2236,30 @@ class SQLiteBackend:
         ).fetchone()
         return int((row["yanks"] if row else 0) or 0)
 
-    async def ban_user(self, actor_id: int, user_id: int) -> None:
+    async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
+        """Toggle one private bookmark, scoped to this operator's own row."""
+        post_id = int(post_id)
+        found = self.conn.execute(
+            "SELECT id FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that post is already gone")
+
+        with self.conn:
+            removed = self.conn.execute(
+                "DELETE FROM post_bookmarks WHERE user_id = ? AND post_id = ?",
+                (int(user_id), post_id),
+            )
+            if int(removed.rowcount or 0) > 0:
+                return False
+            self.conn.execute(
+                "INSERT INTO post_bookmarks (user_id, post_id) VALUES (?, ?)",
+                (int(user_id), post_id),
+            )
+        return True
+
+    async def ban_user(
+        self, actor_id: int, user_id: int) -> None:
         """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = self.conn.execute(
             "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
@@ -2627,6 +2662,14 @@ class StateBackend:
     async def yank_post(self, user_id: int, post_id: int) -> int:
         raise NotImplementedError
 
+    async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
+        """Add this post to the caller's private saved list, or remove it.
+
+        Returns whether the post is bookmarked afterwards. Implementations
+        key every statement on ``user_id``, so the list is private per row.
+        """
+        raise NotImplementedError
+
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         raise NotImplementedError
 
@@ -2929,10 +2972,24 @@ class TursoBackend(StateBackend):
         client's next ``refresh()``.
         """
         found = await self._batch(
-            [("SELECT * FROM users WHERE id = ?", (int(user_id),))]
+            [
+                ("SELECT * FROM users WHERE id = ?", (int(user_id),)),
+                (
+                    "SELECT post_id FROM post_bookmarks"
+                    " WHERE user_id = ? ORDER BY post_id",
+                    (int(user_id),),
+                ),
+            ]
         )
         rows = found[0]["rows"]
-        return dict(rows[0]) if rows else None
+        if not rows:
+            return None
+        user = dict(rows[0])
+        # private to this row: the query is filtered by the requested user id
+        user["bookmarked_post_ids"] = [
+            int(row["post_id"]) for row in found[1]["rows"]
+        ]
+        return user
 
     # ----------------------------------------------------------------- schema
 
@@ -3523,6 +3580,37 @@ class TursoBackend(StateBackend):
         self._set_yanks(post_id, count)
         return count
 
+    async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
+        """Toggle one private bookmark, keyed on the caller's own user id."""
+        post_id = int(post_id)
+        found = await self._batch(
+            [("SELECT id FROM posts WHERE id = ?", (post_id,))]
+        )
+        if not found[0]["rows"]:
+            raise EnaidError("that post is already gone")
+
+        removed = await self._write(
+            [
+                (
+                    "DELETE FROM post_bookmarks"
+                    " WHERE user_id = ? AND post_id = ?",
+                    (int(user_id), post_id),
+                )
+            ]
+        )
+        if int(removed[0]["affected"] or 0) > 0:
+            return False
+        await self._write(
+            [
+                (
+                    "INSERT INTO post_bookmarks (user_id, post_id)"
+                    " VALUES (?, ?)",
+                    (int(user_id), post_id),
+                )
+            ]
+        )
+        return True
+
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         """[owner]/[mod]: toggle one post as the feed's single pinned post."""
         actor = await self.get_user_by_id(actor_id)
@@ -3864,6 +3952,17 @@ class RelayBackend(StateBackend):
             self._alerts_unread = max(
                 0, int(data.get("unread_alert_count") or 0)
             )
+            # bookmarks are private, so they move without bumping the shared
+            # feed version; adopt the caller's fresh list from this poll
+            saved = data.get("bookmarked_post_ids")
+            if isinstance(saved, list) and self._me_id is not None:
+                mine = self._users.get(int(self._me_id))
+                if mine is not None:
+                    mine["bookmarked_post_ids"] = [
+                        int(post_id)
+                        for post_id in saved
+                        if str(post_id).lstrip("-").isdigit()
+                    ]
             return
 
         messages: list[dict[str, Any]] = []
@@ -4065,6 +4164,20 @@ class RelayBackend(StateBackend):
             raise EnaidError("relay returned no yank count") from None
         self._set_yanks(int(post_id), count)
         return count
+
+    async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
+        """The worker keys the private saved list on the signed-in token."""
+        self._require_self(user_id)
+        data = await self._call("toggle_bookmark", post_id=int(post_id))
+        saved = data.get("bookmarked_post_ids")
+        mine = self._users.get(int(user_id))
+        if mine is not None and isinstance(saved, list):
+            mine["bookmarked_post_ids"] = [
+                int(post_id)
+                for post_id in saved
+                if str(post_id).lstrip("-").isdigit()
+            ]
+        return bool(int(data.get("bookmarked") or 0))
 
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         """The worker re-checks is_owner, then toggles the single pinned post."""
@@ -4276,6 +4389,9 @@ class Database:
 
     async def yank_post(self, user_id: int, post_id: int) -> int:
         return await self.backend.yank_post(user_id, post_id)
+
+    async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
+        return await self.backend.toggle_bookmark(user_id, post_id)
 
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         return await self.backend.pin_post(actor_id, post_id)

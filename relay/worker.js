@@ -68,6 +68,7 @@ const ACTIONS = new Set([
   "delete_account",
   "toggle_friend",
   "yank_post",
+  "toggle_bookmark",
   "pin_post",
   "delete_post",
   "ban_user",
@@ -245,6 +246,7 @@ const LOGIN_LIMIT = { max: 5, window: 60 };
 const GITHUB_LOGIN_LIMIT = { max: 10, window: 60 };
 const POST_LIMIT = { max: 10, window: 600 };
 const YANK_LIMIT = { max: 60, window: 60 };
+const BOOKMARK_LIMIT = { max: 120, window: 60 };
 const REPLY_RATE = { max: 30, window: 300 };
 const DM_RATE = { max: 30, window: 300 };
 // mark_dms_read and toggle_friend only change rows when there is something to
@@ -383,6 +385,14 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS post_yanks (
      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
      post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+     PRIMARY KEY (user_id, post_id)
+   )`,
+  // private saved posts: every read and write is filtered by user_id, so one
+  // operator's list can never be seen by, or changed for, another operator
+  `CREATE TABLE IF NOT EXISTS post_bookmarks (
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
      PRIMARY KEY (user_id, post_id)
    )`,
   `CREATE TABLE IF NOT EXISTS friendships (
@@ -2143,7 +2153,7 @@ async function getState(env, body = {}, request = null) {
         etag,
       );
     }
-    const [unread, alerts] = await runBatch(env, [
+    const [unread, alerts, bookmarks] = await runBatch(env, [
       {
         sql: `SELECT COUNT(*) AS total FROM direct_messages
                WHERE recipient_id = ? AND is_read = 0`,
@@ -2154,6 +2164,11 @@ async function getState(env, body = {}, request = null) {
                WHERE user_id = ? AND is_read = 0`,
         args: [me.id],
       },
+      {
+        sql: `SELECT post_id FROM post_bookmarks
+               WHERE user_id = ? ORDER BY post_id`,
+        args: [me.id],
+      },
     ]);
     return json(
       {
@@ -2162,6 +2177,11 @@ async function getState(env, body = {}, request = null) {
         version: shared.version,
         unread_dm_count: badgeCount(unread.rows[0]?.total),
         unread_alert_count: badgeCount(alerts.rows[0]?.total),
+        // private to this token: a bookmark changes no shared version, so the
+        // poll still carries the caller's fresh saved list
+        bookmarked_post_ids: bookmarks.rows.map((row) =>
+          badgeCount(row.post_id),
+        ),
       },
       200,
       etag,
@@ -2187,7 +2207,7 @@ async function getState(env, body = {}, request = null) {
       badge_stats: mine ? mine.badge_stats : emptyStats(),
       badges: mine ? mine.badges : computeBadges(me.row, emptyStats(), null),
     };
-    const [dms] = await runBatch(env, [
+    const [dms, bookmarks] = await runBatch(env, [
       {
         sql: `SELECT * FROM direct_messages
                WHERE sender_id = ? OR recipient_id = ?
@@ -2195,7 +2215,17 @@ async function getState(env, body = {}, request = null) {
                LIMIT ${DM_LIMIT}`,
         args: [me.id, me.id],
       },
+      {
+        sql: `SELECT post_id FROM post_bookmarks
+               WHERE user_id = ? ORDER BY post_id`,
+        args: [me.id],
+      },
     ]);
+    // the private saved list rides on the caller's own row, never on the
+    // public users array above
+    state.me.bookmarked_post_ids = bookmarks.rows.map((row) =>
+      badgeCount(row.post_id),
+    );
     const conversations = dmConversations(dms.rows, me.id, shared.users);
     state.dm_conversations = conversations;
     state.unread_dm_count = conversations.reduce(
@@ -2478,6 +2508,58 @@ async function yankPost(env, body) {
 
   const row = results[2].rows[0];
   return json({ ok: true, post_id: postId, yanks: Number(row?.yanks || 0) });
+}
+
+/**
+ * `*`: toggle one post in the caller's private saved list. Every statement is
+ * keyed on the session's own id, and the shared feed version is left alone: a
+ * private bookmark must not invalidate every other terminal's snapshot.
+ */
+async function toggleBookmark(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`bookmark:${me.id}`, BOOKMARK_LIMIT);
+  if (!limited.ok) return tooMany(limited, "bookmarks");
+
+  const postId = Number(body.post_id);
+  if (!Number.isInteger(postId) || postId <= 0) {
+    return fail("post_id is required");
+  }
+
+  const [found] = await runBatch(env, [
+    { sql: "SELECT id FROM posts WHERE id = ?", args: [postId] },
+  ]);
+  if (!found.rows[0]) return fail("that post is already gone", 404);
+
+  const [removed] = await runBatch(env, [
+    {
+      sql: "DELETE FROM post_bookmarks WHERE user_id = ? AND post_id = ?",
+      args: [me.id, postId],
+    },
+  ]);
+  const bookmarked = !(Number(removed.affected || 0) > 0);
+  if (bookmarked) {
+    await runBatch(env, [
+      {
+        sql: "INSERT INTO post_bookmarks (user_id, post_id) VALUES (?, ?)",
+        args: [me.id, postId],
+      },
+    ]);
+  }
+
+  const [saved] = await runBatch(env, [
+    {
+      sql: "SELECT post_id FROM post_bookmarks WHERE user_id = ? ORDER BY post_id",
+      args: [me.id],
+    },
+  ]);
+  return json({
+    ok: true,
+    post_id: postId,
+    bookmarked,
+    bookmarked_post_ids: saved.rows.map((row) => badgeCount(row.post_id)),
+  });
 }
 
 /**
@@ -3105,6 +3187,8 @@ export default {
           return await toggleFriend(env, body);
         case "yank_post":
           return await yankPost(env, body);
+        case "toggle_bookmark":
+          return await toggleBookmark(env, body);
         case "pin_post":
           return await pinPost(env, body);
         case "delete_post":
@@ -3176,6 +3260,7 @@ export {
   resetStateCache,
   sendDm,
   setMod,
+  toggleBookmark,
   toggleFriend,
   unbanUsername,
   unsafeProgramCode,

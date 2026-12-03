@@ -65,6 +65,16 @@ CREATE TABLE IF NOT EXISTS post_yanks (
     PRIMARY KEY (user_id, post_id)
 );
 
+-- Private post bookmarks: one row per (operator, post). The list is scoped to
+-- the caller's own user_id on every read, so it is never visible to anyone
+-- else, and `*` toggles a row on and off.
+CREATE TABLE IF NOT EXISTS post_bookmarks (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, post_id)
+);
+
 -- Handles a moderator banned for good. The row outlives the account: banned
 -- operators may never register the same handle again, by passcode or github.
 -- banned_by records who issued it ('owner' or 'mod'), so a [mod] can only lift
