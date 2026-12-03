@@ -108,6 +108,39 @@ DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
 DEFAULT_OWNER_HANDLE = "orparton"
 OWNER_BADGE = "[owner]"
 
+# Handles that read as staff or as the service itself are reserved, so a new
+# account can never pass itself off as moderation or as enaid. Only
+# registration is refused: an existing row with one of these names still signs
+# in, and the configured owner handle is checked separately.
+RESERVED_HANDLES = frozenset(
+    {
+        "admin",
+        "administrator",
+        "mod",
+        "moderator",
+        "owner",
+        "staff",
+        "system",
+        "root",
+        "support",
+        "enaid",
+        "official",
+        "bot",
+        "null",
+        "undefined",
+    }
+)
+RESERVED_USERNAME_ERROR = "That username is reserved."
+
+# New accounts per network address: enough for a household, too few to farm
+# the first [early] slots. The relay applies this to real client IPs; a direct
+# database caller may pass one in, and an unattributable call is never capped.
+REGISTRATIONS_PER_IP = 3
+REGISTRATION_WINDOW_SECONDS = 24 * 60 * 60
+REGISTRATION_LIMIT_ERROR = (
+    "Too many accounts created from this network. Try again tomorrow."
+)
+
 # GitHub login runs the standard OAuth device flow, which needs only a public
 # client id (no secret ever ships): the operator types a short code on github
 # and the relay/sidecar verifies the token straight against api.github.com.
@@ -410,10 +443,11 @@ def normalize_granted_badge(badge: Any) -> str:
 
 
 def early_member_ids(users: Sequence[dict[str, Any]]) -> set[int]:
-    """Ids of the first EARLY_USER_MAX non-owner accounts, by id.
+    """Ids of the first EARLY_USER_MAX github-linked non-owner accounts.
 
-    The official account never takes one of the community's early spots: an
-    [owner] registered first still leaves all 25 for everyone else.
+    The official account never takes one of the community's early spots, and
+    neither does a passcode-only row: [early] is meant to be hard to farm, so
+    a slot needs a verified github identity behind it.
     """
     ids: list[int] = []
     for user in users:
@@ -421,7 +455,11 @@ def early_member_ids(users: Sequence[dict[str, Any]]) -> set[int]:
             user_id = int(user.get("id") or 0)
         except (TypeError, ValueError):
             user_id = 0
-        if user_id > 0 and int(user.get("is_owner") or 0) != 1:
+        if (
+            user_id > 0
+            and int(user.get("is_owner") or 0) != 1
+            and int(user.get("github_id") or 0) > 0
+        ):
             ids.append(user_id)
     return set(sorted(ids)[:EARLY_USER_MAX])
 
@@ -465,13 +503,16 @@ def compute_badges(
 
     earned = set()
     owner = int(user.get("is_owner") or 0) == 1
+    github_linked = int(user.get("github_id") or 0) > 0
     if owner:
         earned.add("owner")
     if int(user.get("is_mod") or 0) == 1:
         earned.add("mod")
-    if int(user.get("github_id") or 0) > 0:
+    if github_linked:
         earned.add("gh")
-    if not owner and _early_member(user_id, early_ids):
+    # a passcode-only row can never hold a slot, so farming accounts earns
+    # nothing even if every one of them lands inside the first 25 ids
+    if not owner and github_linked and _early_member(user_id, early_ids):
         earned.add("early")
     if program >= CODER_POSTS:
         earned.add("coder")
@@ -529,10 +570,12 @@ def badge_progress(
         ),
         "early": (
             1
-            if not is_owner(user) and _early_member(user_id, None)
+            if not is_owner(user)
+            and int(user.get("github_id") or 0) > 0
+            and _early_member(user_id, None)
             else 0,
             1,
-            "first 25 community users (excludes owner)",
+            "first 25 github-linked users (excludes owner)",
         ),
         "polymath": (kinds, 3, "post types (program, ascii, random)"),
     }
@@ -861,6 +904,66 @@ def build_dm_conversations(
 def _normalized_handle(username: Any) -> str:
     """The form a handle is stored and looked up in ``banned_usernames``."""
     return str(username or "").strip().lstrip("@").lower()
+
+
+def is_reserved_handle(username: Any) -> bool:
+    """Whether a handle impersonates staff or the service itself."""
+    return _normalized_handle(username) in RESERVED_HANDLES
+
+
+def check_reserved_handle(username: Any) -> None:
+    """Refuse a reserved handle before a new row is written."""
+    if is_reserved_handle(username):
+        raise EnaidError(RESERVED_USERNAME_ERROR)
+
+
+# one rolling window of creation timestamps per network address
+_REGISTRATION_HITS: dict[str, list[float]] = {}
+
+
+def registration_wait(client_ip: Any, now: float | None = None) -> float | None:
+    """Seconds until this address may create another account, or None.
+
+    An empty address cannot be attributed to a network, so it stays unlimited:
+    the relay always passes the real client IP and is the layer that enforces
+    the cap in shared mode.
+    """
+    key = str(client_ip or "").strip()
+    if not key:
+        return None
+    moment = time.time() if now is None else float(now)
+    hits = _REGISTRATION_HITS.get(key)
+    if not hits:
+        return None
+    hits[:] = [
+        hit for hit in hits if moment - hit < REGISTRATION_WINDOW_SECONDS
+    ]
+    if not hits:
+        _REGISTRATION_HITS.pop(key, None)
+        return None
+    if len(hits) < REGISTRATIONS_PER_IP:
+        return None
+    return max(1.0, REGISTRATION_WINDOW_SECONDS - (moment - hits[0]))
+
+
+def check_registration_limit(client_ip: Any) -> None:
+    """Refuse a new account once this address has made its daily quota."""
+    if registration_wait(client_ip) is not None:
+        raise EnaidError(REGISTRATION_LIMIT_ERROR)
+
+
+def record_registration(client_ip: Any, now: float | None = None) -> None:
+    """Count one account actually created from this address."""
+    key = str(client_ip or "").strip()
+    if not key:
+        return
+    moment = time.time() if now is None else float(now)
+    _REGISTRATION_HITS.setdefault(key, []).append(moment)
+
+
+def reset_registration_limits() -> None:
+    """Forget every window; tests use this, the app never needs to."""
+    _REGISTRATION_HITS.clear()
 
 
 # ----------------------------------------------------------------- presence
@@ -1290,7 +1393,9 @@ class SQLiteBackend:
         not just the ids in the batch it is decorating.
         """
         rows = self.conn.execute(
-            "SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ?",
+            """SELECT id FROM users
+                WHERE is_owner = 0 AND github_id > 0
+                ORDER BY id ASC LIMIT ?""",
             (EARLY_USER_MAX,),
         ).fetchall()
         return {int(row["id"]) for row in rows}
@@ -1408,7 +1513,13 @@ class SQLiteBackend:
         ).fetchone()
         return row is not None
 
-    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+    async def login_or_register(
+        self,
+        username: str,
+        passcode: str,
+        *,
+        client_ip: str | None = None,
+    ) -> dict[str, Any]:
         """Verify an existing handle, or register an unknown one."""
         username = username.strip().lstrip("@")
         # a banned handle is refused before shape checks, so casing never slips
@@ -1427,8 +1538,10 @@ class SQLiteBackend:
         if row is None:
             # the official handle is claimed through github (with
             # ENAID_OWNER_GITHUB_ID) or create_user, never by first registration
+            check_reserved_handle(username)
             if owner_handle() == username.casefold():
                 raise EnaidError("that handle is reserved for the official account")
+            check_registration_limit(client_ip)
             validate_passcode_strength(username, passcode)
             with self.conn:
                 self.conn.execute(
@@ -1444,6 +1557,7 @@ class SQLiteBackend:
                         DEFAULT_ACCENT,
                     ),
                 )
+            record_registration(client_ip)
         elif not row["passcode_hash"]:
             # a seeded handle with no passcode may be claimed once -- except the
             # reserved official handle, which must already carry is_owner
@@ -1477,7 +1591,9 @@ class SQLiteBackend:
             raise EnaidError("could not open that operator")
         return user
 
-    async def github_login(self, access_token: str) -> dict[str, Any]:
+    async def github_login(
+        self, access_token: str, *, client_ip: str | None = None
+    ) -> dict[str, Any]:
         """Open (or create) the operator a verified github account belongs to."""
         github_id, handle = await github_profile(access_token)
         if self._username_banned(handle):
@@ -1512,6 +1628,11 @@ class SQLiteBackend:
                     raise EnaidError(
                         "that handle is reserved for the official account"
                     )
+                # the configured owner github account is the only identity
+                # allowed to hold a reserved name
+                if not official:
+                    check_reserved_handle(handle)
+                check_registration_limit(client_ip)
                 with self.conn:
                     self.conn.execute(
                         """INSERT INTO users
@@ -1531,6 +1652,7 @@ class SQLiteBackend:
                             handle,
                         ),
                     )
+                record_registration(client_ip)
                 row = self.conn.execute(
                     "SELECT * FROM users WHERE github_id = ?", (github_id,)
                 ).fetchone()
@@ -2939,6 +3061,7 @@ class TursoBackend(StateBackend):
         if row is None:
             # the official handle is claimed through github (with
             # ENAID_OWNER_GITHUB_ID) or create_user, never by first registration
+            check_reserved_handle(username)
             if owner_handle() == username.casefold():
                 raise EnaidError("that handle is reserved for the official account")
             validate_passcode_strength(username, passcode)
@@ -3051,6 +3174,8 @@ class TursoBackend(StateBackend):
                     raise EnaidError(
                         "that handle is reserved for the official account"
                     )
+                if not official:
+                    check_reserved_handle(handle)
                 inserted = await self._write(
                     [
                         (

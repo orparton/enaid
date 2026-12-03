@@ -53,24 +53,41 @@ class ThresholdTests(unittest.TestCase):
             compute_badges(operator(id=1, is_owner=1, github_id=123)),
             ["owner", "gh"],
         )
-        self.assertNotIn("early", compute_badges(operator(id=26)))
-        self.assertIn("early", compute_badges(operator(id=25)))
+        self.assertNotIn("early", compute_badges(operator(id=26, github_id=5)))
+        self.assertIn("early", compute_badges(operator(id=25, github_id=5)))
+        # a passcode-only row holds no slot however early it registered
+        self.assertNotIn("early", compute_badges(operator(id=25)))
 
-    def test_early_is_the_first_25_non_owner_accounts(self):
-        accounts = [operator(id=1, is_owner=1)]
-        accounts += [operator(id=user_id) for user_id in range(2, 31)]
+    def test_early_is_the_first_25_github_linked_accounts(self):
+        accounts = [operator(id=1, is_owner=1, github_id=9)]
+        accounts += [
+            operator(id=user_id, github_id=100 + user_id)
+            for user_id in range(2, 31)
+        ]
         early_ids = early_member_ids(accounts)
         self.assertEqual(early_ids, set(range(2, 27)))
         self.assertNotIn(
             "early", compute_badges(operator(id=1, is_owner=1), early_ids=early_ids)
         )
-        self.assertIn("early", compute_badges(operator(id=26), early_ids=early_ids))
+        self.assertIn(
+            "early",
+            compute_badges(operator(id=26, github_id=126), early_ids=early_ids),
+        )
         self.assertNotIn(
-            "early", compute_badges(operator(id=27), early_ids=early_ids)
+            "early",
+            compute_badges(operator(id=27, github_id=127), early_ids=early_ids),
         )
         # an [owner] holding any id never collects the community badge
         self.assertNotIn(
-            "early", compute_badges(operator(id=3, is_owner=1), early_ids=early_ids)
+            "early",
+            compute_badges(
+                operator(id=3, is_owner=1, github_id=103), early_ids=early_ids
+            ),
+        )
+        # a passcode-only row takes no slot, so real operators still get one
+        self.assertEqual(
+            early_member_ids([operator(id=2), operator(id=3, github_id=33)]),
+            {3},
         )
 
     def test_starter_badges_need_their_exact_threshold(self):
@@ -131,13 +148,16 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual(BADGE_PRIORITY[:2], ("owner", "mod"))
 
     def test_progress_counts_match_the_thresholds(self):
-        progress = badge_progress(operator(id=7), stats(yanks_received=12))
+        progress = badge_progress(
+            operator(id=7, github_id=5), stats(yanks_received=12)
+        )
         self.assertEqual(progress["yanker"], (0, 10, "yanks given"))
         self.assertEqual(progress["legend"], (12, 1000, "yanks received"))
         self.assertEqual(
             progress["early"],
-            (1, 1, "first 25 community users (excludes owner)"),
+            (1, 1, "first 25 github-linked users (excludes owner)"),
         )
+        self.assertEqual(badge_progress(operator(id=7))["early"][0], 0)
         owner_progress = badge_progress(operator(id=1, is_owner=1))
         self.assertEqual(owner_progress["early"][0], 0)
 
@@ -219,7 +239,7 @@ class ColorRenderingTests(unittest.TestCase):
         self.assertIn("[ ] [legend]", body.plain)
         self.assertIn("12/1000 yanks received", body.plain)
         self.assertIn("0/10 yanks given", body.plain)
-        self.assertIn("first 25 community users (excludes owner)", body.plain)
+        self.assertIn("first 25 github-linked users (excludes owner)", body.plain)
 
 
 class GrantBadgeTests(unittest.IsolatedAsyncioTestCase):
@@ -276,6 +296,13 @@ class GrantBadgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_owner_never_takes_an_early_spot(self):
         owner = await self.backend.get_user("orparton")
+        # [early] needs a verified github identity behind the row
+        self.assertNotIn("early", (await self.backend.get_user("hexwitch"))["badges"])
+        with self.backend.conn:
+            self.backend.conn.execute(
+                "UPDATE users SET github_id = 4242 WHERE id = ?",
+                (self.target["id"],),
+            )
         community = await self.backend.get_user("hexwitch")
         self.assertIn("owner", owner["badges"])
         self.assertNotIn("early", owner["badges"])

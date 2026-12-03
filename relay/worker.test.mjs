@@ -19,6 +19,7 @@ import worker, {
   grantBadge,
   hasBlockedContent,
   hashPasscode,
+  isReservedHandle,
   linkGithub,
   loginOrRegister,
   logout,
@@ -103,17 +104,19 @@ test("identity and early badges", () => {
     "owner",
     "gh",
   ]);
-  assert.ok(!computeBadges(operator({ id: 26 })).includes("early"));
-  assert.ok(computeBadges(operator({ id: 25 })).includes("early"));
+  assert.ok(!computeBadges(operator({ id: 26, github_id: 7 })).includes("early"));
+  assert.ok(computeBadges(operator({ id: 25, github_id: 7 })).includes("early"));
+  // a passcode-only row holds no slot however early it registered
+  assert.ok(!computeBadges(operator({ id: 25 })).includes("early"));
 });
 
 test("early belongs to the first 25 non-owner accounts", () => {
   const earlyIds = new Set(Array.from({ length: 25 }, (_, index) => index + 2));
   const badges = (fields) => computeBadges(operator(fields), {}, earlyIds);
-  assert.ok(!badges({ id: 1, is_owner: 1 }).includes("early"));
-  assert.ok(badges({ id: 26 }).includes("early"));
-  assert.ok(!badges({ id: 27 }).includes("early"));
-  assert.ok(!badges({ id: 3, is_owner: 1 }).includes("early"));
+  assert.ok(!badges({ id: 1, is_owner: 1, github_id: 7 }).includes("early"));
+  assert.ok(badges({ id: 26, github_id: 7 }).includes("early"));
+  assert.ok(!badges({ id: 27, github_id: 7 }).includes("early"));
+  assert.ok(!badges({ id: 3, is_owner: 1, github_id: 7 }).includes("early"));
 });
 
 test("starter badges honor their exact thresholds", () => {
@@ -803,7 +806,7 @@ test("get_state enriches every user with lowercase badges", async () => {
             ],
           );
         }
-        if (sql.includes("FROM users WHERE is_owner = 0 ORDER BY id")) {
+        if (sql.includes("is_owner = 0") && sql.includes("github_id > 0")) {
           return ok(["id"], [[int(3)]]);
         }
         if (sql.includes("FROM posts ORDER BY")) return ok(["id"], []);
@@ -2886,4 +2889,205 @@ test("a no-op write does not bump the shared version", async () => {
   } finally {
     stub.restore();
   }
+});
+
+// ------------------------------------------------------- anti-squatting
+
+/**
+ * Stub Turso and GitHub for registration attempts: new passcode accounts and
+ * github logins both insert a row, and the id lookup returns it again.
+ */
+function squatStub({ githubId = 555, login = "admin" } = {}) {
+  const previous = globalThis.fetch;
+  const inserts = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === BLANKET_LIST || String(url) === STANDALONE_LIST) {
+      return new Response("", { status: 200 });
+    }
+    if (String(url) === "https://api.github.com/user") {
+      return new Response(JSON.stringify({ id: githubId, login }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    assert.match(String(url), /\/v2\/pipeline$/);
+    const requests = JSON.parse(init.body).requests;
+    const results = requests.map((request) => {
+      if (request.type !== "execute") return okResult();
+      const sql = request.stmt.sql;
+      if (sql === "BEGIN" || sql === "COMMIT") return okResult();
+      const args = (request.stmt.args || []).map((cell) => cell.value ?? null);
+      if (sql.includes("FROM banned_usernames")) return okResult(["username"], []);
+      if (sql.includes("FROM users WHERE username = ?")) {
+        return okResult(USER_COLUMNS, []);
+      }
+      if (sql.includes("FROM users WHERE github_id = ?")) {
+        return okResult(USER_COLUMNS, []);
+      }
+      if (sql.startsWith("INSERT INTO users")) {
+        const record = {
+          id: 101 + inserts.length,
+          username: args[0],
+          is_owner: Number(args[5] || 0),
+          github_id: args[6] == null ? null : Number(args[6]),
+          github_login: args[7] || "",
+        };
+        inserts.push(record);
+        return {
+          type: "ok",
+          response: {
+            result: {
+              cols: [],
+              rows: [],
+              affected_row_count: 1,
+              last_insert_rowid: record.id,
+            },
+          },
+        };
+      }
+      if (sql.includes("FROM users WHERE id = ?")) {
+        const id = Number(args[0] || 0);
+        const record =
+          inserts.find((row) => row.id === id) ||
+          { id, username: "newbie", is_owner: 0, github_id: null, github_login: "" };
+        return okResult(USER_COLUMNS, [
+          userRowCells({
+            id: record.id,
+            username: record.username,
+            is_owner: record.is_owner,
+            github_id: record.github_id,
+            github_login: record.github_login,
+          }),
+        ]);
+      }
+      return okResult();
+    });
+    return new Response(JSON.stringify({ results }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { inserts, restore: () => (globalThis.fetch = previous) };
+}
+
+test("reserved staff handles cannot register by passcode", async () => {
+  const stub = squatStub();
+  try {
+    for (const handle of [
+      "admin",
+      "administrator",
+      "mod",
+      "moderator",
+      "owner",
+      "staff",
+      "system",
+      "root",
+      "support",
+      "enaid",
+      "official",
+      "bot",
+      "null",
+      "undefined",
+    ]) {
+      const response = await loginOrRegister(LINK_ENV, {
+        username: handle,
+        passcode: "secret1",
+      });
+      const data = await response.json();
+      assert.equal(response.status, 400);
+      assert.equal(data.ok, false);
+      assert.equal(data.code, "reserved");
+      assert.equal(data.error, "That username is reserved.");
+    }
+    assert.equal(stub.inserts.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("reserved handles cannot register through github", async () => {
+  const stub = squatStub({ login: "Admin" });
+  const request = { headers: { get: () => "203.0.113.61" } };
+  try {
+    const response = await githubLogin(
+      LINK_ENV,
+      { access_token: "gho_test_token" },
+      request,
+    );
+    const data = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(data.code, "reserved");
+    assert.equal(data.error, "That username is reserved.");
+    assert.equal(stub.inserts.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("the owner github account may hold a reserved handle", async () => {
+  const stub = squatStub({ githubId: 4242, login: "admin" });
+  const env = { ...LINK_ENV, ENAID_OWNER_GITHUB_ID: "4242" };
+  const request = { headers: { get: () => "203.0.113.62" } };
+  try {
+    const response = await githubLogin(
+      env,
+      { access_token: "gho_test_token" },
+      request,
+    );
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.user.username, "admin");
+    assert.equal(stub.inserts.length, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("one network address gets three accounts a day, not four", async () => {
+  const stub = squatStub({ login: "someone" });
+  const from = (ip, username) =>
+    new Request("https://relay.test/", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify({
+        action: "login_or_register",
+        username,
+        passcode: "secret1",
+      }),
+    });
+  const ip = "203.0.113.210";
+  try {
+    for (const name of ["alphaone", "betatwo", "gammatri"]) {
+      const response = await worker.fetch(from(ip, name), LINK_ENV);
+      assert.equal(response.status, 200);
+    }
+
+    const blocked = await worker.fetch(from(ip, "deltfour"), LINK_ENV);
+    const data = await blocked.json();
+    assert.equal(blocked.status, 429);
+    assert.equal(data.ok, false);
+    assert.equal(data.code, "rate_limited");
+    assert.equal(
+      data.error,
+      "Too many accounts created from this network. Try again tomorrow.",
+    );
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+    assert.equal(stub.inserts.length, 3);
+
+    // the cap is per network, so a different address keeps its own allowance
+    const elsewhere = await worker.fetch(from("203.0.113.211", "epsilon"), LINK_ENV);
+    assert.equal(elsewhere.status, 200);
+    assert.equal(stub.inserts.length, 4);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("early needs a linked github account", () => {
+  assert.ok(!computeBadges(operator({ id: 25 })).includes("early"));
+  assert.ok(
+    computeBadges(operator({ id: 25, github_id: 9 })).includes("early"),
+  );
+  assert.ok(isReservedHandle("Admin"));
+  assert.ok(!isReservedHandle("alice"));
 });
