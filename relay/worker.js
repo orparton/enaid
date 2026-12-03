@@ -21,6 +21,11 @@
  * verified github id matches ENAID_OWNER_GITHUB_ID, or if it presents the
  * ENAID_OWNER_BOOTSTRAP secret.
  *
+ * Anti-squatting: handles that read as staff or as the service itself (admin,
+ * mod, owner, root, enaid, bot, ...) can never be registered, by passcode or
+ * by github, unless the github id is ENAID_OWNER_GITHUB_ID. One client IP may
+ * create at most three accounts a day, so [early] slots cannot be farmed.
+ *
  * Actions:
  *   login_or_register {username, passcode}          -> {token, user}
  *   github_login      {access_token}                -> {token, user}
@@ -257,6 +262,36 @@ const MAX_RATE_BUCKETS = 4096;
 // only from an existing is_owner row, a verified match for
 // ENAID_OWNER_GITHUB_ID, or the ENAID_OWNER_BOOTSTRAP secret.
 const DEFAULT_OWNER_HANDLE = "orparton";
+
+// Handles that read as staff or as the service itself are reserved, so a new
+// account can never pass itself off as moderation or as enaid. Only
+// registration is refused: an existing row with one of these names still
+// signs in, and the configured owner handle is checked separately.
+const RESERVED_HANDLES = new Set([
+  "admin",
+  "administrator",
+  "mod",
+  "moderator",
+  "owner",
+  "staff",
+  "system",
+  "root",
+  "support",
+  "enaid",
+  "official",
+  "bot",
+  "null",
+  "undefined",
+]);
+const RESERVED_USERNAME_ERROR = "That username is reserved.";
+
+// Three new accounts per client IP per day: enough for a household, too few
+// to farm the first [early] slots. Kept in memory like every other relay
+// limit, so each isolate throttles the traffic it sees.
+const REGISTRATIONS_PER_IP = 3;
+const REGISTRATION_WINDOW = 24 * 60 * 60;
+const REGISTRATION_LIMIT_ERROR =
+  "Too many accounts created from this network. Try again tomorrow.";
 
 // GitHub login: the client runs the OAuth device flow with this public app id,
 // then hands the resulting token here. Only the public client id is needed --
@@ -678,11 +713,14 @@ function computeBadges(user, stats = {}, earlyIds = null) {
 
   if (owner) earned.add("owner");
   if (isModRow(user)) earned.add("mod");
-  if (badgeCount(user?.github_id) > 0) earned.add("gh");
+  const githubLinked = badgeCount(user?.github_id) > 0;
+  if (githubLinked) earned.add("gh");
   const early = earlyIds instanceof Set
     ? earlyIds.has(id)
     : id > 0 && id <= EARLY_USER_MAX;
-  if (!owner && early) earned.add("early");
+  // a passcode-only row can never hold a slot, so farming accounts earns
+  // nothing even if every one of them lands inside the first 25 ids
+  if (!owner && githubLinked && early) earned.add("early");
   if (program >= CODER_POSTS) earned.add("coder");
   if (ascii >= ARTIST_POSTS) earned.add("artist");
   if (yanksGiven >= YANKER_YANKS) earned.add("yanker");
@@ -859,6 +897,47 @@ function clientIp(request) {
   if (direct) return direct.trim();
   const forwarded = request.headers.get("x-forwarded-for") || "";
   return forwarded.split(",")[0].trim() || "unknown";
+}
+
+/** Whether a handle impersonates staff or the service itself. */
+function isReservedHandle(handle) {
+  return RESERVED_HANDLES.has(
+    String(handle || "")
+      .trim()
+      .replace(/^@/, "")
+      .toLowerCase(),
+  );
+}
+
+/**
+ * Seconds this address must wait before creating another account, or null.
+ *
+ * Only real client addresses are counted: Cloudflare always sends one, and an
+ * unattributable request (a direct handler call) is never capped.
+ */
+function registrationWait(ip) {
+  const key = String(ip || "").trim();
+  if (!key || key === "unknown") return null;
+  const hits = rateBuckets.get(`register:${key}`);
+  if (!hits) return null;
+  const now = nowSeconds();
+  while (hits.length && now - hits[0] >= REGISTRATION_WINDOW) hits.shift();
+  if (!hits.length) {
+    rateBuckets.delete(`register:${key}`);
+    return null;
+  }
+  if (hits.length < REGISTRATIONS_PER_IP) return null;
+  return Math.max(1, REGISTRATION_WINDOW - (now - hits[0]));
+}
+
+/** Count one account actually created from this address. */
+function recordRegistration(ip) {
+  const key = String(ip || "").trim();
+  if (!key || key === "unknown") return;
+  rateLimit(`register:${key}`, {
+    max: REGISTRATIONS_PER_IP,
+    window: REGISTRATION_WINDOW,
+  });
 }
 
 // ------------------------------------------------------------ turso pipeline
@@ -1477,10 +1556,11 @@ async function currentUser(env, token) {
   return { id: session.id, row };
 }
 
-async function loginOrRegister(env, body) {
+async function loginOrRegister(env, body, request) {
   // reject rather than slice: a long handle must never be quietly trimmed
   // into a different, existing account
   const username = text(body.username).replace(/^@/, "");
+  const ip = request ? clientIp(request) : "";
   // a banned handle is refused before shape checks, so no casing slips past
   if (await usernameBanned(env, username)) {
     return fail(BANNED_USERNAME_ERROR, 403, "banned");
@@ -1507,6 +1587,10 @@ async function loginOrRegister(env, body) {
   let upgradedHash = null;
 
   if (!row) {
+    // a staff or product handle can never be created by passcode
+    if (isReservedHandle(username)) {
+      return fail(RESERVED_USERNAME_ERROR, 400, "reserved");
+    }
     // the official handle is claimed through github or the bootstrap secret,
     // never by whoever registers it first
     if (reserved) {
@@ -1515,6 +1599,12 @@ async function loginOrRegister(env, body) {
         403,
         "reserved",
       );
+    }
+    const wait = registrationWait(ip);
+    if (wait !== null) {
+      return fail(REGISTRATION_LIMIT_ERROR, 429, "rate_limited", {
+        "retry-after": String(wait),
+      });
     }
     if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
@@ -1525,6 +1615,7 @@ async function loginOrRegister(env, body) {
         args: [username, hash, "", NEW_AVATAR, "#7bd88f"],
       },
     ]);
+    recordRegistration(ip);
     const [again] = await runBatch(env, [
       { sql: "SELECT * FROM users WHERE id = ?", args: [inserted.lastInsertRowId] },
     ]);
@@ -1704,6 +1795,16 @@ async function githubLogin(env, body, request) {
           "reserved",
         );
       }
+      // a staff or product handle needs the configured owner github account
+      if (!official && isReservedHandle(profile.handle)) {
+        return fail(RESERVED_USERNAME_ERROR, 400, "reserved");
+      }
+      const wait = registrationWait(clientIp(request));
+      if (wait !== null) {
+        return fail(REGISTRATION_LIMIT_ERROR, 429, "rate_limited", {
+          "retry-after": String(wait),
+        });
+      }
       const [inserted] = await runWrite(env, [
         {
           sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id, github_login)
@@ -1722,6 +1823,7 @@ async function githubLogin(env, body, request) {
           ],
         },
       ]);
+      recordRegistration(clientIp(request));
       const [again] = await runBatch(env, [
         { sql: "SELECT * FROM users WHERE id = ?", args: [inserted.lastInsertRowId] },
       ]);
@@ -1964,8 +2066,11 @@ async function readSharedState(env) {
     { sql: BADGE_YANKS_RECEIVED_SQL },
     { sql: BADGE_FRIENDS_SQL },
     {
-      // the community's first 25 spots: the official account never takes one
-      sql: `SELECT id FROM users WHERE is_owner = 0 ORDER BY id ASC LIMIT ${EARLY_USER_MAX}`,
+      // the community's first 25 spots: the official account never takes one,
+      // and neither does an account without a verified github identity
+      sql: `SELECT id FROM users
+             WHERE is_owner = 0 AND github_id > 0
+             ORDER BY id ASC LIMIT ${EARLY_USER_MAX}`,
     },
     {
       sql: `SELECT r.*, u.username, u.accent_color
@@ -2983,7 +3088,7 @@ export default {
       await ensureSchema(env);
       switch (action) {
         case "login_or_register":
-          return await loginOrRegister(env, body);
+          return await loginOrRegister(env, body, request);
         case "github_login":
           return await githubLogin(env, body, request);
         case "link_github":
@@ -3057,6 +3162,7 @@ export {
   bootstrapOwner,
   hasBlockedContent,
   hashPasscode,
+  isReservedHandle,
   loginOrRegister,
   logout,
   passcodeNeedsRehash,
