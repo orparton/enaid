@@ -17,7 +17,8 @@ compatibility_date = "2024-11-06"
 # Single worker, no bindings, no KV, no D1 -- Turso is reached over plain HTTPS.
 workers_dev = true
 
-# Plain, non-secret vars. The official account gets is_owner = 1 and the amber
-# [owner] badge, and may delete any post. Change it only if you forked enaid.
+# Plain, non-secret vars. The official handle is reserved, but it does not
+# grant [owner] on its own: see ENAID_OWNER_GITHUB_ID, or set the
+# ENAID_OWNER_BOOTSTRAP secret and call the bootstrap_owner action once.
 [vars]
 ENAID_OWNER_HANDLE = "orparton"

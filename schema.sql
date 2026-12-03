@@ -8,8 +8,10 @@
 -- Passcodes are never stored: only PBKDF2-HMAC-SHA256
 -- ("pbkdf2_sha256$<iterations>$<salt>$<digest>"). Legacy "sha256$..." rows
 -- still verify and are upgraded on the next correct login.
--- is_owner marks the official account (ENAID_OWNER_HANDLE, default orparton).
--- It is set by the backend, never accepted from a client request.
+-- is_owner marks the official account. A handle matching
+-- ENAID_OWNER_HANDLE no longer grants it: the role comes from an existing
+-- is_owner row, a verified ENAID_OWNER_GITHUB_ID match, or the
+-- ENAID_OWNER_BOOTSTRAP secret. It is never accepted from a client request.
 -- is_mod marks a community moderator the [owner] appointed; the backend sets
 -- it only through the owner-only set_mod action.
 
@@ -32,6 +34,9 @@ CREATE TABLE IF NOT EXISTS users (
     -- comma-separated lowercase badges an [owner] has granted ("vip,bug-hunter");
     -- earned badges are derived from activity and never stored here
     extra_badges TEXT NOT NULL DEFAULT '',
+    -- bumped on logout, ban and [mod] demotion: a session token carries the
+    -- version it was minted with, and an older one no longer authenticates
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
 );
 
@@ -55,11 +60,14 @@ CREATE TABLE IF NOT EXISTS post_yanks (
     PRIMARY KEY (user_id, post_id)
 );
 
--- Handles an [owner] banned for good. The row outlives the account: banned
+-- Handles a moderator banned for good. The row outlives the account: banned
 -- operators may never register the same handle again, by passcode or github.
+-- banned_by records who issued it ('owner' or 'mod'), so a [mod] can only lift
+-- bans a [mod] issued; the safe default for legacy rows is 'owner'.
 CREATE TABLE IF NOT EXISTS banned_usernames (
     username TEXT PRIMARY KEY,
-    banned_at TEXT DEFAULT CURRENT_TIMESTAMP
+    banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    banned_by TEXT NOT NULL DEFAULT 'owner'
 );
 
 -- Comments on a post. A reply belongs to one post and one author, and can

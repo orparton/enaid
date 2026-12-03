@@ -28,6 +28,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 
 try:  # the offline backend works even without httpx installed
     import httpx
@@ -89,7 +90,9 @@ NEW_OPERATOR_BIO = ""
 
 # The public relay a fresh clone talks to when nothing is configured.
 DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
-# The official account: it gets is_owner = 1 and the amber [owner] badge.
+# The reserved official handle. Matching it never grants [owner]: the amber
+# badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
+# relay's ENAID_OWNER_BOOTSTRAP. A fresh registration of it is refused.
 DEFAULT_OWNER_HANDLE = "orparton"
 OWNER_BADGE = "[owner]"
 
@@ -117,6 +120,8 @@ GITHUB_LOCK_ERROR = (
 BANNED_USERNAME_ERROR = "This username has been permanently banned."
 OWNER_DELETE_ERROR = "Owner account cannot be deleted from the client."
 BLOCKED_CONTENT_ERROR = "Submission blocked by content filter."
+CODE_SAFETY_ERROR = "Post rejected by code safety filter."
+NON_PROGRAM_LANGUAGES = frozenset({"ascii", "ascii-art", "random"})
 BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS"
 _LEET_TABLE = str.maketrans(
     {
@@ -239,6 +244,7 @@ BADGE_FRIENDS_SQL = """
 
 # Set by configure() so an explicit env mapping works as well as .env.
 _OWNER_HANDLE: str | None = None
+_OWNER_GITHUB_ID: int | None = None
 
 
 class EnaidError(RuntimeError):
@@ -335,9 +341,10 @@ def validate_passcode_strength(username: str, passcode: str) -> None:
 
 
 def _public_user(row: Any) -> dict[str, Any]:
-    """A user row as the UI sees it: the passcode hash never leaves the backend."""
+    """A user row as the UI sees it: no password hash, no token generation."""
     data = dict(row)
     data.pop("passcode_hash", None)
+    data.pop("token_version", None)
     return data
 
 
@@ -573,9 +580,25 @@ def decorate_user(
 
 
 def owner_handle() -> str:
-    """The handle holding the [owner] role; ``ENAID_OWNER_HANDLE`` overrides it."""
+    """The reserved official handle; ``ENAID_OWNER_HANDLE`` overrides it.
+
+    Matching this handle no longer grants [owner]. It only reserves the name: a
+    fresh registration of it is refused, and an existing row keeps whatever
+    ``is_owner`` it already stored.
+    """
     configured = _OWNER_HANDLE or os.environ.get("ENAID_OWNER_HANDLE") or ""
     return configured.strip().lstrip("@").lower() or DEFAULT_OWNER_HANDLE
+
+
+def owner_github_id() -> int:
+    """The numeric github id allowed to hold [owner]; 0 when unconfigured."""
+    if _OWNER_GITHUB_ID is not None:
+        return int(_OWNER_GITHUB_ID)
+    try:
+        value = int((os.environ.get("ENAID_OWNER_GITHUB_ID") or "").strip())
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
 
 
 def is_owner(user: dict[str, Any] | None) -> bool:
@@ -681,6 +704,73 @@ def check_blocked(*values: Any, env: dict[str, str] | None = None) -> None:
     """Raise the clean, retryable error when a submission is filtered."""
     if has_blocked_content(values, env):
         raise EnaidError(BLOCKED_CONTENT_ERROR)
+
+
+# Static malware screen for program posts. Deliberately blunt: a code feed has
+# no reason to carry a fork bomb, a shell, or a key-harvesting path. The relay
+# runs the same list, and these local checks keep offline/Turso modes honest.
+_UNSAFE_CODE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # fork bombs: `:(){ :|:& };:` and the same bomb under any name
+        r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&?\s*;?\s*\}\s*;?\s*\1",
+        # a process-spawning call in an unbounded loop
+        r"(?:while\s*\(?\s*(?:true|1)\s*\)?|for\s*\(\s*;\s*;\s*\))"
+        r"[\s\S]{0,200}?(?:fork\s*\(|subprocess\.|Popen|spawn\s*\("
+        r"|CreateProcess|Process\s*\()",
+        # reverse shells and raw socket backdoors
+        r"/dev/(?:tcp|udp)/",
+        r"\b(?:nc|ncat|netcat)\b[^\n;|&]{0,80}\s-e\s",
+        r"\b(?:bash|sh|zsh|ksh)\s+-i\s*>&",
+        r"\bsocat\b[^\n]{0,160}\b(?:exec|system):",
+        # credential and system-file harvesting
+        r"(?:^|[\s'\"`=:(/])\.ssh(?:/|\b)",
+        r"/etc/(?:shadow|sudoers)\b",
+        r"\.wrangler\b",
+        r"\bTURSO_AUTH_TOKEN\b",
+        r"\bENAID_SESSION_SECRET\b",
+        r"\bid_(?:rsa|ed25519)\b",
+        r"\.aws/credentials\b",
+        # base64 decode piped to a shell, or eval/exec of decoded bytes
+        r"\bbase64\s+(?:-d|--decode|-D)\b[^\n|]{0,80}\|\s*(?:sudo\s+)?(?:ba|z|k|da)?sh\b",
+        r"\b(?:exec|eval|system|popen)\s*\(\s*(?:base64\s*\.\s*)?"
+        r"(?:__import__\s*\(\s*['\"]base64['\"]\s*\)\s*\.\s*)?b64decode\s*\(",
+        r"\b(?:exec|eval)\s*\(\s*(?:atob|Buffer\.from\s*\([^)]*,\s*['\"]base64['\"]\s*\))\s*\(",
+        # obvious destructive payloads
+        r"\brm\s+-[A-Za-z]*r[A-Za-z]*f[A-Za-z]*\s+(?:/|~)(?=\s|$|[;&|])",
+        r"\bdd\s+if=/dev/(?:zero|random)\s+of=/dev/(?:sd|nvme|hd|vd)",
+    )
+)
+
+
+def unsafe_program_code(language: str, code: str) -> bool:
+    """Whether a program post carries an obvious attack tool."""
+    if str(language or "").strip().lower() in NON_PROGRAM_LANGUAGES:
+        return False
+    if any(pattern.search(code or "") for pattern in _UNSAFE_CODE_PATTERNS):
+        return True
+    lowered = str(code or "").lower()
+    return (
+        "socket.socket" in lowered
+        and ".connect(" in lowered
+        and any(
+            marker in lowered
+            for marker in (
+                "dup2(",
+                "/bin/sh",
+                "/bin/bash",
+                "subprocess.",
+                "pty.spawn",
+            )
+        )
+    )
+
+
+def check_code_safety(language: str, code: str) -> None:
+    """Raise the clean error for a destructive or obfuscated program."""
+    if unsafe_program_code(language, code):
+        raise EnaidError(CODE_SAFETY_ERROR)
 
 
 def sanitize_body(value: Any) -> str:
@@ -1014,6 +1104,10 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''"
             )
+        if columns and "token_version" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+            )
         # upgrade feeds written before posts carried a yank count
         post_columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
@@ -1028,6 +1122,15 @@ class SQLiteBackend:
             )
         for statement in schema_statements():
             self.conn.execute(statement)
+        banned_columns = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(banned_usernames)")
+        }
+        if banned_columns and "banned_by" not in banned_columns:
+            self.conn.execute(
+                "ALTER TABLE banned_usernames"
+                " ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'"
+            )
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
             self._seed()
@@ -1241,24 +1344,30 @@ class SQLiteBackend:
             raise EnaidError(GITHUB_LOCK_ERROR)
 
         if row is None:
+            # the official handle is claimed through github (with
+            # ENAID_OWNER_GITHUB_ID) or create_user, never by first registration
+            if owner_handle() == username.casefold():
+                raise EnaidError("that handle is reserved for the official account")
             validate_passcode_strength(username, passcode)
             with self.conn:
                 self.conn.execute(
                     """INSERT INTO users
                          (username, passcode_hash, bio, ascii_avatar, accent_color,
-                          status, is_owner)
-                       VALUES (?, ?, ?, ?, ?, 'online', ?)""",
+                          status)
+                       VALUES (?, ?, ?, ?, ?, 'online')""",
                     (
                         username,
                         hash_passcode(passcode),
                         NEW_OPERATOR_BIO,
                         DEFAULT_AVATAR,
                         DEFAULT_ACCENT,
-                        1 if owner_handle() == username.casefold() else 0,
                     ),
                 )
         elif not row["passcode_hash"]:
-            # a seeded handle with no passcode may be claimed once
+            # a seeded handle with no passcode may be claimed once -- except the
+            # reserved official handle, which must already carry is_owner
+            if owner_handle() == username.casefold() and not is_owner(dict(row)):
+                raise EnaidError("that handle is reserved for the official account")
             validate_passcode_strength(username, passcode)
             with self.conn:
                 self.conn.execute(
@@ -1280,13 +1389,8 @@ class SQLiteBackend:
                 "UPDATE users SET status = 'online' WHERE username = ? COLLATE NOCASE",
                 (username,),
             )
-        if owner_handle() == username.casefold():
-            # an older row for the official handle is promoted on sight
-            with self.conn:
-                self.conn.execute(
-                    "UPDATE users SET is_owner = 1 WHERE username = ? COLLATE NOCASE",
-                    (username,),
-                )
+        # matching the official handle never grants is_owner: the role is only
+        # kept by a row that already stored it, or granted by github id/bootstrap
         user = await self.get_user(username)
         if user is None:
             raise EnaidError("could not open that operator")
@@ -1307,6 +1411,12 @@ class SQLiteBackend:
                 "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (handle,)
             ).fetchone()
             if row is not None:
+                # the reserved handle belongs to the configured github account;
+                # a random github user must not be able to claim it
+                if handle == owner_handle() and github_id != owner_github_id():
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
                 problem = github_link_error(dict(row), github_id)
                 if problem:
                     raise EnaidError(problem)
@@ -1316,7 +1426,11 @@ class SQLiteBackend:
                         (github_id, row["id"]),
                     )
             else:
-                official = 1 if owner_handle() == handle else 0
+                official = 1 if github_id == owner_github_id() else 0
+                if handle == owner_handle() and not official:
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
                 with self.conn:
                     self.conn.execute(
                         """INSERT INTO users
@@ -1344,15 +1458,17 @@ class SQLiteBackend:
             raise EnaidError("could not open that operator")
 
         user_id = int(row["id"])
-        official = owner_handle() == str(row["username"]).casefold()
+        owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
+        official = is_owner(dict(row)) or owner_matches
         with self.conn:
             self.conn.execute(
                 "UPDATE users SET status = 'online' WHERE id = ?", (user_id,)
             )
-            if official:
+            if owner_matches and not is_owner(dict(row)):
                 self.conn.execute(
                     "UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,)
                 )
+            if official:
                 self.conn.execute(
                     "UPDATE users SET github_only = 1 WHERE id = ?", (user_id,)
                 )
@@ -1676,6 +1792,7 @@ class SQLiteBackend:
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
         check_blocked(caption, code_snippet)
+        check_code_safety(language, code_snippet)
         with self.conn:
             cursor = self.conn.execute(
                 """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
@@ -1795,11 +1912,15 @@ class SQLiteBackend:
             raise EnaidError("a [mod] cannot ban another [mod]")
 
         with self.conn:
-            # the handle outlives the row: record it before the account goes
+            # the handle outlives the row: record it, and who issued the ban,
+            # before the account goes
             self.conn.execute(
-                """INSERT INTO banned_usernames (username) VALUES (?)
+                """INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
                    ON CONFLICT(username) DO NOTHING""",
-                (_normalized_handle(target["username"]),),
+                (
+                    _normalized_handle(target["username"]),
+                    "owner" if is_owner(dict(actor)) else "mod",
+                ),
             )
             self.conn.execute(
                 """DELETE FROM post_yanks
@@ -1836,12 +1957,18 @@ class SQLiteBackend:
         handle = _normalized_handle(username)
         if not handle:
             raise EnaidError("a username is required")
+        entry = self.conn.execute(
+            "SELECT banned_by FROM banned_usernames WHERE username = ?", (handle,)
+        ).fetchone()
+        if entry is None:
+            raise EnaidError("that handle is not banned")
+        # a legacy row has no provenance and is treated as an owner ban
+        if str(entry["banned_by"] or "owner") == "owner" and not is_owner(dict(actor)):
+            raise EnaidError("only an [owner] can lift an owner ban")
         with self.conn:
-            cursor = self.conn.execute(
+            self.conn.execute(
                 "DELETE FROM banned_usernames WHERE username = ?", (handle,)
             )
-        if cursor.rowcount == 0:
-            raise EnaidError("that handle is not banned")
         return handle
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
@@ -1968,6 +2095,11 @@ class StateBackend:
 
     async def close(self) -> None:
         raise NotImplementedError
+
+    async def logout(self, user_id: int) -> None:
+        """Local modes hold no bearer token: just drop the session snapshot."""
+        self._me_id = None
+        self._loaded = False
 
     def _install(
         self,
@@ -2310,6 +2442,8 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -2413,28 +2547,33 @@ class TursoBackend(StateBackend):
             raise EnaidError(GITHUB_LOCK_ERROR)
 
         if row is None:
+            # the official handle is claimed through github (with
+            # ENAID_OWNER_GITHUB_ID) or create_user, never by first registration
+            if owner_handle() == username.casefold():
+                raise EnaidError("that handle is reserved for the official account")
             validate_passcode_strength(username, passcode)
             inserted = await self._write(
                 [
                     (
                         """INSERT INTO users
                              (username, passcode_hash, bio, ascii_avatar, accent_color,
-                              status, is_owner)
-                           VALUES (?, ?, ?, ?, ?, 'online', ?)""",
+                              status)
+                           VALUES (?, ?, ?, ?, ?, 'online')""",
                         (
                             username,
                             hash_passcode(passcode),
                             NEW_OPERATOR_BIO,
                             DEFAULT_AVATAR,
                             DEFAULT_ACCENT,
-                            1 if owner_handle() == username.casefold() else 0,
                         ),
                     )
                 ]
             )
             user_id = inserted[0]["last_insert_rowid"]
         elif not row.get("passcode_hash"):
-            # a handle seeded without a passcode may be claimed once
+            # a seeded handle may be claimed once -- except the reserved handle
+            if owner_handle() == username.casefold() and not is_owner(dict(row)):
+                raise EnaidError("that handle is reserved for the official account")
             validate_passcode_strength(username, passcode)
             await self._write(
                 [
@@ -2463,13 +2602,11 @@ class TursoBackend(StateBackend):
         if not user_id:
             raise EnaidError("could not open that operator")
 
+        # matching the official handle never grants is_owner: the role is only
+        # kept by a row that already stored it, or granted by github id/bootstrap
         updates: list[tuple[str, Sequence[Any]]] = [
             ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
         ]
-        if owner_handle() == username.casefold():
-            updates.append(
-                ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
-            )
         await self._write(updates)
         self._me_id = int(user_id)
         await self.refresh()
@@ -2502,6 +2639,10 @@ class TursoBackend(StateBackend):
             )
             row = looked[0]["rows"][0] if looked[0]["rows"] else None
             if row is not None:
+                if handle == owner_handle() and github_id != owner_github_id():
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
                 problem = github_link_error(row, github_id)
                 if problem:
                     raise EnaidError(problem)
@@ -2515,7 +2656,11 @@ class TursoBackend(StateBackend):
                 )
                 row = dict(row, github_id=github_id)
             else:
-                official = 1 if owner_handle() == handle else 0
+                official = 1 if github_id == owner_github_id() else 0
+                if handle == owner_handle() and not official:
+                    raise EnaidError(
+                        "that handle is reserved for the official account"
+                    )
                 inserted = await self._write(
                     [
                         (
@@ -2547,14 +2692,16 @@ class TursoBackend(StateBackend):
         if not user_id:
             raise EnaidError("could not open that operator")
 
-        official = owner_handle() == str(row.get("username") or "").casefold()
+        owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
+        official = is_owner(dict(row)) or owner_matches
         updates: list[tuple[str, Sequence[Any]]] = [
             ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
         ]
-        if official:
+        if owner_matches and not is_owner(dict(row)):
             updates.append(
                 ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
             )
+        if official:
             updates.append(
                 ("UPDATE users SET github_only = 1 WHERE id = ?", (user_id,))
             )
@@ -2773,6 +2920,7 @@ class TursoBackend(StateBackend):
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
         check_blocked(caption, code_snippet)
+        check_code_safety(language, code_snippet)
         inserted = await self._write(
             [
                 (
@@ -2988,11 +3136,15 @@ class TursoBackend(StateBackend):
 
         await self._write(
             [
-                # the handle outlives the row: record it before the account goes
+                # the handle outlives the row: record it, and who issued the
+                # ban, before the account goes
                 (
-                    """INSERT INTO banned_usernames (username) VALUES (?)
+                    """INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
                        ON CONFLICT(username) DO NOTHING""",
-                    (_normalized_handle(target.get("username")),),
+                    (
+                        _normalized_handle(target.get("username")),
+                        "owner" if is_owner(actor) else "mod",
+                    ),
                 ),
                 (
                     """DELETE FROM post_yanks
@@ -3030,6 +3182,20 @@ class TursoBackend(StateBackend):
         handle = _normalized_handle(username)
         if not handle:
             raise EnaidError("a username is required")
+        found = await self._batch(
+            [
+                (
+                    "SELECT banned_by FROM banned_usernames WHERE username = ?",
+                    (handle,),
+                )
+            ]
+        )
+        entry = found[0]["rows"][0] if found[0]["rows"] else None
+        if entry is None:
+            raise EnaidError("that handle is not banned")
+        # a legacy row has no provenance and is treated as an owner ban
+        if str(entry.get("banned_by") or "owner") == "owner" and not is_owner(actor):
+            raise EnaidError("only an [owner] can lift an owner ban")
         result = await self._write(
             [("DELETE FROM banned_usernames WHERE username = ?", (handle,))]
         )
@@ -3087,7 +3253,6 @@ class RelayBackend(StateBackend):
     """Public mode: talk only to the Cloudflare Worker, never to Turso."""
 
     mode = "relay"
-    label = "public relay"
 
     def __init__(self, api_url: str, timeout: float = 12.0) -> None:
         super().__init__()
@@ -3096,6 +3261,12 @@ class RelayBackend(StateBackend):
         self.api_url = api_url.rstrip("/")
         self._state_version: int | None = None
         self._client = httpx.AsyncClient(timeout=timeout)
+
+    @property
+    def label(self) -> str:
+        """The login screen shows exactly which relay is receiving the login."""
+        host = urlsplit(self.api_url).hostname or self.api_url
+        return f"relay {host}"
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -3166,8 +3337,23 @@ class RelayBackend(StateBackend):
                 row = dict(message)
                 row.setdefault("peer_id", peer_id)
                 messages.append(row)
+        users = list(data.get("users") or [])
+        # the public list strips github identity; the caller's own row arrives
+        # separately with the details its profile editor needs
+        me_row = data.get("me")
+        if isinstance(me_row, dict):
+            mine = _public_user(me_row)
+            me_id = int(mine.get("id") or 0)
+            replaced = False
+            for index, user in enumerate(users):
+                if isinstance(user, dict) and int(user.get("id") or 0) == me_id:
+                    users[index] = mine
+                    replaced = True
+                    break
+            if not replaced and me_id:
+                users.append(mine)
         self._install(
-            data.get("users") or [],
+            users,
             data.get("posts") or [],
             data.get("friendships") or [],
             dms=messages,
@@ -3228,6 +3414,7 @@ class RelayBackend(StateBackend):
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
         self._require_self(user_id)
+        check_code_safety(language, code_snippet)
         data = await self._call(
             "create_post",
             caption=caption,
@@ -3265,6 +3452,41 @@ class RelayBackend(StateBackend):
         self._require_self(user_id)
         await self._call("update_profile", status=status)
         await self.refresh()
+
+    async def logout(self, user_id: int) -> None:
+        """Revoke this session on the relay, then forget it locally.
+
+        The worker bumps users.token_version, so every token minted before the
+        sign-out stops working -- including a copy that leaked elsewhere.
+        """
+        self._require_self(user_id)
+        try:
+            await self._call("logout")
+        finally:
+            self._token = None
+            self._me_id = None
+            self._state_version = None
+            self._users = {}
+            self._posts = []
+            self._links = {}
+            self._replies = {}
+            self._dms = []
+            self._unread = None
+            self._loaded = False
+
+    async def bootstrap_owner(
+        self, user_id: int, bootstrap: str
+    ) -> dict[str, Any]:
+        """Present the relay's ENAID_OWNER_BOOTSTRAP secret to earn [owner]."""
+        self._require_self(user_id)
+        data = await self._call("bootstrap_owner", bootstrap=bootstrap)
+        user = data.get("user")
+        if not isinstance(user, dict):
+            raise EnaidError("relay returned no operator")
+        stored = _public_user(user)
+        self._users[int(stored["id"])] = stored
+        await self.refresh()
+        return dict(self._users.get(int(stored["id"])) or stored)
 
     async def delete_account(self, user_id: int) -> None:
         """The worker deletes the token owner's row, then this session ends.
@@ -3474,6 +3696,17 @@ class Database:
     async def delete_account(self, user_id: int) -> None:
         await self.backend.delete_account(user_id)
 
+    async def logout(self, user_id: int) -> None:
+        await self.backend.logout(user_id)
+
+    async def bootstrap_owner(
+        self, user_id: int, bootstrap: str
+    ) -> dict[str, Any]:
+        method = getattr(self.backend, "bootstrap_owner", None)
+        if method is None:
+            raise EnaidError("owner bootstrap is only available over the relay")
+        return await method(user_id, bootstrap)
+
     # posts
     async def list_posts(self) -> list[dict[str, Any]]:
         return await self.backend.list_posts()
@@ -3565,6 +3798,12 @@ def _pipeline_url(db_url: str) -> str:
     )
     if not url.startswith(("http://", "https://")):
         raise EnaidError("TURSO_DB_URL must be a libsql:// or https:// url")
+    if url.startswith("http://"):
+        host = urlsplit(url).hostname
+        if host not in {"localhost", "127.0.0.1", "::1"}:
+            raise EnaidError(
+                "TURSO_DB_URL must use https:// (http:// is only for localhost)"
+            )
     return f"{url}/v2/pipeline"
 
 
@@ -3601,24 +3840,80 @@ def _decode_value(cell: Any) -> Any:
     return cell.get("value")
 
 
-def configure(env: dict[str, str] | None = None) -> Database:
-    """Pick a backend from the environment, in the documented order."""
-    try:
-        from dotenv import load_dotenv
+def _remote_url(raw: str, name: str, schemes: Sequence[str]) -> str:
+    """Validate a credentialed endpoint, refusing plain HTTP off this machine.
 
-        load_dotenv(PACKAGE_DIR / ".env")
-        load_dotenv()
-    except ImportError:  # dotenv is optional; real env vars still work
-        pass
+    A relay URL decides where a passcode and session token are sent, and a
+    Turso URL carries a database token; both must be TLS unless they point at
+    loopback for local testing.
+    """
+    parsed = urlsplit(raw)
+    if parsed.scheme not in schemes:
+        allowed = " or ".join(f"{scheme}://" for scheme in schemes)
+        raise EnaidError(f"{name} must use {allowed}")
+    if not parsed.hostname:
+        raise EnaidError(f"{name} has no hostname")
+    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme in {"http", "ws"} and not local:
+        raise EnaidError(
+            f"{name} must use https:// (http:// is only allowed for localhost)"
+        )
+    return raw
 
-    global _OWNER_HANDLE
+
+def configure(
+    env: dict[str, str] | None = None,
+    env_file: str | Path | None = None,
+) -> Database:
+    """Pick a backend from the environment, in the documented order.
+
+    A ``.env`` is read only from the installed package, or from the explicit
+    ``env_file`` (``--env-file``). The current working directory is never
+    searched: cloning an untrusted repository must not be able to redirect
+    ``ENAID_API_URL`` or ``GITHUB_CLIENT_ID``.
+    """
+    if env is None:
+        try:
+            from dotenv import load_dotenv
+        except ImportError:  # dotenv is optional; real env vars still work
+            pass
+        else:
+            if env_file is not None:
+                path = Path(env_file)
+                if not path.is_file():
+                    raise EnaidError(f"env file not found: {path}")
+                load_dotenv(path, override=False)
+            else:
+                load_dotenv(PACKAGE_DIR / ".env", override=False)
+
+    global _OWNER_HANDLE, _OWNER_GITHUB_ID
 
     env = os.environ if env is None else env
     _OWNER_HANDLE = (env.get("ENAID_OWNER_HANDLE") or "").strip().lstrip("@").lower()
+    _OWNER_GITHUB_ID = None
+    raw_owner_id = (env.get("ENAID_OWNER_GITHUB_ID") or "").strip()
+    if raw_owner_id:
+        try:
+            parsed_owner_id = int(raw_owner_id)
+        except ValueError:
+            raise EnaidError(
+                "ENAID_OWNER_GITHUB_ID must be a numeric github account id"
+            ) from None
+        if parsed_owner_id <= 0:
+            raise EnaidError(
+                "ENAID_OWNER_GITHUB_ID must be a numeric github account id"
+            )
+        _OWNER_GITHUB_ID = parsed_owner_id
 
     api_url = (env.get("ENAID_API_URL") or "").strip()
     db_url = (env.get("TURSO_DB_URL") or "").strip()
     token = (env.get("TURSO_AUTH_TOKEN") or "").strip()
+    if api_url:
+        api_url = _remote_url(api_url, "ENAID_API_URL", ("https", "http"))
+    if db_url:
+        db_url = _remote_url(
+            db_url, "TURSO_DB_URL", ("libsql", "https", "wss", "http", "ws")
+        )
     offline = (env.get("ENAID_OFFLINE") or "").strip().lower() in {
         "1",
         "true",

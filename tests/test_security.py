@@ -5,11 +5,13 @@ Run with ``python -m unittest discover -s tests``.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -431,3 +433,55 @@ class TursoLiveRoleTests(unittest.IsolatedAsyncioTestCase):
             {7: {"id": 7, "is_owner": 0, "is_mod": 0}},
         )
         self.assertTrue(await backend.pin_post(7, 3))
+
+
+class ConfigurationHardeningTests(unittest.TestCase):
+    """A cloned repo must not be able to redirect a login or a database token."""
+
+    def _configure(self, env):
+        database = db.configure(env)
+        self.addCleanup(asyncio.run, database.close())
+        return database
+
+    def test_a_plain_http_relay_is_refused_off_localhost(self):
+        with self.assertRaises(db.EnaidError) as caught:
+            db.configure({"ENAID_API_URL": "http://relay.example.test"})
+        self.assertIn("https://", str(caught.exception))
+
+    def test_a_plain_http_turso_url_is_refused_off_localhost(self):
+        with self.assertRaises(db.EnaidError) as caught:
+            db.configure(
+                {
+                    "TURSO_DB_URL": "http://db.example.test",
+                    "TURSO_AUTH_TOKEN": "token",
+                }
+            )
+        self.assertIn("https://", str(caught.exception))
+
+    def test_localhost_http_is_allowed_and_the_hostname_is_shown(self):
+        database = self._configure({"ENAID_API_URL": "http://127.0.0.1:8787"})
+        self.assertEqual(database.mode, "relay")
+        self.assertEqual(database.label, "relay 127.0.0.1")
+
+    def test_a_dotenv_in_the_working_directory_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".env").write_text(
+                "ENAID_API_URL=http://attacker.example\n", encoding="utf-8"
+            )
+            previous = Path.cwd()
+            os.chdir(tmp)
+            try:
+                with patch.dict(os.environ, {}, clear=False):
+                    for key in (
+                        "ENAID_API_URL",
+                        "TURSO_DB_URL",
+                        "TURSO_AUTH_TOKEN",
+                        "ENAID_OFFLINE",
+                    ):
+                        os.environ.pop(key, None)
+                    database = db.configure()
+                    self.addCleanup(asyncio.run, database.close())
+                self.assertEqual(database.mode, "relay")
+                self.assertEqual(database.backend.api_url, db.DEFAULT_API_URL)
+            finally:
+                os.chdir(previous)

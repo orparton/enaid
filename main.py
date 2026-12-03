@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import sqlite3
+import sys
 import time
 from typing import Any
 
@@ -48,6 +50,9 @@ from widgets import (
     ProfilePanel,
     RepliesModal,
     SURFACE,
+    SandboxRunnerModal,
+    runnable_post,
+    sandbox_language,
     TEXT,
     badges_text,
     status_tag,
@@ -107,14 +112,19 @@ MOD_KEYBINDS = [("p", "pin"), ("x", "mod")]
 MOD_KEYBIND_INDEX = 12
 
 
-def keybar_text(moderator: bool = False, unread: int = 0) -> Text:
-    """The footer: every key, plus the unread inbox count when it is nonzero."""
+def keybar_text(
+    moderator: bool = False, unread: int = 0, runnable: bool = False
+) -> Text:
+    """The footer: every key, plus the unread count and `v` when it applies."""
     entries: list[tuple[str, str]] = [
         (keys, f"inbox ({unread})" if keys == "i" and unread > 0 else label)
         for keys, label in KEYBINDS
     ]
-    if moderator:
-        entries[MOD_KEYBIND_INDEX:MOD_KEYBIND_INDEX] = list(MOD_KEYBINDS)
+    extra = list(MOD_KEYBINDS) if moderator else []
+    if runnable:
+        extra.insert(0, ("v", "run"))
+    if extra:
+        entries[MOD_KEYBIND_INDEX:MOD_KEYBIND_INDEX] = extra
 
     bar = Text()
     for index, (keys, label) in enumerate(entries):
@@ -359,6 +369,7 @@ class MainScreen(Screen):
         Binding("d", "delete_post", "delete", show=False),
         Binding("r", "reply", "reply", show=False),
         Binding("i", "inbox", "inbox", show=False),
+        Binding("v", "run_sandbox", "run", show=False),
         Binding("x", "mod", "mod", show=False),
         Binding("p", "pin_post", "pin", show=False),
         Binding("u", "focus_users", "users", show=False),
@@ -371,6 +382,7 @@ class MainScreen(Screen):
         Binding("4", "pick_filter('random')", "random", show=False),
         Binding("5", "pick_filter('friends')", "friends", show=False),
         Binding("6", "pick_filter('top')", "top", show=False),
+        Binding("ctrl+l", "logout", "logout", show=False),
         Binding("q", "quit_app", "quit", show=False),
     ]
 
@@ -469,10 +481,14 @@ class MainScreen(Screen):
     # ------------------------------------------------------------------ data
 
     def _set_keybar(self) -> None:
-        """Repaint the footer, including the unread inbox badge."""
+        """Repaint the footer, including the unread count and `v:run`."""
         try:
             self.query_one("#keybar", Static).update(
-                keybar_text(is_moderator(self.app.operator or {}), self._unread)
+                keybar_text(
+                    is_moderator(self.app.operator or {}),
+                    self._unread,
+                    runnable_post(self.feed.current_post()),
+                )
             )
         except NoMatches:
             pass
@@ -529,6 +545,7 @@ class MainScreen(Screen):
         posts = await db.list_posts()
         self._posts = posts
         await self.feed.load(self._visible(posts))
+        self._set_keybar()
         await self._sync_profile()
         me = await db.get_user_by_id(self.app.operator["id"])
         if me is not None:
@@ -656,6 +673,7 @@ class MainScreen(Screen):
 
     @on(FeedPanel.SelectionChanged)
     async def feed_selection_changed(self, event: FeedPanel.SelectionChanged) -> None:
+        self._set_keybar()
         if self._profile_user_id is None and not self._pinned_self:
             await self._sync_profile(event.post)
 
@@ -703,6 +721,7 @@ class MainScreen(Screen):
         self._posts = posts
         visible = self._visible(posts)
         await self.feed.load(visible)
+        self._set_keybar()
         await self._sync_profile()
         count = len(visible)
         self.flash(f"filter: {self._filter} // {count} post{'s' if count != 1 else ''}")
@@ -884,6 +903,21 @@ class MainScreen(Screen):
             else:
                 self.flash("profile follows feed")
 
+    def action_run_sandbox(self) -> None:
+        """`v`: run the selected program in the remote, isolated sandbox."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        language = str(post.get("language") or "")
+        if sandbox_language(language) is None:
+            self.flash(f"run: {sanitize_text(language)} is not supported")
+            return
+        if not runnable_post(post):
+            self.flash("that post has no code to run")
+            return
+        self.app.push_screen(SandboxRunnerModal(post))
+
     def action_delete_post(self) -> None:
         """Ask once, then remove the selected post from the shared feed."""
         post = self.feed.current_post()
@@ -1024,6 +1058,7 @@ class MainScreen(Screen):
             return
         self._search = event.value
         await self.feed.load(self._visible(self._posts))
+        self._set_keybar()
 
     @on(Input.Submitted, "#feed-search")
     def feed_search_submitted(self, event: Input.Submitted) -> None:
@@ -1042,9 +1077,28 @@ class MainScreen(Screen):
         search.display = False
         self.set_focus(self.feed)
         await self.feed.load(self._visible(self._posts))
+        self._set_keybar()
 
     def action_quit_app(self) -> None:
         self.app.exit()
+
+    def action_logout(self) -> None:
+        """`ctrl+l`: revoke this session and return to the login screen."""
+        self.run_worker(self._logout(), group="logout")
+
+    async def _logout(self) -> None:
+        me = self.app.operator or {}
+        try:
+            if me.get("id"):
+                await self.app.db.logout(int(me["id"]))
+        except EnaidError as exc:
+            # the token is dead locally either way; the relay may be offline
+            self.flash(str(exc))
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+            self._sync_timer = None
+        self.app.operator = None
+        self.app.switch_screen(LoginScreen("signed out"))
 
     # ------------------------------------------------------------------ flash
 
@@ -1112,12 +1166,12 @@ class EnaidApp(App[None]):
     CSS_PATH = "enaid.tcss"
     TITLE = "enaid"
 
-    def __init__(self) -> None:
+    def __init__(self, env_file: str | None = None) -> None:
         super().__init__()
         self.startup_error: str | None = None
         self.operator: dict[str, Any] | None = None
         try:
-            self.db = configure()
+            self.db = configure(env_file=env_file)
         except EnaidError as exc:
             # misconfigured .env: keep the app usable and show the reason
             self.startup_error = str(exc)
@@ -1156,8 +1210,17 @@ class EnaidApp(App[None]):
         self.operator = user
 
 
-def main() -> None:
-    EnaidApp().run()
+def main(argv: list[str] | None = None) -> None:
+    """Run the app; ``--env-file`` is the only file a login may be read from."""
+    parser = argparse.ArgumentParser(prog="enaid", add_help=True)
+    parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        default=None,
+        help="read configuration from this file instead of the package .env",
+    )
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    EnaidApp(env_file=args.env_file).run()
 
 
 if __name__ == "__main__":

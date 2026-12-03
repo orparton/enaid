@@ -12,7 +12,14 @@
  *   ENAID_SESSION_SECRET  random string used to sign session tokens
  *
  * Optional plain vars (wrangler.toml or `wrangler secret put`):
- *   ENAID_OWNER_HANDLE    handle with the [owner] role, default "orparton"
+ *   ENAID_OWNER_HANDLE     reserved official handle, default "orparton"
+ *   ENAID_OWNER_GITHUB_ID  numeric github id allowed to hold [owner]
+ *   ENAID_OWNER_BOOTSTRAP  secret for the one-time bootstrap_owner action
+ *
+ * The [owner] role is never granted just because a handle matches
+ * ENAID_OWNER_HANDLE: a row keeps is_owner only if it already had it, if its
+ * verified github id matches ENAID_OWNER_GITHUB_ID, or if it presents the
+ * ENAID_OWNER_BOOTSTRAP secret.
  *
  * Actions:
  *   login_or_register {username, passcode}          -> {token, user}
@@ -30,6 +37,8 @@
  *   unban_username    {token, username}             [mod] or [owner]
  *   grant_badge       {token, user_id, badge}       [owner] only, custom badges
  *   set_mod           {token, user_id, is_mod}      [owner] only, appoints a [mod]
+ *   logout            {token}                       revokes every live session token
+ *   bootstrap_owner   {token, bootstrap}            grants [owner] via the env secret
  *
  * Every write is scoped to the caller's own row: the token is the identity, so
  * a request can never edit someone else's profile, or post as someone else.
@@ -61,6 +70,8 @@ const ACTIONS = new Set([
   "delete_reply",
   "send_dm",
   "mark_dms_read",
+  "logout",
+  "bootstrap_owner",
 ]);
 
 const HANDLE_RE = /^[a-z0-9_-]{3,16}$/;
@@ -217,13 +228,20 @@ const POST_LIMIT = { max: 10, window: 600 };
 const YANK_LIMIT = { max: 60, window: 60 };
 const REPLY_RATE = { max: 30, window: 300 };
 const DM_RATE = { max: 30, window: 300 };
+// mark_dms_read and toggle_friend only change rows when there is something to
+// change, but a client can still call them in a loop; keep both cheap
+const MARK_READ_LIMIT = { max: 30, window: 60 };
+const FRIEND_LIMIT = { max: 60, window: 60 };
+const BOOTSTRAP_LIMIT = { max: 5, window: 300 };
 // a client only needs one read every 10s; 20 a minute still leaves room for
 // retries while stopping a refresh flood from draining the daily quota
 const STATE_LIMIT = { max: 20, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
 
-// The official account: registering or logging in as this handle grants the
-// [owner] role. Override with the ENAID_OWNER_HANDLE var; never client-supplied.
+// The official handle is reserved: it is never auto-promoted from a handle
+// match, and a fresh passcode registration of it is refused. [owner] comes
+// only from an existing is_owner row, a verified match for
+// ENAID_OWNER_GITHUB_ID, or the ENAID_OWNER_BOOTSTRAP secret.
 const DEFAULT_OWNER_HANDLE = "orparton";
 
 // GitHub login: the client runs the OAuth device flow with this public app id,
@@ -298,6 +316,7 @@ const SCHEMA = [
      github_login TEXT NOT NULL DEFAULT '',
      github_only INTEGER DEFAULT 0,
      extra_badges TEXT NOT NULL DEFAULT '',
+     token_version INTEGER NOT NULL DEFAULT 0,
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
   `CREATE TABLE IF NOT EXISTS posts (
@@ -325,7 +344,8 @@ const SCHEMA = [
   // handles an [owner] banned for good: the row outlives the account
   `CREATE TABLE IF NOT EXISTS banned_usernames (
      username TEXT PRIMARY KEY,
-     banned_at TEXT DEFAULT CURRENT_TIMESTAMP
+     banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
+     banned_by TEXT NOT NULL DEFAULT 'owner'
    )`,
   `CREATE TABLE IF NOT EXISTS post_replies (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -355,7 +375,9 @@ const SCHEMA = [
   // one row, bumped inside every write: the feed cache's cross-colo clock
   `CREATE TABLE IF NOT EXISTS state_meta (
      id INTEGER PRIMARY KEY CHECK (id = 1),
-     version INTEGER NOT NULL DEFAULT 0
+     version INTEGER NOT NULL DEFAULT 0,
+     pending INTEGER NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL DEFAULT 0
    )`,
   `INSERT OR IGNORE INTO state_meta (id, version) VALUES (1, 0)`,
 ];
@@ -372,6 +394,10 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN extra_badges TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE posts ADD COLUMN yanks INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'`,
+  `ALTER TABLE state_meta ADD COLUMN pending INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE state_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -550,6 +576,18 @@ function ownerHandle(env) {
   return raw.trim().replace(/^@/, "").toLowerCase() || DEFAULT_OWNER_HANDLE;
 }
 
+/** The numeric github id allowed to hold [owner]; 0 when unconfigured. */
+function ownerGithubId(env) {
+  const parsed = Number(env.ENAID_OWNER_GITHUB_ID);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function ownerBootstrapSecret(env) {
+  return typeof env.ENAID_OWNER_BOOTSTRAP === "string"
+    ? env.ENAID_OWNER_BOOTSTRAP
+    : "";
+}
+
 function isOwnerRow(row) {
   return Number(row?.is_owner || 0) === 1;
 }
@@ -691,13 +729,14 @@ function nowSeconds() {
 }
 
 /**
- * `<user id>.<expiry>.<hmac>`: the token names its user, expires, and is signed
- * with WebCrypto HMAC. readToken() checks the tag with crypto.subtle.verify,
- * which compares in constant time, so a token can be neither forged nor kept
- * alive past its expiry.
+ * `<user id>.<token version>.<expiry>.<hmac>`: the token names its user, the
+ * row's revocation generation, and expires. Logout, a ban or a [mod] demotion
+ * bumps users.token_version, so every token minted before that stops matching
+ * on the next request. The tag is checked with crypto.subtle.verify, which
+ * compares in constant time, so a token can be neither forged nor revived.
  */
-async function issueToken(env, userId) {
-  const payload = `${userId}.${nowSeconds() + TOKEN_TTL_SECONDS}`;
+async function issueToken(env, userId, tokenVersion = 0) {
+  const payload = `${userId}.${badgeCount(tokenVersion)}.${nowSeconds() + TOKEN_TTL_SECONDS}`;
   const signature = await crypto.subtle.sign(
     "HMAC",
     await hmacKey(env),
@@ -709,9 +748,15 @@ async function issueToken(env, userId) {
 async function readToken(env, raw) {
   if (typeof raw !== "string" || raw.length > 160) return null;
   const parts = raw.split(".");
-  if (parts.length !== 3) return null;
-  const [id, expires, signature] = parts;
-  if (!/^\d{1,18}$/.test(id) || !/^\d{1,12}$/.test(expires)) return null;
+  if (parts.length !== 4) return null;
+  const [id, tv, expires, signature] = parts;
+  if (
+    !/^\d{1,18}$/.test(id) ||
+    !/^\d{1,9}$/.test(tv) ||
+    !/^\d{1,12}$/.test(expires)
+  ) {
+    return null;
+  }
   if (!/^[0-9a-f]{64}$/.test(signature)) return null;
   if (Number(expires) <= nowSeconds()) return null; // expired: sign in again
   let verified = false;
@@ -720,12 +765,12 @@ async function readToken(env, raw) {
       "HMAC",
       await hmacKey(env),
       hexToBytes(signature),
-      encoder.encode(`${id}.${expires}`),
+      encoder.encode(`${id}.${tv}.${expires}`),
     );
   } catch (error) {
     return null;
   }
-  return verified ? Number(id) : null;
+  return verified ? { id: Number(id), tv: Number(tv) } : null;
 }
 
 // ------------------------------------------------------------- rate limits
@@ -888,24 +933,54 @@ async function runBatch(env, statements) {
   return out;
 }
 
+// Bump the shared generation at most once a second. A change inside that
+// second is remembered in `pending` and flushed by the next feed read, so a
+// burst of writes cannot be used to churn the stamp (and every colo's cache)
+// while no client is ever left looking at stale data.
+const STATE_BUMP_SQL = `INSERT INTO state_meta (id, version, pending, updated_at)
+  VALUES (1, 1, 0, unixepoch())
+  ON CONFLICT(id) DO UPDATE SET
+    version = CASE
+      WHEN unixepoch() - state_meta.updated_at >= 1 THEN state_meta.version + 1
+      ELSE state_meta.version END,
+    pending = CASE
+      WHEN unixepoch() - state_meta.updated_at >= 1 THEN 0
+      ELSE 1 END,
+    updated_at = CASE
+      WHEN unixepoch() - state_meta.updated_at >= 1 THEN unixepoch()
+      ELSE state_meta.updated_at END`;
+const STATE_FLUSH_SQL = `UPDATE state_meta
+   SET version = version + 1, pending = 0, updated_at = unixepoch()
+ WHERE id = 1 AND pending = 1 AND unixepoch() - updated_at >= 1`;
+
 /** One transaction: BEGIN, the statements, COMMIT. */
 async function runWrite(env, statements) {
-  const batch = [
+  const results = await runBatch(env, [
     { sql: "BEGIN" },
     ...statements,
-    // other isolates and colos compare this stamp before reusing their copy
-    {
-      sql: `INSERT INTO state_meta (id, version) VALUES (1, 1)
-            ON CONFLICT(id) DO UPDATE SET version = version + 1`,
-    },
     { sql: "COMMIT" },
-  ];
-  const results = await runBatch(env, batch);
-  // every mutation is a new shared generation: the cached feed is gone before
-  // the writer's own response leaves, so the next poll sees their post
-  invalidateStateCache();
-  // drop BEGIN, the stamp and COMMIT; callers still see only their statements
-  return results.slice(1, 1 + statements.length);
+  ]);
+  const written = results.slice(1, 1 + statements.length);
+  // a no-op UPDATE (nothing to mark read, a friend request already pending)
+  // must not count as a new generation: that was a free way to bust the cache
+  const changed = written.some((result) => result.affected > 0);
+  if (changed) {
+    // every real mutation is a new shared generation: this isolate's copy is
+    // gone before the writer's response leaves, and the stamp tells the rest
+    invalidateStateCache();
+    try {
+      await runBatch(env, [
+        { sql: "BEGIN" },
+        { sql: STATE_BUMP_SQL },
+        { sql: "COMMIT" },
+      ]);
+    } catch (error) {
+      // the write already committed; a failed stamp only delays other colos by
+      // one cache window, so it must not turn a successful post into a 500
+      console.error("state stamp failed", error?.message || error);
+    }
+  }
+  return written;
 }
 
 // ------------------------------------------------------------------- schema
@@ -939,10 +1014,29 @@ function ensureSchema(env) {
 
 // ------------------------------------------------------------------ handlers
 
+/** The caller's own row: everything except the passcode hash. */
+function privateUser(row) {
+  if (!row) return null;
+  const { passcode_hash: _ignored, token_version: _version, ...rest } = row;
+  return { ...rest, has_github: badgeCount(row.github_id) > 0 };
+}
+
+/**
+ * Any other operator's row, as the public feed may see it. GitHub identity is
+ * private: only a boolean leaks, so nobody can correlate enaid handles with
+ * github accounts (or harvest numeric ids) from the unauthenticated feed.
+ */
 function publicUser(row) {
   if (!row) return null;
-  const { passcode_hash: _ignored, ...rest } = row;
-  return rest;
+  const {
+    passcode_hash: _hash,
+    token_version: _version,
+    github_id: _githubId,
+    github_login: _githubLogin,
+    github_only: _githubOnly,
+    ...rest
+  } = row;
+  return { ...rest, has_github: badgeCount(row.github_id) > 0 };
 }
 
 // --------------------------------------------------------- content moderation
@@ -1161,6 +1255,61 @@ async function blockedSubmission(env, ...values) {
     : null;
 }
 
+// A program post is also screened for code that only exists to attack the
+// machine that would run it: process bombs, shells, credential theft, and
+// encoded execution chains. ascii/random posts never carry a program.
+const CODE_SAFETY_ERROR = "Post rejected by code safety filter.";
+const NON_PROGRAM_LANGUAGES = new Set(["ascii", "ascii-art", "random"]);
+
+const CODE_SAFETY_PATTERNS = [
+  // classic fork bomb, and the same bomb under any function name
+  /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+  /([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&?\s*;?\s*\}\s*;?\s*\1/,
+  // a process-spawning call in an unbounded loop
+  /(?:while\s*\(?\s*(?:true|1)\s*\)?|for\s*\(\s*;\s*;\s*\))[\s\S]{0,200}?(?:fork\s*\(|subprocess\.|Popen|spawn\s*\(|CreateProcess|Process\s*\()/i,
+  // reverse shells and raw socket backdoors
+  /\/dev\/(?:tcp|udp)\//i,
+  /\b(?:nc|ncat|netcat)\b[^\n;|&]{0,80}\s-e\s/i,
+  /\b(?:bash|sh|zsh|ksh)\s+-i\s*>&/i,
+  /\bsocat\b[^\n]{0,160}\b(?:exec|system):/i,
+  // credential and system-file harvesting
+  /(?:^|[\s'"`=:(/])\.ssh(?:\/|\b)/i,
+  /\/etc\/(?:shadow|sudoers)\b/i,
+  /\.wrangler\b/i,
+  /\bTURSO_AUTH_TOKEN\b/i,
+  /\bENAID_SESSION_SECRET\b/i,
+  /\bid_(?:rsa|ed25519)\b/i,
+  /\.aws\/credentials\b/i,
+  // base64 decode piped into a shell, or eval/exec of decoded bytes
+  /\bbase64\s+(?:-d|--decode|-D)\b[^\n|]{0,80}\|\s*(?:sudo\s+)?(?:ba|z|k|da)?sh\b/i,
+  /\b(?:exec|eval|system|popen)\s*\(\s*(?:base64\s*\.\s*)?(?:__import__\s*\(\s*['"]base64['"]\s*\)\s*\.\s*)?b64decode\s*\(/i,
+  /\b(?:exec|eval)\s*\(\s*(?:atob|Buffer\.from\s*\([^)]*,\s*['"]base64['"]\s*\))\s*\(/i,
+  // obvious destructive payloads
+  /\brm\s+-[A-Za-z]*r[A-Za-z]*f[A-Za-z]*\s+(?:\/|~)(?=\s|$|[;&|])/i,
+  /\bdd\s+if=\/dev\/(?:zero|random)\s+of=\/dev\/(?:sd|nvme|hd|vd)/i,
+];
+
+/** A socket that connects out and then hands itself to a shell. */
+function looksLikeSocketBackdoor(code) {
+  const lowered = code.toLowerCase();
+  return (
+    lowered.includes("socket.socket") &&
+    lowered.includes(".connect(") &&
+    (lowered.includes("dup2(") ||
+      lowered.includes("/bin/sh") ||
+      lowered.includes("/bin/bash") ||
+      lowered.includes("subprocess.") ||
+      lowered.includes("pty.spawn"))
+  );
+}
+
+function unsafeProgramCode(code) {
+  return (
+    CODE_SAFETY_PATTERNS.some((pattern) => pattern.test(code)) ||
+    looksLikeSocketBackdoor(code)
+  );
+}
+
 /** Whether an [owner] ever banned this handle for good. */
 async function usernameBanned(env, username) {
   const handle = String(username ?? "")
@@ -1178,12 +1327,16 @@ async function usernameBanned(env, username) {
 }
 
 async function currentUser(env, token) {
-  const userId = await readToken(env, token);
-  if (!userId) return null;
+  const session = await readToken(env, token);
+  if (!session) return null;
   const [result] = await runBatch(env, [
-    { sql: "SELECT * FROM users WHERE id = ?", args: [userId] },
+    { sql: "SELECT * FROM users WHERE id = ?", args: [session.id] },
   ]);
-  return result.rows[0] ? { id: userId, row: result.rows[0] } : null;
+  const row = result.rows[0];
+  if (!row) return null;
+  // logout, a ban or a [mod] demotion bumps token_version: older tokens die
+  if (badgeCount(row.token_version) !== session.tv) return null;
+  return { id: session.id, row };
 }
 
 async function loginOrRegister(env, body) {
@@ -1212,24 +1365,26 @@ async function loginOrRegister(env, body) {
   if (row && githubOnlyLocked(row)) {
     return fail(GITHUB_LOCK_ERROR, 403, "locked");
   }
-  const official = username.toLowerCase() === ownerHandle(env);
+  const reserved = username.toLowerCase() === ownerHandle(env);
   let upgradedHash = null;
 
   if (!row) {
+    // the official handle is claimed through github or the bootstrap secret,
+    // never by whoever registers it first
+    if (reserved) {
+      return fail(
+        "that handle is reserved for the official account",
+        403,
+        "reserved",
+      );
+    }
     if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
     const [inserted] = await runWrite(env, [
       {
-        sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner)
-              VALUES (?, ?, ?, ?, ?, 'online', ?)`,
-        args: [
-          username,
-          hash,
-          "",
-          NEW_AVATAR,
-          "#7bd88f",
-          official ? 1 : 0,
-        ],
+        sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status)
+              VALUES (?, ?, ?, ?, ?, 'online')`,
+        args: [username, hash, "", NEW_AVATAR, "#7bd88f"],
       },
     ]);
     const [again] = await runBatch(env, [
@@ -1237,7 +1392,15 @@ async function loginOrRegister(env, body) {
     ]);
     row = again.rows[0];
   } else if (!row.passcode_hash) {
-    // a handle without a passcode is claimable, once
+    // a handle without a passcode is claimable once -- except the reserved
+    // official handle, which must prove itself a different way
+    if (reserved && !isOwnerRow(row)) {
+      return fail(
+        "that handle is reserved for the official account",
+        403,
+        "reserved",
+      );
+    }
     if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
     await runWrite(env, [
@@ -1262,18 +1425,13 @@ async function loginOrRegister(env, body) {
       args: [upgradedHash, row.id],
     });
   }
-  if (official) {
-    // an older row for the official handle is promoted on sight
-    writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
-  }
   await runWrite(env, writes);
   row.status = "online";
-  if (official) row.is_owner = 1;
 
   return json({
     ok: true,
-    token: await issueToken(env, row.id),
-    user: publicUser(row),
+    token: await issueToken(env, row.id, row.token_version),
+    user: privateUser(row),
   });
 }
 
@@ -1373,10 +1531,19 @@ async function githubLogin(env, body, request) {
         );
       }
       if (!linked) {
+        const ownerMatches = ownerGithubId(env) > 0 && profile.id === ownerGithubId(env);
+        // the reserved handle (and any existing [owner] row) may only be
+        // claimed by the configured github account, so nobody can steal the
+        // official row by racing its handle through github
+        if (profile.handle === ownerHandle(env) && !ownerMatches) {
+          return fail(
+            "that handle is reserved for the official account",
+            409,
+            "conflict",
+          );
+        }
         const claimable =
-          !row.passcode_hash ||
-          isOwnerRow(row) ||
-          profile.handle === ownerHandle(env);
+          !row.passcode_hash || (isOwnerRow(row) && ownerMatches);
         if (!claimable) {
           return fail("that handle is taken; sign in with its passcode", 409, "conflict");
         }
@@ -1390,7 +1557,15 @@ async function githubLogin(env, body, request) {
         row.github_login = profile.handle;
       }
     } else {
-      const official = profile.handle === ownerHandle(env);
+      // only the configured numeric github id starts life as [owner]
+      const official = ownerGithubId(env) > 0 && profile.id === ownerGithubId(env);
+      if (profile.handle === ownerHandle(env) && !official) {
+        return fail(
+          "that handle is reserved for the official account",
+          403,
+          "reserved",
+        );
+      }
       const [inserted] = await runWrite(env, [
         {
           sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id, github_login)
@@ -1417,13 +1592,19 @@ async function githubLogin(env, body, request) {
     }
   }
 
-  // an older [owner] row is promoted on sight, exactly as passcode login does
-  const official = String(row.username || "").toLowerCase() === ownerHandle(env);
+  // [owner] is granted only to a row that already has it or whose verified
+  // github id is the configured one -- never from a handle match
+  const ownerMatches =
+    ownerGithubId(env) > 0 && profile.id === ownerGithubId(env);
+  const official = isOwnerRow(row) || ownerMatches;
   const writes = [
     { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
   ];
-  if (official) {
+  if (ownerMatches && !isOwnerRow(row)) {
     writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
+    row.is_owner = 1;
+  }
+  if (official) {
     // the official account only signs in through its linked github
     writes.push({ sql: "UPDATE users SET github_only = 1 WHERE id = ?", args: [row.id] });
     row.github_only = 1;
@@ -1438,12 +1619,11 @@ async function githubLogin(env, body, request) {
   }
   await runWrite(env, writes);
   row.status = "online";
-  if (official) row.is_owner = 1;
 
   return json({
     ok: true,
-    token: await issueToken(env, row.id),
-    user: publicUser(row),
+    token: await issueToken(env, row.id, row.token_version),
+    user: privateUser(row),
   });
 }
 
@@ -1499,7 +1679,7 @@ async function linkGithub(env, body) {
   return json({
     ok: true,
     user: {
-      ...publicUser(row),
+      ...privateUser(row),
       // identity badges only: the client refreshes for the full counters, and
       // an empty early set can never hand out [early] by accident
       badges: computeBadges(row, emptyStats(), new Set()),
@@ -1589,9 +1769,11 @@ async function loadSharedState(env) {
     return stateCache.payload;
   }
   if (stateCache.payload) {
-    // the copy expired: one row decides whether anyone anywhere wrote. If the
-    // stamp still matches, the same copy is good for another five seconds
-    const [meta] = await runBatch(env, [
+    // the copy expired: one row decides whether anyone anywhere wrote. Flush
+    // a coalesced stamp first, then compare; if it still matches, the same
+    // copy is good for another five seconds
+    const [, meta] = await runBatch(env, [
+      { sql: STATE_FLUSH_SQL },
       { sql: "SELECT version FROM state_meta WHERE id = 1" },
     ]);
     if (badgeCount(meta.rows[0]?.version) === stateCache.payload.version) {
@@ -1616,6 +1798,7 @@ async function readSharedState(env) {
   // every read is bounded: get_state is unauthenticated, so an unbounded
   // snapshot would be both a scraping target and a cheap way to flood Turso
   const [
+    _flush,
     meta,
     users,
     posts,
@@ -1627,6 +1810,7 @@ async function readSharedState(env) {
     early,
     replies,
   ] = await runBatch(env, [
+    { sql: STATE_FLUSH_SQL },
     { sql: "SELECT version FROM state_meta WHERE id = 1" },
     {
       sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
@@ -1744,6 +1928,14 @@ async function getState(env, body = {}, request = null) {
   // the inbox and the owner's ban list need a signed-in identity; the public
   // feed above stays unauthenticated
   if (me) {
+    // the caller's own row keeps its full github details; everyone else in the
+    // public list only ever carries the has_github boolean
+    const mine = shared.users.find((user) => badgeCount(user.id) === me.id);
+    state.me = {
+      ...privateUser(me.row),
+      badge_stats: mine ? mine.badge_stats : emptyStats(),
+      badges: mine ? mine.badges : computeBadges(me.row, emptyStats(), null),
+    };
     const [dms] = await runBatch(env, [
       {
         sql: `SELECT * FROM direct_messages
@@ -1797,6 +1989,10 @@ async function createPost(env, body) {
 
   const blocked = await blockedSubmission(env, caption, code);
   if (blocked) return blocked;
+
+  if (!NON_PROGRAM_LANGUAGES.has(language) && unsafeProgramCode(code)) {
+    return fail(CODE_SAFETY_ERROR, 400, "unsafe_code");
+  }
 
   const [inserted] = await runWrite(env, [
     {
@@ -1876,12 +2072,15 @@ async function updateProfile(env, body) {
     { sql: "SELECT * FROM users WHERE id = ?", args: [me.id] },
   ]);
 
-  return json({ ok: true, user: publicUser(updated.rows[0]) });
+  return json({ ok: true, user: privateUser(updated.rows[0]) });
 }
 
 async function toggleFriend(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`friend:${me.id}`, FRIEND_LIMIT);
+  if (!limited.ok) return tooMany(limited, "friend changes");
 
   const target = Number(body.target_id);
   if (!Number.isInteger(target) || target <= 0) return fail("target_id is required");
@@ -2091,10 +2290,20 @@ async function banUser(env, body) {
   // rows are left pointing at a user or post id that no longer exists
   await runWrite(env, [
     {
-      // the handle outlives the row: record it before the account is removed
-      sql: `INSERT INTO banned_usernames (username) VALUES (?)
+      // the handle outlives the row: record it, and who issued the ban, before
+      // the account is removed
+      sql: `INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
             ON CONFLICT(username) DO NOTHING`,
-      args: [String(target.username || "").toLowerCase()],
+      args: [
+        String(target.username || "").toLowerCase(),
+        isOwnerRow(me.row) ? "owner" : "mod",
+      ],
+    },
+    {
+      // every session token this account held stops matching (the row is
+      // deleted next, so this only makes the revocation explicit)
+      sql: "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+      args: [targetId],
     },
     {
       sql: `DELETE FROM post_yanks
@@ -2135,6 +2344,20 @@ async function unbanUsername(env, body) {
 
   const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
   if (!handle) return fail("a username is required");
+
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT banned_by FROM banned_usernames WHERE username = ?",
+      args: [handle],
+    },
+  ]);
+  const entry = found.rows[0];
+  if (!entry) return fail("that handle is not banned", 404);
+  // a legacy row (no banned_by) is treated as an owner ban: the safe default
+  const ownerBan = String(entry.banned_by || "owner") === "owner";
+  if (ownerBan && !isOwnerRow(me.row)) {
+    return fail("only an [owner] can lift an owner ban", 403, "forbidden");
+  }
 
   const [result] = await runWrite(env, [
     { sql: "DELETE FROM banned_usernames WHERE username = ?", args: [handle] },
@@ -2235,12 +2458,21 @@ async function setMod(env, body) {
     return fail("the [owner] account cannot be a moderator", 403, "forbidden");
   }
 
-  await runWrite(env, [
+  const writes = [
     {
       sql: "UPDATE users SET is_mod = ? WHERE id = ?",
       args: [promote ? 1 : 0, targetId],
     },
-  ]);
+  ];
+  if (!promote) {
+    // a demotion revokes the target's live sessions, so a token minted while
+    // they were a [mod] cannot keep its moderation powers
+    writes.push({
+      sql: "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+      args: [targetId],
+    });
+  }
+  await runWrite(env, writes);
 
   const [again] = await runBatch(env, [
     { sql: "SELECT * FROM users WHERE id = ?", args: [targetId] },
@@ -2368,6 +2600,9 @@ async function markDmsRead(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
+  const limited = rateLimit(`markread:${me.id}`, MARK_READ_LIMIT);
+  if (!limited.ok) return tooMany(limited, "inbox reads");
+
   const [result] = await runWrite(env, [
     {
       sql: "UPDATE direct_messages SET is_read = 1 WHERE recipient_id = ? AND is_read = 0",
@@ -2419,6 +2654,68 @@ async function deleteAccount(env, body) {
   ]);
 
   return json({ ok: true, deleted: me.id });
+}
+
+/**
+ * Revoke every session token this operator holds.
+ *
+ * Bumping token_version invalidates the caller's own token too, which is the
+ * point: a copy that leaked somewhere else cannot outlive a clean sign-out.
+ */
+async function logout(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  await runWrite(env, [
+    {
+      sql: "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+      args: [me.id],
+    },
+  ]);
+  return json({ ok: true });
+}
+
+/**
+ * One-time [owner] bootstrap: the signed-in operator presents the value of the
+ * ENAID_OWNER_BOOTSTRAP secret. Nothing happens when the secret is unset, so a
+ * deployment that does not want this door simply keeps it closed.
+ */
+async function bootstrapOwner(env, body, request) {
+  const secret = ownerBootstrapSecret(env);
+  if (!secret) {
+    return fail("owner bootstrap is not configured", 403, "forbidden");
+  }
+  if (request) {
+    const limited = rateLimit(`bootstrap:${clientIp(request)}`, BOOTSTRAP_LIMIT);
+    if (!limited.ok) return tooMany(limited, "bootstrap attempts");
+  }
+
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const offered = typeof body.bootstrap === "string" ? body.bootstrap : "";
+  if (!offered || !constantTimeEqual(offered, secret)) {
+    return fail("invalid bootstrap token", 403, "forbidden");
+  }
+
+  if (!isOwnerRow(me.row)) {
+    await runWrite(env, [
+      { sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [me.id] },
+    ]);
+  }
+  const [again] = await runBatch(env, [
+    { sql: "SELECT * FROM users WHERE id = ?", args: [me.id] },
+  ]);
+  const row = again.rows[0];
+  if (!row) return fail("no such user", 404);
+
+  return json({
+    ok: true,
+    user: {
+      ...privateUser(row),
+      badges: computeBadges(row, emptyStats(), new Set()),
+    },
+  });
 }
 
 // -------------------------------------------------------------------- routes
@@ -2507,6 +2804,10 @@ export default {
           return await sendDm(env, body);
         case "mark_dms_read":
           return await markDmsRead(env, body);
+        case "logout":
+          return await logout(env, body);
+        case "bootstrap_owner":
+          return await bootstrapOwner(env, body, request);
         default:
           return fail("unknown action", 404);
       }
@@ -2535,9 +2836,11 @@ export {
   grantBadge,
   linkGithub,
   banUser,
+  bootstrapOwner,
   hasBlockedContent,
   hashPasscode,
   loginOrRegister,
+  logout,
   passcodeNeedsRehash,
   verifyPasscode,
   clearWordListCache,
@@ -2550,6 +2853,7 @@ export {
   setMod,
   toggleFriend,
   unbanUsername,
+  unsafeProgramCode,
   updateProfile,
   yankPost,
 };

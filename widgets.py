@@ -8,6 +8,7 @@ import webbrowser
 from collections import OrderedDict
 from typing import Any, Callable
 
+import httpx
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
@@ -283,6 +284,208 @@ def reply_badge(post: dict[str, Any]) -> str:
 
 # The feed's filter tabs, in the order `tab` cycles through them.
 FILTERS = ("all", "program", "ascii", "random", "friends", "top")
+
+# ------------------------------------------------------------- sandbox runner
+# The snippet goes to a remote, network-isolated Piston container. This module
+# never runs post code: there is no subprocess, shell, eval or exec here, only
+# an HTTP request and text rendering.
+SANDBOX_ENDPOINT = "https://emkc.org/api/v2/piston/execute"
+SANDBOX_TIMEOUT = 15.0
+SANDBOX_OUTPUT_LIMIT = 4000
+SANDBOX_CODE_LIMIT = 100_000
+SANDBOX_WARNING = (
+    "Runs in a remote, network-isolated container (5s timeout). "
+    "Never paste secrets."
+)
+SANDBOX_COOLDOWN_SECONDS = 5
+SANDBOX_RUN_LABEL = "[ run in sandbox ]"
+SANDBOX_RUNNING_LABEL = "[ running... ]"
+SANDBOX_SUPPORTED = (
+    "python",
+    "javascript",
+    "typescript",
+    "c",
+    "cpp",
+    "rust",
+    "go",
+    "bash",
+    "ruby",
+    "lua",
+)
+# enaid language tag -> Piston language name
+SANDBOX_LANGUAGES = {
+    "python": "python",
+    "py": "python",
+    "python3": "python",
+    "javascript": "javascript",
+    "js": "javascript",
+    "node": "javascript",
+    "typescript": "typescript",
+    "ts": "typescript",
+    "c": "c",
+    "cpp": "c++",
+    "c++": "c++",
+    "cxx": "c++",
+    "rust": "rust",
+    "rs": "rust",
+    "go": "go",
+    "golang": "go",
+    "bash": "bash",
+    "sh": "bash",
+    "shell": "bash",
+    "ruby": "ruby",
+    "rb": "ruby",
+    "lua": "lua",
+}
+SANDBOX_FILENAMES = {
+    "python": "main.py",
+    "javascript": "main.js",
+    "typescript": "main.ts",
+    "c": "main.c",
+    "c++": "main.cpp",
+    "rust": "main.rs",
+    "go": "main.go",
+    "bash": "main.sh",
+    "ruby": "main.rb",
+    "lua": "main.lua",
+}
+
+_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ESC_RE = re.compile(r"\x1b(?!\[)[@-_]")
+# ESC is handled separately so the SGR colour kept above survives.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]")
+
+
+def sandbox_language(tag: Any) -> str | None:
+    """The Piston language for an enaid tag, or None when unsupported."""
+    key = str(tag or "").strip().lower()
+    key = key[1:-1] if key.startswith("[") and key.endswith("]") else key
+    return SANDBOX_LANGUAGES.get(key)
+
+
+def runnable_post(post: dict[str, Any] | None) -> bool:
+    """Whether `v` can offer to run this post in the sandbox."""
+    if not post:
+        return False
+    if sandbox_language(post.get("language")) is None:
+        return False
+    return bool(str(post.get("code_snippet") or "").strip())
+
+
+def sanitize_sandbox_output(value: Any, limit: int = SANDBOX_OUTPUT_LIMIT) -> str:
+    """Keep SGR colour, drop every other escape, and cap the text."""
+    text = str(value or "")
+    text = _OSC_RE.sub("", text)
+    text = _ESC_RE.sub("", text)
+    text = _CSI_RE.sub(
+        lambda match: (
+            match.group(0)
+            if match.group(0).endswith("m")
+            and re.fullmatch(r"\x1b\[[0-9;]*m", match.group(0))
+            else ""
+        ),
+        text,
+    )
+    text = _CONTROL_RE.sub("", text)
+    text = re.sub(r"\x1b(?!\[[0-9;]*m)", "", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > limit:
+        marker = "\n[output truncated]"
+        text = text[: max(0, limit - len(marker))] + marker[:limit]
+    return text
+
+
+def sandbox_output_text(result: dict[str, Any]) -> Text:
+    """A rendered run result; remote text is never treated as markup."""
+    if not result.get("ok"):
+        return Text(
+            f"[!] {result.get('error') or 'sandbox unavailable; try again later'}",
+            style=TEXT,
+        )
+    body = Text()
+    body.append("stdout\n", style=MUTED)
+    stdout = result.get("stdout") or ""
+    body.append_text(Text.from_ansi(stdout) if stdout else Text("(empty)", style=MUTED))
+    body.append("\nstderr\n", style=MUTED)
+    stderr = result.get("stderr") or ""
+    body.append_text(
+        Text.from_ansi(stderr, style=DANGER)
+        if stderr
+        else Text("(empty)", style=MUTED)
+    )
+    status = f"\nexit {result.get('code')}"
+    if result.get("signal"):
+        status += f"  signal {result.get('signal')}"
+    body.append(status, style=MUTED)
+    return body
+
+
+async def run_in_sandbox(language: str, code: str) -> dict[str, Any]:
+    """POST one snippet to Piston and return sanitized stdout/stderr.
+
+    Never runs the snippet on this machine, and never raises: every failure is
+    returned as ``{"ok": False, "error": ...}`` so a modal can show it.
+    """
+    piston = sandbox_language(language)
+    if piston is None:
+        pretty = sanitize_text(str(language or "unknown")) or "unknown"
+        return {
+            "ok": False,
+            "error": (
+                f"unsupported language: {pretty} // supported: "
+                + ", ".join(SANDBOX_SUPPORTED)
+            ),
+        }
+
+    snippet = str(code or "")
+    if not snippet.strip():
+        return {"ok": False, "error": "this post has no code"}
+    if len(snippet) > SANDBOX_CODE_LIMIT:
+        return {"ok": False, "error": "snippet is too large for the sandbox"}
+
+    payload = {
+        "language": piston,
+        "version": "*",
+        "files": [
+            {
+                "name": SANDBOX_FILENAMES.get(piston, "main.txt"),
+                "content": snippet,
+            }
+        ],
+        "run_timeout": 3000,
+        "compile_timeout": 5000,
+        "run_memory_limit": 128000000,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=SANDBOX_TIMEOUT) as client:
+            response = await client.post(SANDBOX_ENDPOINT, json=payload)
+        response.raise_for_status()
+        data = response.json()
+    except httpx.TimeoutException:
+        return {"ok": False, "error": "sandbox timed out; try again"}
+    except httpx.HTTPStatusError as exc:
+        return {
+            "ok": False,
+            "error": f"sandbox unavailable (HTTP {exc.response.status_code})",
+        }
+    except Exception:
+        return {"ok": False, "error": "sandbox unavailable; try again later"}
+
+    run = data.get("run") if isinstance(data, dict) else None
+    if not isinstance(run, dict):
+        return {"ok": False, "error": "sandbox returned an unexpected response"}
+
+    return {
+        "ok": True,
+        "stdout": sanitize_sandbox_output(run.get("stdout")),
+        "stderr": sanitize_sandbox_output(run.get("stderr")),
+        "code": run.get("code"),
+        "signal": run.get("signal"),
+        "language": data.get("language") or piston,
+        "version": data.get("version") or "",
+    }
 
 
 def post_kind(post: dict[str, Any]) -> str:
@@ -716,6 +919,116 @@ class ActionLabel(Static, can_focus=True):
     def on_click(self, event: events.Click) -> None:
         self.post_message(self.Pressed(self))
         event.stop()
+
+
+class SandboxRunnerModal(ModalScreen[None]):
+    """`v` on a program post: run it in a remote, isolated container.
+
+    The only thing that leaves this machine is an HTTPS request to Piston;
+    the snippet is never handed to a local shell.
+    """
+
+    BINDINGS = [Binding("escape", "close", "close", show=False)]
+
+    def __init__(self, post: dict[str, Any]) -> None:
+        super().__init__()
+        self.post = post
+        # namespaced: plain `_running` is already used inside Textual widgets
+        self._sandbox_running = False
+        self._sandbox_cooldown = 0
+        self._sandbox_cooldown_timer: Any = None
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="sandbox-modal", classes="modal"):
+            yield Static(Text(SANDBOX_WARNING, style=MUTED), id="sandbox-warning")
+            yield ActionLabel(
+                SANDBOX_RUN_LABEL,
+                widget_id="sandbox-run",
+                classes="github-button",
+            )
+            yield Static(Text("", style=TEXT), id="sandbox-output")
+            yield Static(Text("esc: close", style=MUTED), classes="modal-hint")
+
+    def on_mount(self) -> None:
+        box = self.query_one("#sandbox-modal", VerticalScroll)
+        box.border_title = Text("[ SANDBOX RUNNER ]")
+        box.styles.border_title_color = AMBER
+        language = sanitize_text(str(self.post.get("language") or "unknown"))
+        if sandbox_language(language) is None:
+            self._show(
+                Text(
+                    f"[!] unsupported language: {language} // supported: "
+                    + ", ".join(SANDBOX_SUPPORTED),
+                    style=TEXT,
+                )
+            )
+
+    def _show(self, body: Text) -> None:
+        self.query_one("#sandbox-output", Static).update(body)
+
+    def _set_run_button(self, label: str, *, disabled: bool) -> None:
+        button = self.query_one("#sandbox-run", ActionLabel)
+        button.label = label
+        button.disabled = disabled
+        button.refresh()
+
+    def _start_cooldown(self) -> None:
+        """Lock the button for five seconds after a completed run."""
+        self._stop_cooldown()
+        self._sandbox_cooldown = SANDBOX_COOLDOWN_SECONDS
+        self._set_run_button(
+            f"[ wait {self._sandbox_cooldown}s... ]", disabled=True
+        )
+        self._sandbox_cooldown_timer = self.set_interval(
+            1.0, self._tick_cooldown
+        )
+
+    def _stop_cooldown(self) -> None:
+        if self._sandbox_cooldown_timer is not None:
+            self._sandbox_cooldown_timer.stop()
+            self._sandbox_cooldown_timer = None
+
+    def _tick_cooldown(self) -> None:
+        """One second of the visible countdown, then unlock at zero."""
+        self._sandbox_cooldown = max(0, self._sandbox_cooldown - 1)
+        if not self.is_mounted:
+            self._stop_cooldown()
+            return
+        if self._sandbox_cooldown:
+            self._set_run_button(
+                f"[ wait {self._sandbox_cooldown}s... ]", disabled=True
+            )
+            return
+        self._stop_cooldown()
+        self._set_run_button(SANDBOX_RUN_LABEL, disabled=False)
+
+    def on_unmount(self) -> None:
+        self._stop_cooldown()
+
+    @on(ActionLabel.Pressed, "#sandbox-run")
+    async def run_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        # this also blocks Enter/click messages that arrive while disabled
+        if self._sandbox_running or self._sandbox_cooldown:
+            return
+        self._sandbox_running = True
+        self._set_run_button(SANDBOX_RUNNING_LABEL, disabled=True)
+        self._show(Text("dispatching to the remote sandbox...", style=MUTED))
+        try:
+            result = await run_in_sandbox(
+                str(self.post.get("language") or ""),
+                str(self.post.get("code_snippet") or ""),
+            )
+        except Exception:
+            result = {"ok": False, "error": "sandbox unavailable; try again later"}
+        finally:
+            self._sandbox_running = False
+        if self.is_mounted:
+            self._show(sandbox_output_text(result))
+            self._start_cooldown()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 
 class ProfilePanel(VerticalScroll):

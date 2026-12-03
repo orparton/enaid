@@ -194,6 +194,28 @@ The filter is a view, not a query: it is applied to each snapshot the client
 already has, so switching tabs costs no round trip and the live sync
 keeps feeding the active filter.
 
+## Sandbox runner
+
+Select a `[program]` post and the footer offers `v:run`. The `[ SANDBOX RUNNER ]`
+modal warns first, then sends the snippet to the public Piston API at
+`emkc.org`, which runs it in a network-isolated container with a 3-second run
+limit, a 5-second compile limit, and 128 MB of memory. Nothing is executed on
+this machine. `stdout` and `stderr` keep SGR colour, lose every other terminal
+escape, and are capped at 4,000 characters each. The button is disabled while
+the run is in flight and for five seconds after it finishes, counting down
+`[ wait 5s... ]` to `[ run in sandbox ]`.
+
+Supported tags: `python`, `javascript`/`js`, `typescript`/`ts`, `c`,
+`cpp`/`c++`, `rust`, `go`, `bash`/`sh`, `ruby`, `lua`. Any other language is
+reported in the modal without a network call.
+
+Program posts are screened on creation too, in the relay and in both local
+backends. Fork bombs, reverse shells (`/dev/tcp/`, `nc -e`, `bash -i >&`),
+credential paths (`~/.ssh`, `/etc/shadow`, `.wrangler`, `TURSO_AUTH_TOKEN`,
+`ENAID_SESSION_SECRET`), and base64 execution chains are refused with
+`Post rejected by code safety filter.` `ascii` and `random` posts are never
+treated as programs.
+
 ## Backends
 
 `db.py` picks one backend from the environment, in this order:
@@ -243,8 +265,11 @@ Only needed if you forked the project; the public relay already exists.
    ```
 
    Secrets live encrypted on Cloudflare. Do not put them in `wrangler.toml`;
-   that file is committed. Optionally set `ENAID_OWNER_HANDLE` as a plain var
-   if your official account is not `orparton`.
+   that file is committed. The official handle is `orparton`; a handle match
+   never grants `[owner]`. To grant it, set a numeric
+   `ENAID_OWNER_GITHUB_ID` plain var for the account that owns it, or set an
+   `ENAID_OWNER_BOOTSTRAP` secret and call `bootstrap_owner` once from the
+   signed-in official account.
 
 3. **Point clients at it.** Put the deployed URL in `.env` as `ENAID_API_URL`
    and share it — or change `DEFAULT_API_URL` in `db.py` if you want your fork
@@ -273,8 +298,11 @@ Only needed if you forked the project; the public relay already exists.
 | `delete_reply` | `reply_id` | token — reply author, or `[owner]` |
 | `send_dm` | `recipient_id` or `username`, `body` | token — max 1,000 chars, filtered |
 | `mark_dms_read` | — | token — marks the caller's received messages read |
+| `logout` | — | token — bumps `token_version`, revoking every live session |
+| `bootstrap_owner` | `bootstrap` | token — `[owner]` via the `ENAID_OWNER_BOOTSTRAP` secret |
 
-A successful login returns an opaque session token, `<user id>.<expiry>.<hmac>`:
+A successful login returns an opaque session token,
+`<user id>.<token version>.<expiry>.<hmac>`:
 signed with HMAC-SHA256 under `ENAID_SESSION_SECRET` and checked with
 `crypto.subtle.verify`, so it cannot be forged and stops working after seven
 days. Write actions take their acting user id from that token, never from the
@@ -287,8 +315,10 @@ posts and its friendship edges in one transaction, and refuses to touch the
 A ban is permanent by handle as well as by account: `ban_user` records the
 lowercased username in `banned_usernames` before the row disappears, so
 `login_or_register` and `github_login` both refuse it with `This username has
-been permanently banned.` (`403`, code `banned`). An `[owner]` can lift a
-mistaken ban with `unban_username`.
+been permanently banned.` (`403`, code `banned`). `banned_by` records whether a
+`[mod]` or the `[owner]` issued it: a `[mod]` may lift only a mod-issued ban,
+while an owner-issued ban (and any legacy row with no provenance) can only be
+lifted by `[owner]`.
 
 Replies and private messages are first-class rows (`post_replies` and
 `direct_messages`). Every post in `get_state` carries its `replies` list and
