@@ -3094,6 +3094,7 @@ class RelayBackend(StateBackend):
         if httpx is None:  # pragma: no cover
             raise EnaidError("httpx is required for relay mode: pip install httpx")
         self.api_url = api_url.rstrip("/")
+        self._state_version: int | None = None
         self._client = httpx.AsyncClient(timeout=timeout)
 
     async def close(self) -> None:
@@ -3135,7 +3136,25 @@ class RelayBackend(StateBackend):
         await self.refresh()
 
     async def refresh(self) -> None:
-        data = await self._call("get_state")
+        """Pull the shared snapshot, or skip it when the relay says untouched.
+
+        ``since_version`` lets the worker answer a routine poll with a stamp
+        instead of the whole feed; only the unread counter can differ per
+        operator in that case, and the worker sends that one live.
+        """
+        payload: dict[str, Any] = {}
+        if self._state_version is not None:
+            payload["since_version"] = self._state_version
+        data = await self._call("get_state", **payload)
+
+        version = data.get("version")
+        if isinstance(version, (int, str)) and str(version).isdigit():
+            self._state_version = int(version)
+
+        if data.get("unchanged"):
+            self._unread = max(0, int(data.get("unread_dm_count") or 0))
+            return
+
         messages: list[dict[str, Any]] = []
         for conversation in data.get("dm_conversations") or []:
             if not isinstance(conversation, dict):
@@ -3194,6 +3213,8 @@ class RelayBackend(StateBackend):
 
         self._token = token
         self._me_id = int(user["id"])
+        # a new session must never inherit another snapshot's stamp
+        self._state_version = None
         self._users[self._me_id] = _public_user(user)
         self._loaded = False
         await self.refresh()
@@ -3255,6 +3276,7 @@ class RelayBackend(StateBackend):
         await self._call("delete_account")
         self._token = None
         self._me_id = None
+        self._state_version = None
         self._users = {}
         self._posts = []
         self._links = {}

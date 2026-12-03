@@ -65,16 +65,21 @@ COMPACT_HEIGHT = 40
 COMPACT_WIDTH = 110
 
 # How often the feed and peer list re-check the backend for other machines.
-# Ten seconds keeps a handful of clients inside the Workers and Turso free
-# tiers; after two minutes with no keys at all the timer stretches to 30s, so
-# an idle terminal barely touches the backend.
-SYNC_SECONDS = 10
+# Eight seconds stays responsive, and the relay serves every terminal in a
+# colo from one five-second snapshot, so Turso sees a fraction of those polls.
+# After a minute with no keys the timer stretches to 30s, and after five
+# minutes to 60s, so an idle terminal barely touches the backend.
+SYNC_SECONDS = 8
 IDLE_SYNC_SECONDS = 30
-IDLE_AFTER_SECONDS = 120
+IDLE_AFTER_SECONDS = 60
+DEEP_IDLE_SYNC_SECONDS = 60
+DEEP_IDLE_AFTER_SECONDS = 300
 
 
 def sync_delay(idle_for: float) -> float:
     """The sync cadence for a client that has been idle this many seconds."""
+    if idle_for >= DEEP_IDLE_AFTER_SECONDS:
+        return float(DEEP_IDLE_SYNC_SECONDS)
     if idle_for >= IDLE_AFTER_SECONDS:
         return float(IDLE_SYNC_SECONDS)
     return float(SYNC_SECONDS)
@@ -566,7 +571,7 @@ class MainScreen(Screen):
             self._schedule_sync(SYNC_SECONDS)
 
     def _sync_delay(self) -> float:
-        """10s while in use, backing off to 30s after two keyless minutes."""
+        """8s while in use, 30s after a keyless minute, 60s after five."""
         return sync_delay(time.monotonic() - self._last_activity)
 
     def _schedule_sync(self, delay: float | None = None) -> None:
@@ -706,6 +711,7 @@ class MainScreen(Screen):
         self.app.push_screen(NewPostModal(), self._after_new_post)
 
     def _after_new_post(self, result: dict[str, Any] | None) -> None:
+        self._note_activity()
         if not result:
             return
         self.run_worker(self._publish_post(result), group="posts")
@@ -737,6 +743,7 @@ class MainScreen(Screen):
             )
 
     def _after_edit_profile(self, result: dict[str, Any] | None) -> None:
+        self._note_activity()
         if not result:
             return
         self.run_worker(self._save_profile(result), group="profile")
@@ -895,6 +902,7 @@ class MainScreen(Screen):
         )
 
     def _after_delete(self, confirmed: bool | None, post_id: int) -> None:
+        self._note_activity()
         if not confirmed:
             self.flash("delete cancelled")
             return
@@ -1064,8 +1072,8 @@ class MainScreen(Screen):
         )
 
     def _after_replies(self, changed: bool | None) -> None:
+        self._note_activity()
         if changed:
-            self._note_activity()
             self.run_worker(self._reload_posts("replies updated"), group="replies")
         else:
             self._set_keybar()
@@ -1091,6 +1099,7 @@ class MainScreen(Screen):
         )
 
     def _after_mod(self, changed: bool | None) -> None:
+        self._note_activity()
         if changed:
             self.run_worker(
                 self._reload_all(flash="moderation updated"), group="mod"

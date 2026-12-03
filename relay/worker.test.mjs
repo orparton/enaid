@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 
@@ -25,6 +25,7 @@ import worker, {
   parseExtraBadges,
   passcodeNeedsRehash,
   pinPost,
+  resetStateCache,
   sendDm,
   setMod,
   toggleFriend,
@@ -33,6 +34,10 @@ import worker, {
   verifyPasscode,
   yankPost,
 } from "./worker.js";
+
+// every case starts with a cold shared feed, so one test can never be served
+// another test's cached snapshot
+beforeEach(resetStateCache);
 
 // The relay fetches its curated word lists at runtime. Tests never touch the
 // network: this stub fails fast and the loader fails open. The list tests
@@ -2431,6 +2436,134 @@ test("a demoted [mod] loses its powers on the very next request", async () => {
     assert.equal(response.status, 403);
     assert.equal(data.error, "only an [owner] or [mod] can pin a post");
     assert.equal(stub.writes.length, writesWhileMod, "nothing was written");
+  } finally {
+    stub.restore();
+  }
+});
+
+// ------------------------------------------------------- cached shared feed
+
+function sharedStateStub({ unread = 0, version = 1 } = {}) {
+  const meta = { version };
+  return tursoStub((sql) => {
+    if (sql.startsWith("SELECT version FROM state_meta")) {
+      return { cols: ["version"], rows: [[intCell(meta.version)]] };
+    }
+    if (sql.startsWith("INSERT INTO state_meta")) {
+      meta.version += 1;
+      return { write: true };
+    }
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meRow({ id: 2, username: "alice" });
+    }
+    if (sql.includes("FROM users ORDER BY")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 2, username: "alice" })],
+      };
+    }
+    if (sql.includes("FROM posts ORDER BY")) {
+      return {
+        cols: ["id", "user_id", "caption", "language", "yanks", "is_pinned", "created_at"],
+        rows: [],
+      };
+    }
+    if (sql.includes("COUNT(*) AS total FROM direct_messages")) {
+      return { cols: ["total"], rows: [[intCell(unread)]] };
+    }
+    if (sql.startsWith("INSERT INTO posts")) return { write: true };
+    return { cols: [], rows: [] };
+  });
+}
+
+const postsReads = (stub) =>
+  stub.reads.filter((entry) => entry.sql.includes("FROM posts ORDER BY")).length;
+
+test("simultaneous cold clients share one feed read", async () => {
+  const stub = sharedStateStub();
+  try {
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        getState(LINK_ENV, { token: sessionToken(2) }),
+      ),
+    );
+    const bodies = await Promise.all(responses.map((response) => response.json()));
+    assert.ok(bodies.every((body) => body.ok && body.unchanged === undefined));
+    assert.equal(postsReads(stub), 1, "eight clients, one Turso feed read");
+    const versions = new Set(bodies.map((body) => body.version));
+    assert.equal(versions.size, 1);
+    assert.equal(responses[0].headers.get("etag"), responses[7].headers.get("etag"));
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a write drops the cached feed before the next poll", async () => {
+  const stub = sharedStateStub();
+  try {
+    const before = await (await getState(LINK_ENV, { token: sessionToken(2) })).json();
+    assert.equal(postsReads(stub), 1);
+
+    const posted = await createPost(LINK_ENV, {
+      token: sessionToken(2),
+      caption: "hello",
+      code_snippet: "print(1)",
+      language: "python",
+    });
+    assert.equal(posted.status, 200);
+
+    const after = await (await getState(LINK_ENV, { token: sessionToken(2) })).json();
+    assert.equal(postsReads(stub), 2, "the writer's own post is visible at once");
+    assert.ok(after.version > before.version);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("since_version gets a stamp and only the live unread count", async () => {
+  const stub = sharedStateStub({ unread: 3 });
+  try {
+    const first = await (await getState(LINK_ENV, { token: sessionToken(2) })).json();
+    const seen = stub.reads.length;
+
+    const response = await getState(LINK_ENV, {
+      token: sessionToken(2),
+      since_version: first.version,
+    });
+    const data = await response.json();
+
+    assert.equal(data.unchanged, true);
+    assert.equal(data.version, first.version);
+    assert.equal(data.unread_dm_count, 3);
+    assert.equal(data.posts, undefined);
+    assert.equal(data.dm_conversations, undefined);
+
+    const fresh = stub.reads.slice(seen);
+    assert.equal(fresh.length, 2, "just the session row and the unread count");
+    assert.ok(fresh.every((entry) => !entry.sql.includes("FROM posts ORDER BY")));
+    assert.match(response.headers.get("etag"), /^"\d+"$/);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an If-None-Match ETag short-circuits an anonymous poll", async () => {
+  const stub = sharedStateStub();
+  try {
+    const first = await getState(LINK_ENV, {});
+    const tag = first.headers.get("etag");
+    assert.match(tag, /^"\d+"$/);
+
+    const request = new Request("https://relay.test/", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "203.0.113.7", "if-none-match": tag },
+    });
+    const second = await getState(LINK_ENV, {}, request);
+    const data = await second.json();
+
+    assert.equal(data.unchanged, true);
+    assert.equal(data.posts, undefined);
+    assert.equal(postsReads(stub), 1, "the cached feed answered without Turso");
   } finally {
     stub.restore();
   }

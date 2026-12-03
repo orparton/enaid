@@ -138,8 +138,11 @@ to point at your own relay.
 | `q` | quit `enaid` |
 
 Posts, profiles and friend requests from other machines appear on their own:
-the client re-syncs every 10 seconds while you are using it, and backs off to
-every 30 seconds after two idle minutes (any keypress resumes the fast rate).
+the client re-syncs every 8 seconds while you are using it, backs off to every
+30 seconds after a minute idle, and to every 60 seconds after five (any
+keypress or modal submit resumes the fast rate). The relay answers an
+unchanged poll with a version stamp instead of the whole feed, and serves all
+terminals in a colo from one cached snapshot.
 
 ## Badges
 
@@ -338,7 +341,7 @@ existing database automatically.
 ## Layout
 
 ```
-main.py        Textual app: login (passcode or github), feed, filters, 10s/30s sync
+main.py        Textual app: login (passcode or github), feed, filters, 8s/30s/60s sync
 widgets.py     profile / users / feed cards, filter tabs, editor modals
 db.py          relay / turso / sqlite backends + github device flow
 schema.sql     users, posts, post_yanks, friendships -- SQLite and Turso

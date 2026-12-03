@@ -352,6 +352,12 @@ const SCHEMA = [
      ON direct_messages (recipient_id, is_read)`,
   `CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
      ON direct_messages (sender_id, id)`,
+  // one row, bumped inside every write: the feed cache's cross-colo clock
+  `CREATE TABLE IF NOT EXISTS state_meta (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     version INTEGER NOT NULL DEFAULT 0
+   )`,
+  `INSERT OR IGNORE INTO state_meta (id, version) VALUES (1, 0)`,
 ];
 
 // Columns added after the first release. Each runs once per isolate and fails
@@ -884,9 +890,22 @@ async function runBatch(env, statements) {
 
 /** One transaction: BEGIN, the statements, COMMIT. */
 async function runWrite(env, statements) {
-  const batch = [{ sql: "BEGIN" }, ...statements, { sql: "COMMIT" }];
+  const batch = [
+    { sql: "BEGIN" },
+    ...statements,
+    // other isolates and colos compare this stamp before reusing their copy
+    {
+      sql: `INSERT INTO state_meta (id, version) VALUES (1, 1)
+            ON CONFLICT(id) DO UPDATE SET version = version + 1`,
+    },
+    { sql: "COMMIT" },
+  ];
   const results = await runBatch(env, batch);
-  return results.slice(1, -1);
+  // every mutation is a new shared generation: the cached feed is gone before
+  // the writer's own response leaves, so the next poll sees their post
+  invalidateStateCache();
+  // drop BEGIN, the stamp and COMMIT; callers still see only their statements
+  return results.slice(1, 1 + statements.length);
 }
 
 // ------------------------------------------------------------------- schema
@@ -1525,16 +1544,79 @@ function dmConversations(messages, meId, users) {
   );
 }
 
-async function getState(env, body = {}, request = null) {
-  // throttled before any Turso statement: a refresh flood must never drain the
-  // daily Worker quota or the database's row reads
-  if (request) {
-    const limited = rateLimit(`state:${clientIp(request)}`, STATE_LIMIT);
-    if (!limited.ok) return tooMany(limited, "refreshes");
+// --------------------------------------------------------- shared feed cache
+//
+// Fifty terminals opening at once used to mean fifty identical Turso reads.
+// The shared feed is the same for everyone, so the first request in an isolate
+// fills this snapshot and the rest reuse it for five seconds. Every write
+// clears it (see runWrite), so nobody ever sees a feed older than their own
+// last action.
+const STATE_CACHE_MS = 5000;
+const stateCache = { payload: null, builtAt: 0, pending: null, epoch: 0 };
+
+function invalidateStateCache() {
+  // a local write is visible at once; the shared stamp tells the other
+  // isolates and colos on their next look
+  stateCache.epoch += 1;
+  stateCache.payload = null;
+  stateCache.builtAt = 0;
+  stateCache.pending = null;
+}
+
+/** Tests start from a cold isolate so one case cannot serve another's feed. */
+function resetStateCache() {
+  invalidateStateCache();
+}
+
+/** A client's last version, from the body or its ETag; null means "all". */
+function stateSince(body, request) {
+  const raw = body && (body.since_version ?? body.version);
+  if (raw !== undefined && raw !== null && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
   }
+  const tag = request?.headers?.get("if-none-match");
+  if (tag) {
+    const match = /(\d{1,18})/.exec(tag);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+async function loadSharedState(env) {
+  const now = Date.now();
+  if (stateCache.payload && now - stateCache.builtAt < STATE_CACHE_MS) {
+    return stateCache.payload;
+  }
+  if (stateCache.payload) {
+    // the copy expired: one row decides whether anyone anywhere wrote. If the
+    // stamp still matches, the same copy is good for another five seconds
+    const [meta] = await runBatch(env, [
+      { sql: "SELECT version FROM state_meta WHERE id = 1" },
+    ]);
+    if (badgeCount(meta.rows[0]?.version) === stateCache.payload.version) {
+      stateCache.builtAt = Date.now();
+      return stateCache.payload;
+    }
+  }
+  // a cold burst waits for one read instead of racing fifty identical ones
+  if (!stateCache.pending) {
+    stateCache.pending = readSharedState(env).finally(() => {
+      stateCache.pending = null;
+    });
+  }
+  return stateCache.pending;
+}
+
+async function readSharedState(env) {
+  // the shared stamp is read first: a write landing mid-batch can then only
+  // make the returned version older than the data, never newer
+  const epoch = stateCache.epoch;
+
   // every read is bounded: get_state is unauthenticated, so an unbounded
   // snapshot would be both a scraping target and a cheap way to flood Turso
   const [
+    meta,
     users,
     posts,
     friendships,
@@ -1545,6 +1627,7 @@ async function getState(env, body = {}, request = null) {
     early,
     replies,
   ] = await runBatch(env, [
+    { sql: "SELECT version FROM state_meta WHERE id = 1" },
     {
       sql: `SELECT * FROM users ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
     },
@@ -1584,8 +1667,8 @@ async function getState(env, body = {}, request = null) {
     repliesByPost.get(key).push(reply);
   }
 
-  const state = {
-    ok: true,
+  const payload = {
+    version: badgeCount(meta.rows[0]?.version),
     users: users.rows.map((row) => {
       const badgeStats = stats.get(badgeCount(row.id)) || emptyStats();
       return {
@@ -1601,9 +1684,65 @@ async function getState(env, body = {}, request = null) {
     friendships: friendships.rows,
   };
 
+  // a write that landed while these reads were in flight is not cached
+  if (stateCache.epoch === epoch) {
+    stateCache.payload = payload;
+    stateCache.builtAt = Date.now();
+  }
+  return payload;
+}
+
+async function getState(env, body = {}, request = null) {
+  // throttled before any Turso statement: a refresh flood must never drain the
+  // daily Worker quota or the database's row reads
+  if (request) {
+    const limited = rateLimit(`state:${clientIp(request)}`, STATE_LIMIT);
+    if (!limited.ok) return tooMany(limited, "refreshes");
+  }
+  const shared = await loadSharedState(env);
+  const me = body?.token ? await currentUser(env, body.token) : null;
+  const etag = { ETag: `"${shared.version}"` };
+  const since = stateSince(body, request);
+
+  // nothing shared has moved since this client's snapshot: answer with a stamp
+  // and the one live number it cannot derive, never the whole feed
+  if (since !== null && since === shared.version) {
+    if (!me) {
+      return json(
+        { ok: true, unchanged: true, version: shared.version },
+        200,
+        etag,
+      );
+    }
+    const [unread] = await runBatch(env, [
+      {
+        sql: `SELECT COUNT(*) AS total FROM direct_messages
+               WHERE recipient_id = ? AND is_read = 0`,
+        args: [me.id],
+      },
+    ]);
+    return json(
+      {
+        ok: true,
+        unchanged: true,
+        version: shared.version,
+        unread_dm_count: badgeCount(unread.rows[0]?.total),
+      },
+      200,
+      etag,
+    );
+  }
+
+  const state = {
+    ok: true,
+    version: shared.version,
+    users: shared.users,
+    posts: shared.posts,
+    friendships: shared.friendships,
+  };
+
   // the inbox and the owner's ban list need a signed-in identity; the public
   // feed above stays unauthenticated
-  const me = body?.token ? await currentUser(env, body.token) : null;
   if (me) {
     const [dms] = await runBatch(env, [
       {
@@ -1614,7 +1753,7 @@ async function getState(env, body = {}, request = null) {
         args: [me.id, me.id],
       },
     ]);
-    const conversations = dmConversations(dms.rows, me.id, users.rows);
+    const conversations = dmConversations(dms.rows, me.id, shared.users);
     state.dm_conversations = conversations;
     state.unread_dm_count = conversations.reduce(
       (sum, thread) => sum + thread.unread,
@@ -1630,7 +1769,7 @@ async function getState(env, body = {}, request = null) {
     }
   }
 
-  return json(state);
+  return json(state, 200, etag);
 }
 
 async function createPost(env, body) {
@@ -2406,6 +2545,7 @@ export {
   normalizeForFilter,
   parseExtraBadges,
   pinPost,
+  resetStateCache,
   sendDm,
   setMod,
   toggleFriend,
