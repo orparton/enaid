@@ -121,11 +121,13 @@ to point at your own relay.
 | key | action |
 | --- | --- |
 | `j` / `k` or `↑` / `↓` | scroll posts in `[ FEED ]`, or browse users when `[ USERS ]` is focused |
-| `tab` or `1`–`6` | cycle feed filters: `all`, `program`, `ascii`, `random`, `friends`, `top` |
+| `tab` or `1`–`7` | cycle feed filters: `all`, `program`, `ascii`, `random`, `friends`, `top`, `saved` |
 | `/` | live-search posts by keyword, `[language]` or `@handle` (`esc` clears) |
 | `n` | create a new post (`program`, `ascii`, or `random`) |
 | `r` | view and post replies/comments on the selected post |
 | `y` | yank the selected post's code or text to the clipboard (counts once per account) |
+| `s` | export the selected post to `~/enaid_exports/<author>_post_<id>.<ext>` |
+| `*` | add or remove the selected post in your private `[saved]` list |
 | `e` | edit your profile: ASCII/ANSI portrait, status, bio, hex colour, link/lock GitHub, delete account |
 | `u` | toggle focus to `[ USERS ]` (`enter` inspects a profile, `f` sends/accepts a friend request) |
 | `i` | open `[ INBOX // DMs ]` to read and send private direct messages |
@@ -179,7 +181,7 @@ modal's progress is current even when another machine did the yanking.
 
 The strip above `[ FEED ]` is the filter bar, and the active one is also named
 in the border (`[ FEED ]  // top`). Click a tab, press `tab` to cycle, or press
-`1`–`6`:
+`1`–`7`:
 
 | filter | what it shows |
 | --- | --- |
@@ -189,6 +191,12 @@ in the border (`[ FEED ]  // top`). Click a tab, press `tab` to cycle, or press
 | `random` | only `[random]` plain-text posts |
 | `friends` | accepted friends' posts, plus your own |
 | `top` | everything ordered by `[yanks: N]`, then newest |
+| `saved` | only posts you bookmarked with `*` |
+
+Bookmarks are private: `post_bookmarks` is keyed by `(user_id, post_id)`, the
+relay only ever returns the caller's own `bookmarked_post_ids`, and `*` toggles
+one row on and off. A saved post keeps a quiet gold `[saved]` marker in its
+header, and the list follows you between terminals.
 
 The filter is a view, not a query: it is applied to each snapshot the client
 already has, so switching tabs costs no round trip and the live sync
@@ -289,6 +297,7 @@ Only needed if you forked the project; the public relay already exists.
 | `update_profile` | `bio?`, `ascii_avatar?`, `accent_color?`, `status?`, `github_only?` | token |
 | `toggle_friend` | `target_id` | token |
 | `yank_post` | `post_id` | token — returns the post's `yanks` total |
+| `toggle_bookmark` | `post_id` | token — returns `bookmarked` and the caller's private `bookmarked_post_ids` |
 | `pin_post` | `post_id` | token — `[owner]`; pins or unpins, only one post at a time |
 | `delete_post` | `post_id` | token — author, or `[owner]` |
 | `ban_user` | `user_id` | token — `[owner]`, never itself; records a permanent handle ban |
@@ -362,6 +371,15 @@ Yanks are counted server-side in `post_yanks`, one row per operator and post:
 `y` always copies the snippet, but a post's `[yanks: N]` badge only ever gains
 one from each account, and the number survives reloads.
 
+`s` exports the selected post to `~/enaid_exports/` (created on first use) as
+`<author>_post_<id>.<ext>`. `program` posts follow their language (`python` →
+`.py`, `javascript` → `.js`, `typescript` → `.ts`, `rust` → `.rs`, `go` → `.go`,
+`c`/`cpp` → `.c`/`.cpp`, `bash`/`sh` → `.sh`, `html`/`.css`, else `.txt`).
+`ascii` art becomes `.js` when the body is a `window.frames` animation, `.ans`
+when it carries ANSI colour, and `.txt` otherwise; `random` posts are `.txt`.
+Program and random text are stripped of terminal escapes, while ASCII art keeps
+only its SGR colour — the same sanitizing the feed applies.
+
 `github_login` never trusts the body: the token is checked against
 `api.github.com/user` first, the verified login is sanitized to
 `^[a-z0-9_-]{3,16}$`, and only then is a row linked or created. `github_id` is
@@ -374,7 +392,7 @@ existing database automatically.
 main.py        Textual app: login (passcode or github), feed, filters, 8s/30s/60s sync
 widgets.py     profile / users / feed cards, filter tabs, editor modals
 db.py          relay / turso / sqlite backends + github device flow
-schema.sql     users, posts, post_yanks, friendships -- SQLite and Turso
+schema.sql     users, posts, post_yanks, post_bookmarks, friendships
 relay/         Cloudflare Worker + wrangler config
 ```
 

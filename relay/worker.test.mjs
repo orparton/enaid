@@ -31,6 +31,7 @@ import worker, {
   resetStateCache,
   sendDm,
   setMod,
+  toggleBookmark,
   toggleFriend,
   unbanUsername,
   unsafeProgramCode,
@@ -760,6 +761,142 @@ test("pin_post reports a post that is already gone", async () => {
       post_id: 999,
     });
     assert.equal(response.status, 404);
+  } finally {
+    stub.restore();
+  }
+});
+
+/** A tiny bookmark world: one post, one saved row, keyed by user id. */
+function stubBookmarks({ postExists = true, bookmarked = false } = {}) {
+  let present = bookmarked;
+  const stub = tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: Number(args[0]) })],
+      };
+    }
+    if (sql === "SELECT id FROM posts WHERE id = ?") {
+      return postExists
+        ? { cols: ["id"], rows: [[intCell(Number(args[0]))]] }
+        : { cols: ["id"], rows: [] };
+    }
+    if (sql.startsWith("DELETE FROM post_bookmarks")) {
+      const hit = present;
+      present = false;
+      return { write: true, affected: hit ? 1 : 0 };
+    }
+    if (sql.startsWith("INSERT INTO post_bookmarks")) {
+      present = true;
+      return { write: true };
+    }
+    if (sql.startsWith("SELECT post_id FROM post_bookmarks")) {
+      return {
+        cols: ["post_id"],
+        rows: present ? [[intCell(5)]] : [],
+      };
+    }
+    return null;
+  });
+  return { stub, isBookmarked: () => present };
+}
+
+test("toggle_bookmark adds and then removes a private bookmark", async () => {
+  const { stub, isBookmarked } = stubBookmarks();
+  try {
+    const first = await toggleBookmark(LINK_ENV, {
+      token: sessionToken(7),
+      post_id: 5,
+    });
+    const firstData = await first.json();
+    assert.equal(first.status, 200);
+    assert.equal(firstData.ok, true);
+    assert.equal(firstData.bookmarked, true);
+    assert.deepEqual(firstData.bookmarked_post_ids, [5]);
+    assert.equal(isBookmarked(), true);
+
+    const second = await toggleBookmark(LINK_ENV, {
+      token: sessionToken(7),
+      post_id: 5,
+    });
+    const secondData = await second.json();
+    assert.equal(secondData.bookmarked, false);
+    assert.deepEqual(secondData.bookmarked_post_ids, []);
+    assert.equal(isBookmarked(), false);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("toggle_bookmark refuses a forged session before touching turso", async () => {
+  const previous = globalThis.fetch;
+  let touched = false;
+  globalThis.fetch = async () => {
+    touched = true;
+    throw new Error("should not reach the network");
+  };
+  try {
+    const response = await toggleBookmark(LINK_ENV, { post_id: 5 });
+    const data = await response.json();
+    assert.equal(response.status, 401);
+    assert.equal(data.code, "auth");
+    assert.equal(touched, false);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
+test("toggle_bookmark reports a post that is already gone", async () => {
+  const { stub } = stubBookmarks({ postExists: false });
+  try {
+    const response = await toggleBookmark(LINK_ENV, {
+      token: sessionToken(7),
+      post_id: 999,
+    });
+    assert.equal(response.status, 404);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_state returns only the caller's bookmarked_post_ids", async () => {
+  const marks = new Map([[7, [5]], [8, []]]);
+  const stub = tursoStub((sql, args) => {
+    if (sql.includes("FROM users ORDER BY")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({ id: 7, username: "alice" }),
+          userRowCells({ id: 8, username: "bob" }),
+        ],
+      };
+    }
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: Number(args[0]) })],
+      };
+    }
+    if (sql.startsWith("SELECT post_id FROM post_bookmarks")) {
+      return {
+        cols: ["post_id"],
+        rows: (marks.get(Number(args[0])) || []).map((id) => [intCell(id)]),
+      };
+    }
+    return null;
+  });
+  try {
+    const alice = await getState(LINK_ENV, { token: sessionToken(7) });
+    const aliceData = await alice.json();
+    assert.deepEqual(aliceData.me.bookmarked_post_ids, [5]);
+    // the public users array never carries anybody's private list
+    assert.ok(
+      aliceData.users.every((user) => user.bookmarked_post_ids === undefined),
+    );
+
+    const bob = await getState(LINK_ENV, { token: sessionToken(8) });
+    const bobData = await bob.json();
+    assert.deepEqual(bobData.me.bookmarked_post_ids, []);
   } finally {
     stub.restore();
   }
@@ -2673,9 +2810,13 @@ test("since_version gets a stamp and only the live unread count", async () => {
     assert.equal(data.dm_conversations, undefined);
 
     const fresh = stub.reads.slice(seen);
-    // the session row, the heartbeat, and the two live unread counters --
-    // never the shared feed
-    assert.equal(fresh.length, 4, "session, heartbeat, unread and alert counts");
+    // the session row, the heartbeat, the two live unread counters and the
+    // caller's private bookmarks -- never the shared feed
+    assert.equal(
+      fresh.length,
+      5,
+      "session, heartbeat, unread, alert and bookmark reads",
+    );
     assert.ok(fresh.every((entry) => !entry.sql.includes("FROM posts ORDER BY")));
     assert.ok(
       fresh.some((entry) => entry.sql.startsWith("UPDATE users SET last_seen_at")),
