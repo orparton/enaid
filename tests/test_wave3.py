@@ -23,7 +23,7 @@ from db import SQLiteBackend  # noqa: E402
 
 
 class PresenceTests(unittest.TestCase):
-    """The 45s / 5m thresholds behind [ONLINE] / [IDLE] / [OFFLINE]."""
+    """The 45s / 5m thresholds behind the online / idle / offline glyphs."""
 
     NOW = 1_700_000_000
 
@@ -50,20 +50,34 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(db.presence_label("idle"), "IDLE")
         self.assertEqual(db.presence_label("offline"), "OFFLINE")
 
-    def test_presence_text_colours_the_dot_by_state(self):
+    def test_presence_text_is_a_coloured_dot_with_no_word(self):
         now = time.time()
         online = widgets.presence_text({"last_seen_at": int(now - 3)}, now)
-        self.assertIn("\u25cf", online.plain)
-        self.assertIn("[ONLINE]", online.plain)
-        self.assertIn(widgets.PRESENCE_GREEN, str(online.spans[0].style))
+        self.assertEqual(online.plain.strip(), "\u25cf")
+        self.assertIn(widgets.PRESENCE_GREEN, str(online.style))
 
         idle = widgets.presence_text({"last_seen_at": int(now - 120)}, now)
-        self.assertIn("\u25d0", idle.plain)
-        self.assertIn("[IDLE]", idle.plain)
+        self.assertEqual(idle.plain.strip(), "\u25d0")
 
         offline = widgets.presence_text({"last_seen_at": 0}, now)
-        self.assertIn("\u25cb", offline.plain)
-        self.assertIn("[OFFLINE]", offline.plain)
+        self.assertEqual(offline.plain.strip(), "\u25cb")
+
+    def test_profile_and_peer_rows_print_no_bracketed_state_word(self):
+        now = time.time()
+        user = {
+            "id": 7,
+            "username": "alice",
+            "status": "building a bucket",
+            "tag": "[+]",
+            "badges": ["coder"],
+            "accent_color": "#7bd88f",
+            "last_seen_at": int(now - 3),
+            "activity": "posting",
+        }
+        row = widgets.peer_line(user).plain
+        self.assertIn("\u25cf", row)
+        for word in ("[ONLINE]", "[IDLE]", "[OFFLINE]"):
+            self.assertNotIn(word, row)
 
     def test_peer_row_shows_presence_activity_and_custom_status(self):
         now = time.time()

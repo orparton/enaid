@@ -34,7 +34,6 @@ from db import (
     github_device_wait,
     is_owner,
     presence_glyph,
-    presence_label,
     presence_state,
 )
 
@@ -142,15 +141,12 @@ def presence_state_of(
 def presence_text(
     user: dict[str, Any] | None, now: float | None = None
 ) -> Text:
-    """`● [ONLINE]` / `◐ [IDLE]` / `○ [OFFLINE]`, coloured by state."""
+    """The presence dot alone: `●` live, `◐` idle, `○` offline.
+
+    The glyph carries the state, so no bracketed word is printed beside it.
+    """
     state = presence_state_of(user, now)
-    out = Text()
-    out.append(presence_glyph(state), style=presence_color(state))
-    out.append(
-        f" [{presence_label(state)}]",
-        style=TEXT if state == "online" else MUTED,
-    )
-    return out
+    return Text(presence_glyph(state), style=presence_color(state))
 
 
 def activity_label(
@@ -1141,12 +1137,7 @@ class ProfilePanel(VerticalScroll):
         meta = Text()
         meta.append(f"@{handle}", style=f"bold {accent}")
         meta.append("\n")
-        state = presence_state_of(user)
-        meta.append(presence_glyph(state), style=presence_color(state))
-        meta.append(
-            f" [{presence_label(state)}]",
-            style=TEXT if state == "online" else MUTED,
-        )
+        meta.append_text(presence_text(user))
         activity = activity_label(user)
         if activity:
             meta.append(" ")
@@ -1303,7 +1294,7 @@ class PeersPanel(VerticalScroll):
 
     def on_mount(self) -> None:
         title = Text("[ USERS ]")
-        title.append("  \u25cf online  \u25d0 idle  \u25cb away", style=MUTED)
+        title.append("  \u25cf online  \u25d0 idle  \u25cb offline", style=MUTED)
         self.border_title = title
 
     def current_peer(self) -> dict[str, Any] | None:
