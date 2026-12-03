@@ -25,6 +25,7 @@ import hmac
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
@@ -43,6 +44,17 @@ HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,16}$")
 HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -"
 ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 STATUSES = ("online", "away", "offline")
+# Live presence is derived from the heartbeat above, never stored as a flag: a
+# row is online for 45s after last_seen_at, idle until five minutes, offline
+# after that. The client refreshes last_seen_at at most once per 30s, so a
+# five-second poll still costs one write every half minute.
+PRESENCE_ONLINE_SECONDS = 45
+PRESENCE_IDLE_SECONDS = 300
+HEARTBEAT_SECONDS = 30
+# Newest alerts kept per operator; the oldest rows are pruned on every insert.
+ALERT_LIMIT = 50
+ALERT_KINDS = ("reply", "yank", "mention", "friend")
+SNIPPET_MAX = 80
 PASSCODE_MIN = 6
 PASSCODE_MAX = 128
 # 30,000 rounds keeps PBKDF2 inside the Workers free-tier CPU budget; workerd
@@ -137,6 +149,8 @@ _LEET_TABLE = str.maketrans(
     }
 )
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
+# `@handle` as an operator writes it: never mid-word, never part of an email.
+_MENTION_RE = re.compile(r"(?<![\w@-])@([a-z0-9_-]{3,16})", re.IGNORECASE)
 
 # Terminal escapes and control characters never belong in a reply or a DM.
 # Mirrors ascii_anim.sanitize_text: SGR colour is not wanted here either, so
@@ -849,6 +863,58 @@ def _normalized_handle(username: Any) -> str:
     return str(username or "").strip().lstrip("@").lower()
 
 
+# ----------------------------------------------------------------- presence
+
+
+def presence_state(last_seen_at: Any, now: float | None = None) -> str:
+    """online / idle / offline, from the age of one heartbeat.
+
+    ``last_seen_at`` is a unix second; a row that never beat (0) is offline.
+    """
+    moment = time.time() if now is None else float(now)
+    try:
+        seen = int(last_seen_at or 0)
+    except (TypeError, ValueError):
+        seen = 0
+    if seen <= 0:
+        return "offline"
+    age = moment - seen
+    if age < PRESENCE_ONLINE_SECONDS:
+        return "online"
+    if age < PRESENCE_IDLE_SECONDS:
+        return "idle"
+    return "offline"
+
+
+def presence_label(state: str) -> str:
+    """The bracket tag shown next to a handle."""
+    return {"online": "ONLINE", "idle": "IDLE"}.get(str(state), "OFFLINE")
+
+
+def presence_glyph(state: str) -> str:
+    """Green dot, half-lit dot, hollow dot."""
+    return {"online": "\u25cf", "idle": "\u25d0"}.get(str(state), "\u25cb")
+
+
+def mention_handles(*values: Any) -> list[str]:
+    """Every ``@handle`` named in the given text, lowercased and unique."""
+    found: list[str] = []
+    for value in values:
+        for match in _MENTION_RE.finditer(str(value or "")):
+            handle = match.group(1).lower()
+            if handle not in found:
+                found.append(handle)
+    return found
+
+
+def alert_snippet(value: Any) -> str:
+    """One-line preview of the post or reply an alert points at."""
+    text = " ".join(sanitize_body(value).split())
+    if len(text) <= SNIPPET_MAX:
+        return text
+    return text[: SNIPPET_MAX - 1].rstrip() + "\u2026"
+
+
 def _github_token(access_token: Any) -> str:
     token = access_token.strip() if isinstance(access_token, str) else ""
     if not token or len(token) > GITHUB_TOKEN_MAX:
@@ -1108,6 +1174,14 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
             )
+        if columns and "last_seen_at" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if columns and "activity" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN activity TEXT NOT NULL DEFAULT ''"
+            )
         # upgrade feeds written before posts carried a yank count
         post_columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
@@ -1149,16 +1223,23 @@ class SQLiteBackend:
 
     def _seed(self) -> None:
         ids: dict[str, int] = {}
+        # seeded rows carry a heartbeat too, so a fresh offline database shows
+        # all three presence states: online now, idle 90s ago, and never seen
+        seen_now = int(time.time())
         for user in SEED_USERS:
+            status = str(user["status"])
+            last_seen = 0 if status == "offline" else seen_now - (90 if status == "away" else 0)
             cursor = self.conn.execute(
-                """INSERT INTO users (username, bio, ascii_avatar, accent_color, status)
-                   VALUES (?, ?, ?, ?, ?)""",
+                """INSERT INTO users
+                     (username, bio, ascii_avatar, accent_color, status, last_seen_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
                 (
                     user["username"],
                     user["bio"],
                     user["ascii_avatar"],
                     user["accent_color"],
-                    user["status"],
+                    status,
+                    last_seen,
                 ),
             )
             ids[user["username"]] = int(cursor.lastrowid)
@@ -1633,6 +1714,119 @@ class SQLiteBackend:
             )
             self.conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
 
+    # ------------------------------------------------------- presence / alerts
+
+    async def touch_presence(self, user_id: int, activity: str = "") -> bool:
+        """Record one heartbeat, at most once per HEARTBEAT_SECONDS.
+
+        The write is skipped inside the window unless the activity label
+        changed, so a five-second poll never floods the database.
+        """
+        now = int(time.time())
+        label = str(activity or "")[:24]
+        row = self.conn.execute(
+            "SELECT last_seen_at, activity FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if row is None:
+            return False
+        if (
+            now - int(row["last_seen_at"] or 0) < HEARTBEAT_SECONDS
+            and label == str(row["activity"] or "")
+        ):
+            return False
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET last_seen_at = ?, activity = ? WHERE id = ?",
+                (now, label, int(user_id)),
+            )
+        return True
+
+    def _notify(
+        self,
+        user_id: int,
+        actor_id: int,
+        kind: str,
+        post_id: int | None = None,
+        snippet: str = "",
+    ) -> bool:
+        """Record one alert, ignoring self-actions and unknown recipients."""
+        target = int(user_id or 0)
+        actor = int(actor_id or 0)
+        if not target or target == actor or kind not in ALERT_KINDS:
+            return False
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO notifications
+                     (user_id, actor_id, kind, post_id, snippet, is_read, created_at)
+                   VALUES (?, ?, ?, ?, ?, 0, ?)""",
+                (
+                    target,
+                    actor,
+                    kind,
+                    None if post_id is None else int(post_id),
+                    alert_snippet(snippet),
+                    _fmt(datetime.now()),
+                ),
+            )
+            self.conn.execute(
+                """DELETE FROM notifications
+                   WHERE user_id = ?
+                     AND id NOT IN (SELECT id FROM notifications
+                                     WHERE user_id = ?
+                                     ORDER BY id DESC LIMIT ?)""",
+                (target, target, ALERT_LIMIT),
+            )
+        return True
+
+    def _notify_mentions(
+        self, actor_id: int, post_id: int | None, *bodies: Any
+    ) -> int:
+        """Alert every registered operator named with ``@handle``."""
+        handles = mention_handles(*bodies)
+        if not handles:
+            return 0
+        marks = ",".join("?" for _ in handles)
+        rows = self.conn.execute(
+            f"SELECT id FROM users WHERE username COLLATE NOCASE IN ({marks})",
+            handles,
+        ).fetchall()
+        snippet = alert_snippet(bodies[0] if bodies else "")
+        sent = 0
+        for row in rows:
+            if self._notify(int(row["id"]), int(actor_id), "mention", post_id, snippet):
+                sent += 1
+        return sent
+
+    async def list_alerts(
+        self, user_id: int, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """The caller's newest alerts, with the actor's handle and accent."""
+        rows = self.conn.execute(
+            """SELECT n.*, COALESCE(u.username, '') AS actor_username,
+                      COALESCE(u.accent_color, ?) AS actor_accent
+               FROM notifications n LEFT JOIN users u ON u.id = n.actor_id
+               WHERE n.user_id = ?
+               ORDER BY n.id DESC LIMIT ?""",
+            (DEFAULT_ACCENT, int(user_id), max(1, min(int(limit), ALERT_LIMIT))),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    async def unread_alert_count(self, user_id: int) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0",
+            (int(user_id),),
+        ).fetchone()
+        return int(row[0] if row else 0)
+
+    async def mark_alerts_read(self, user_id: int) -> int:
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE notifications SET is_read = 1"
+                " WHERE user_id = ? AND is_read = 0",
+                (int(user_id),),
+            )
+        return int(cursor.rowcount or 0)
+
     # ------------------------------------------------------------------ posts
 
     def _replies_by_post(self) -> dict[int, list[dict[str, Any]]]:
@@ -1705,6 +1899,15 @@ class SQLiteBackend:
                 (int(post_id), int(user_id), body, _fmt(datetime.now())),
             )
         reply_id = int(cursor.lastrowid or 0)
+        author = self.conn.execute(
+            "SELECT user_id FROM posts WHERE id = ?", (int(post_id),)
+        ).fetchone()
+        if author is not None:
+            self._notify(
+                int(author["user_id"]), int(user_id), "reply", int(post_id), body
+            )
+        self._notify_mentions(int(user_id), int(post_id), body)
+        await self.touch_presence(int(user_id), "replying")
         for reply in await self.list_replies(int(post_id)):
             if int(reply["id"]) == reply_id:
                 return reply
@@ -1799,7 +2002,10 @@ class SQLiteBackend:
                    VALUES (?, ?, ?, ?, ?)""",
                 (user_id, caption, code_snippet, language, _fmt(datetime.now())),
             )
-        return int(cursor.lastrowid or 0)
+        post_id = int(cursor.lastrowid or 0)
+        self._notify_mentions(int(user_id), post_id, caption)
+        await self.touch_presence(int(user_id), "posting")
+        return post_id
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
         """Remove a post: its author, a [mod] or an [owner]."""
@@ -1872,7 +2078,7 @@ class SQLiteBackend:
             raise EnaidError("you cannot yank your own post")
 
         with self.conn:
-            self.conn.execute(
+            inserted = self.conn.execute(
                 """INSERT INTO post_yanks (user_id, post_id) VALUES (?, ?)
                    ON CONFLICT(user_id, post_id) DO NOTHING""",
                 (int(user_id), post_id),
@@ -1885,6 +2091,12 @@ class SQLiteBackend:
                    WHERE id = ?""",
                 (post_id,),
             )
+        if int(inserted.rowcount or 0) > 0:
+            # only the first press from this operator is worth an alert
+            self._notify(
+                int(found["user_id"]), int(user_id), "yank", post_id, ""
+            )
+        await self.touch_presence(int(user_id), "yanking")
         row = self.conn.execute(
             "SELECT yanks FROM posts WHERE id = ?", (post_id,)
         ).fetchone()
@@ -2048,15 +2260,24 @@ class SQLiteBackend:
                        ON CONFLICT(user_id, friend_id) DO UPDATE SET status = 'accepted'""",
                     (me_id, other_id),
                 )
+            self._notify(
+                int(other_id), int(me_id), "friend", None, "accepted your friend request"
+            )
+            await self.touch_presence(int(me_id), "friend")
             return "accepted"
         if outgoing == "pending":
             return "pending"
 
         with self.conn:
-            self.conn.execute(
+            cursor = self.conn.execute(
                 "INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'pending')",
                 (me_id, other_id),
             )
+        if int(cursor.rowcount or 0) > 0:
+            self._notify(
+                int(other_id), int(me_id), "friend", None, "sent you a friend request"
+            )
+        await self.touch_presence(int(me_id), "friend")
         return "sent"
 
 
@@ -2078,6 +2299,8 @@ class StateBackend:
         self._replies: dict[int, list[dict[str, Any]]] = {}
         self._dms: list[dict[str, Any]] = []
         self._unread: int | None = None
+        self._alerts: list[dict[str, Any]] = []
+        self._alerts_unread: int | None = None
         self._loaded = False
         self._me_id: int | None = None
         self._token: str | None = None
@@ -2108,6 +2331,8 @@ class StateBackend:
         links: Sequence[dict[str, Any]],
         dms: Sequence[dict[str, Any]] | None = None,
         unread: int | None = None,
+        alerts: Sequence[dict[str, Any]] | None = None,
+        unread_alerts: int | None = None,
     ) -> None:
         early_ids = early_member_ids(users)
         self._users = {}
@@ -2165,6 +2390,10 @@ class StateBackend:
         }
         self._dms = [dict(message) for message in (dms or [])]
         self._unread = None if unread is None else max(0, int(unread))
+        self._alerts = [dict(alert) for alert in (alerts or [])]
+        self._alerts_unread = (
+            None if unread_alerts is None else max(0, int(unread_alerts))
+        )
         self._loaded = True
 
     async def _ensure(self) -> None:
@@ -2231,6 +2460,25 @@ class StateBackend:
             if int(message.get("recipient_id") or 0) == me
             and int(message.get("is_read") or 0) == 0
         )
+
+    async def touch_presence(self, user_id: int, activity: str = "") -> bool:
+        """Remote backends record the heartbeat on the server side."""
+        return False
+
+    async def list_alerts(
+        self, user_id: int, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        await self._ensure()
+        return [dict(alert) for alert in self._alerts[: max(1, int(limit))]]
+
+    async def unread_alert_count(self, user_id: int) -> int:
+        await self._ensure()
+        if self._alerts_unread is not None:
+            return self._alerts_unread
+        return sum(1 for alert in self._alerts if not int(alert.get("is_read") or 0))
+
+    async def mark_alerts_read(self, user_id: int) -> int:
+        raise NotImplementedError
 
     async def friend_count(self, user_id: int) -> int:
         await self._ensure()
@@ -2348,6 +2596,148 @@ class TursoBackend(StateBackend):
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    # ------------------------------------------------------- presence / alerts
+
+    async def touch_presence(self, user_id: int, activity: str = "") -> bool:
+        """Record one heartbeat, at most once per HEARTBEAT_SECONDS."""
+        now = int(time.time())
+        label = str(activity or "")[:24]
+        found = await self._batch(
+            [
+                (
+                    "SELECT last_seen_at, activity FROM users WHERE id = ?",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            return False
+        row = rows[0]
+        if (
+            now - int(row.get("last_seen_at") or 0) < HEARTBEAT_SECONDS
+            and label == str(row.get("activity") or "")
+        ):
+            return False
+        await self._write(
+            [
+                (
+                    "UPDATE users SET last_seen_at = ?, activity = ? WHERE id = ?",
+                    (now, label, int(user_id)),
+                )
+            ]
+        )
+        return True
+
+    async def _notify(
+        self,
+        user_id: int,
+        actor_id: int,
+        kind: str,
+        post_id: int | None = None,
+        snippet: str = "",
+    ) -> bool:
+        """Record one alert, ignoring self-actions and unknown recipients."""
+        target = int(user_id or 0)
+        actor = int(actor_id or 0)
+        if not target or target == actor or kind not in ALERT_KINDS:
+            return False
+        await self._write(
+            [
+                (
+                    """INSERT INTO notifications
+                         (user_id, actor_id, kind, post_id, snippet, is_read, created_at)
+                       VALUES (?, ?, ?, ?, ?, 0,
+                               strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (
+                        target,
+                        actor,
+                        kind,
+                        None if post_id is None else int(post_id),
+                        alert_snippet(snippet),
+                    ),
+                ),
+                (
+                    """DELETE FROM notifications
+                       WHERE user_id = ?
+                         AND id NOT IN (SELECT id FROM notifications
+                                         WHERE user_id = ?
+                                         ORDER BY id DESC LIMIT ?)""",
+                    (target, target, ALERT_LIMIT),
+                ),
+            ]
+        )
+        return True
+
+    async def _notify_mentions(
+        self, actor_id: int, post_id: int | None, *bodies: Any
+    ) -> int:
+        """Alert every registered operator named with ``@handle``."""
+        handles = mention_handles(*bodies)
+        if not handles:
+            return 0
+        marks = ",".join("?" for _ in handles)
+        found = await self._batch(
+            [
+                (
+                    f"SELECT id FROM users WHERE username COLLATE NOCASE IN ({marks})",
+                    handles,
+                )
+            ]
+        )
+        snippet = alert_snippet(bodies[0] if bodies else "")
+        sent = 0
+        for row in found[0]["rows"]:
+            if await self._notify(row.get("id"), int(actor_id), "mention", post_id, snippet):
+                sent += 1
+        return sent
+
+    async def list_alerts(
+        self, user_id: int, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        found = await self._batch(
+            [
+                (
+                    """SELECT n.*, COALESCE(u.username, '') AS actor_username,
+                              COALESCE(u.accent_color, ?) AS actor_accent
+                       FROM notifications n LEFT JOIN users u ON u.id = n.actor_id
+                       WHERE n.user_id = ?
+                       ORDER BY n.id DESC LIMIT ?""",
+                    (
+                        DEFAULT_ACCENT,
+                        int(user_id),
+                        max(1, min(int(limit), ALERT_LIMIT)),
+                    ),
+                )
+            ]
+        )
+        return [dict(row) for row in found[0]["rows"]]
+
+    async def unread_alert_count(self, user_id: int) -> int:
+        found = await self._batch(
+            [
+                (
+                    "SELECT COUNT(*) AS total FROM notifications"
+                    " WHERE user_id = ? AND is_read = 0",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        return int((rows[0].get("total") if rows else 0) or 0)
+
+    async def mark_alerts_read(self, user_id: int) -> int:
+        result = await self._write(
+            [
+                (
+                    "UPDATE notifications SET is_read = 1"
+                    " WHERE user_id = ? AND is_read = 0",
+                    (int(user_id),),
+                )
+            ]
+        )
+        return int(result[0]["affected"] or 0)
 
     # -------------------------------------------------------------- transport
 
@@ -2930,8 +3320,11 @@ class TursoBackend(StateBackend):
                 )
             ]
         )
+        post_id = int(inserted[0]["last_insert_rowid"] or 0)
+        await self._notify_mentions(int(user_id), post_id, caption)
+        await self.touch_presence(int(user_id), "posting")
         await self.refresh()
-        return inserted[0]["last_insert_rowid"]
+        return post_id
 
     async def delete_post(self, user_id: int, post_id: int) -> None:
         actor = await self.get_user_by_id(user_id)
@@ -2974,7 +3367,8 @@ class TursoBackend(StateBackend):
         rows = found[0]["rows"]
         if not rows:
             raise EnaidError("that post is already gone")
-        if int(rows[0].get("user_id") or 0) == int(user_id):
+        author_id = int(rows[0].get("user_id") or 0)
+        if author_id == int(user_id):
             raise EnaidError("you cannot yank your own post")
 
         results = await self._write(
@@ -2997,6 +3391,10 @@ class TursoBackend(StateBackend):
         )
         rows = results[2]["rows"]
         count = int((rows[0].get("yanks") if rows else 0) or 0)
+        if int(results[0]["affected"] or 0) > 0:
+            # only the first press from this operator is worth an alert
+            await self._notify(author_id, int(user_id), "yank", post_id, "")
+        await self.touch_presence(int(user_id), "yanking")
         self._set_yanks(post_id, count)
         return count
 
@@ -3035,9 +3433,10 @@ class TursoBackend(StateBackend):
         body = clean_body(body, MAX_REPLY, "reply")
         check_blocked(body)
         found = await self._batch(
-            [("SELECT id FROM posts WHERE id = ?", (int(post_id),))]
+            [("SELECT id, user_id FROM posts WHERE id = ?", (int(post_id),))]
         )
-        if not found[0]["rows"]:
+        posts = found[0]["rows"]
+        if not posts:
             raise EnaidError("that post is already gone")
 
         inserted = await self._write(
@@ -3050,6 +3449,11 @@ class TursoBackend(StateBackend):
             ]
         )
         reply_id = int(inserted[0]["last_insert_rowid"] or 0)
+        await self._notify(
+            int(posts[0].get("user_id") or 0), int(user_id), "reply", int(post_id), body
+        )
+        await self._notify_mentions(int(user_id), int(post_id), body)
+        await self.touch_presence(int(user_id), "replying")
         await self.refresh()
         for reply in self._replies.get(int(post_id), []):
             if int(reply.get("id") or 0) == reply_id:
@@ -3230,6 +3634,10 @@ class TursoBackend(StateBackend):
                 ),
             ]
         )
+        await self._notify(
+            int(other_id), int(me_id), "friend", None, "accepted your friend request"
+        )
+        await self.touch_presence(int(me_id), "friend")
         await self.refresh()
 
     async def _request_friend(self, me_id: int, other_id: int) -> None:
@@ -3243,6 +3651,10 @@ class TursoBackend(StateBackend):
                 ),
             ]
         )
+        await self._notify(
+            int(other_id), int(me_id), "friend", None, "sent you a friend request"
+        )
+        await self.touch_presence(int(me_id), "friend")
         await self.refresh()
 
 
@@ -3324,6 +3736,9 @@ class RelayBackend(StateBackend):
 
         if data.get("unchanged"):
             self._unread = max(0, int(data.get("unread_dm_count") or 0))
+            self._alerts_unread = max(
+                0, int(data.get("unread_alert_count") or 0)
+            )
             return
 
         messages: list[dict[str, Any]] = []
@@ -3358,6 +3773,8 @@ class RelayBackend(StateBackend):
             data.get("friendships") or [],
             dms=messages,
             unread=int(data.get("unread_dm_count") or 0),
+            alerts=data.get("alerts") or [],
+            unread_alerts=int(data.get("unread_alert_count") or 0),
         )
 
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
@@ -3615,6 +4032,19 @@ class RelayBackend(StateBackend):
         except (TypeError, ValueError):
             return 0
 
+    async def mark_alerts_read(self, user_id: int) -> int:
+        """The worker marks only the signed-in operator's own alerts."""
+        self._require_self(user_id)
+        data = await self._call("mark_alerts_read")
+        for alert in self._alerts:
+            alert["is_read"] = 1
+        self._alerts_unread = 0
+        await self.refresh()
+        try:
+            return max(0, int(data.get("marked") or 0))
+        except (TypeError, ValueError):
+            return 0
+
     async def banned_usernames(self, actor_id: int) -> list[str]:
         """The worker includes the locked handles in an owner's get_state."""
         self._require_self(actor_id)
@@ -3774,6 +4204,19 @@ class Database:
 
     async def unread_dm_count(self, user_id: int) -> int:
         return await self.backend.unread_dm_count(user_id)
+
+    # presence and alerts
+    async def touch_presence(self, user_id: int, activity: str = "") -> bool:
+        return await self.backend.touch_presence(user_id, activity)
+
+    async def list_alerts(self, user_id: int, limit: int = 20) -> list[dict[str, Any]]:
+        return await self.backend.list_alerts(user_id, limit)
+
+    async def unread_alert_count(self, user_id: int) -> int:
+        return await self.backend.unread_alert_count(user_id)
+
+    async def mark_alerts_read(self, user_id: int) -> int:
+        return await self.backend.mark_alerts_read(user_id)
 
     # friendships
     async def friend_count(self, user_id: int) -> int:

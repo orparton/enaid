@@ -33,6 +33,9 @@ from db import (
     github_device_start,
     github_device_wait,
     is_owner,
+    presence_glyph,
+    presence_label,
+    presence_state,
 )
 
 from ascii_anim import (
@@ -78,6 +81,8 @@ CUSTOM_BADGE_COLOR = "#a78bfa"
 BOLD_BADGES = frozenset({"owner", "legend", "polymath"})
 # Compact rows keep this many; [ PROFILE ] and [ BADGES ] show them all.
 COMPACT_BADGES = 3
+# Presence keeps one semantic colour across every theme: green means live.
+PRESENCE_GREEN = "#4ade80"
 
 ENAID_EDITOR_THEME = TextAreaTheme(
     name="enaid",
@@ -120,6 +125,64 @@ PEER_STATUS_MAX = 12
 
 def status_tag(status: str) -> str:
     return "[*]" if status == "online" else "[ ]"
+
+
+def presence_color(state: str) -> str:
+    """Green dot, amber half dot, dim hollow dot."""
+    return {"online": PRESENCE_GREEN, "idle": AMBER}.get(str(state), MUTED)
+
+
+def presence_state_of(
+    user: dict[str, Any] | None, now: float | None = None
+) -> str:
+    """The live presence of one row, from the age of its heartbeat."""
+    return presence_state((user or {}).get("last_seen_at"), now)
+
+
+def presence_text(
+    user: dict[str, Any] | None, now: float | None = None
+) -> Text:
+    """`● [ONLINE]` / `◐ [IDLE]` / `○ [OFFLINE]`, coloured by state."""
+    state = presence_state_of(user, now)
+    out = Text()
+    out.append(presence_glyph(state), style=presence_color(state))
+    out.append(
+        f" [{presence_label(state)}]",
+        style=TEXT if state == "online" else MUTED,
+    )
+    return out
+
+
+def activity_label(
+    user: dict[str, Any] | None, now: float | None = None
+) -> str:
+    """`[posting...]` while the heartbeat is fresh, otherwise nothing.
+
+    A stale row keeps its last label in the database, but showing it next to
+    an offline glyph would be a lie, so it is only rendered while the row is
+    online or idle.
+    """
+    if presence_state_of(user, now) == "offline":
+        return ""
+    activity = " ".join(
+        sanitize_text((user or {}).get("activity") or "").split()
+    )
+    return f"[{activity}...]" if activity else ""
+
+
+def apply_palette(palette: dict[str, str]) -> None:
+    """Re-point every Rich colour at the live terminal theme.
+
+    Widgets read these module globals when they render, so switching a theme
+    repaints everything built afterwards without threading a palette object
+    through fifty call sites.
+    """
+    global BG, SURFACE, TEXT, MUTED, AMBER
+    BG = palette.get("background", BG)
+    SURFACE = palette.get("surface", SURFACE)
+    TEXT = palette.get("text", TEXT)
+    MUTED = palette.get("muted", MUTED)
+    AMBER = palette.get("accent", AMBER)
 
 
 def display_bio(bio: str | None) -> str:
@@ -1078,9 +1141,20 @@ class ProfilePanel(VerticalScroll):
         meta = Text()
         meta.append(f"@{handle}", style=f"bold {accent}")
         meta.append("\n")
-        online = status == "online"
-        meta.append(status_tag(status), style=TEXT if online else MUTED)
-        meta.append(f" {status}", style=MUTED)
+        state = presence_state_of(user)
+        meta.append(presence_glyph(state), style=presence_color(state))
+        meta.append(
+            f" [{presence_label(state)}]",
+            style=TEXT if state == "online" else MUTED,
+        )
+        activity = activity_label(user)
+        if activity:
+            meta.append(" ")
+            meta.append(activity, style=AMBER)
+        custom = short_status(status, limit=24)
+        if custom:
+            meta.append("  ")
+            meta.append(custom, style=MUTED)
         meta.append("   ")
         meta.append("[=]", style=MUTED)
         meta.append(f" {friend_count} friends", style=TEXT)
@@ -1155,13 +1229,17 @@ class ProfilePanel(VerticalScroll):
 
 
 def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
-    """One directory row: cursor, status, handle, badges, tag."""
-    online = peer["status"] == "online"
+    """One directory row: cursor, presence dot, handle, activity, state, tag."""
+    state = presence_state_of(peer)
     line = Text()
     line.append("> " if selected else "  ", style=AMBER)
-    line.append(status_tag(peer["status"]), style=TEXT if online else MUTED)
+    line.append(presence_glyph(state), style=presence_color(state))
     line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
     line.append_text(badges_text(peer, limit=COMPACT_BADGES))
+    activity = activity_label(peer)
+    if activity:
+        line.append("  ")
+        line.append(activity, style=AMBER)
     status_text = short_status(peer["status"])
     if status_text:
         line.append("  ")
@@ -1224,7 +1302,9 @@ class PeersPanel(VerticalScroll):
         self._index = 0
 
     def on_mount(self) -> None:
-        self.border_title = Text("[ USERS ]")
+        title = Text("[ USERS ]")
+        title.append("  \u25cf online  \u25d0 idle  \u25cb away", style=MUTED)
+        self.border_title = title
 
     def current_peer(self) -> dict[str, Any] | None:
         if 0 <= self._index < len(self._peers):

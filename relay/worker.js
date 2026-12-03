@@ -26,6 +26,9 @@
  *   github_login      {access_token}                -> {token, user}
  *   link_github       {token, access_token}         -> {user}, adds [gh]
  *   get_state         [token]                       -> {users, posts, friendships}
+ *                                                    plus alerts + unread counts
+ *                                                    and this caller's heartbeat
+ *   mark_alerts_read  {token}                       -> {marked}, own alerts only
  *   create_post       {token, caption, code_snippet, language}
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
  *   delete_account    {token}                       only the signed-in, non-[owner] row
@@ -70,6 +73,7 @@ const ACTIONS = new Set([
   "delete_reply",
   "send_dm",
   "mark_dms_read",
+  "mark_alerts_read",
   "logout",
   "bootstrap_owner",
 ]);
@@ -101,6 +105,16 @@ const MAX_REPLY = 500;
 const MAX_DM = 1000;
 const REPLIES_LIMIT = 100;
 const DM_LIMIT = 100;
+// A client refreshes last_seen_at at most once per window, so a five-second
+// poll still costs one write every half minute per operator.
+const HEARTBEAT_SECONDS = 30;
+// Newest alerts kept per operator, and the slice get_state sends back.
+const ALERT_LIMIT = 50;
+const ALERTS_LIMIT = 20;
+const MAX_SNIPPET = 80;
+const ALERT_KINDS = new Set(["reply", "yank", "mention", "friend"]);
+// `@handle` as an operator writes it: never mid-word, never inside an email.
+const MENTION_RE = /(?<![\w@-])@([a-z0-9_-]{3,16})/gi;
 // 30,000 rounds keeps PBKDF2 well inside the Workers free-tier CPU budget;
 // workerd still accepts up to 100,000, so existing stronger hashes verify.
 const PBKDF2_ITERATIONS = 30000;
@@ -317,6 +331,8 @@ const SCHEMA = [
      github_only INTEGER DEFAULT 0,
      extra_badges TEXT NOT NULL DEFAULT '',
      token_version INTEGER NOT NULL DEFAULT 0,
+     last_seen_at INTEGER NOT NULL DEFAULT 0,
+     activity TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
   `CREATE TABLE IF NOT EXISTS posts (
@@ -372,6 +388,20 @@ const SCHEMA = [
      ON direct_messages (recipient_id, is_read)`,
   `CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
      ON direct_messages (sender_id, id)`,
+  // one row per alert: a reply, a yank, an @mention or a friend request.
+  // Self-actions are never recorded, and each insert prunes the recipient.
+  `CREATE TABLE IF NOT EXISTS notifications (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('reply', 'yank', 'mention', 'friend')),
+     post_id INTEGER,
+     snippet TEXT NOT NULL DEFAULT '',
+     is_read INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_user
+     ON notifications (user_id, id DESC)`,
   // one row, bumped inside every write: the feed cache's cross-colo clock
   `CREATE TABLE IF NOT EXISTS state_meta (
      id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -398,6 +428,8 @@ const MIGRATIONS = [
   `ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'`,
   `ALTER TABLE state_meta ADD COLUMN pending INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE state_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN activity TEXT NOT NULL DEFAULT ''`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -1037,6 +1069,112 @@ function publicUser(row) {
     ...rest
   } = row;
   return { ...rest, has_github: badgeCount(row.github_id) > 0 };
+}
+
+// ------------------------------------------------------- presence / alerts
+
+/**
+ * Record the caller's heartbeat, at most once per HEARTBEAT_SECONDS.
+ *
+ * Presence is derived from the age of last_seen_at, never a stored flag. A
+ * changed activity label is written at once, so `[posting...]` shows up live;
+ * the next heartbeat clears it. This is a plain batch, not runWrite: a
+ * heartbeat must not invalidate the shared feed or bump its generation.
+ */
+async function touchPresence(env, me, activity = "") {
+  if (!me || !me.row) return false;
+  const now = nowSeconds();
+  const label = String(activity || "").slice(0, 24);
+  const last = badgeCount(me.row.last_seen_at);
+  if (now - last < HEARTBEAT_SECONDS && label === String(me.row.activity || "")) {
+    return false;
+  }
+  await runBatch(env, [
+    {
+      sql: "UPDATE users SET last_seen_at = ?, activity = ? WHERE id = ?",
+      args: [now, label, me.id],
+    },
+  ]);
+  me.row.last_seen_at = now;
+  me.row.activity = label;
+  return true;
+}
+
+/** Every distinct `@handle` named in the given text, lowercased. */
+function mentionHandles(...values) {
+  const handles = [];
+  for (const value of values) {
+    const raw = String(value ?? "");
+    MENTION_RE.lastIndex = 0;
+    let match;
+    while ((match = MENTION_RE.exec(raw)) !== null) {
+      const handle = match[1].toLowerCase();
+      if (!handles.includes(handle)) handles.push(handle);
+    }
+  }
+  return handles;
+}
+
+/** One line of preview for the post or reply an alert points at. */
+function alertSnippet(value) {
+  const text = sanitizeText(value).replace(/\s+/g, " ").trim();
+  if (text.length <= MAX_SNIPPET) return text;
+  return `${text.slice(0, MAX_SNIPPET - 1).trimEnd()}\u2026`;
+}
+
+/**
+ * Statements that queue one alert and keep only the newest ALERT_LIMIT rows
+ * for that recipient. Self-actions never produce a row.
+ */
+function alertStatements(userId, actorId, kind, postId, snippet) {
+  const target = badgeCount(userId);
+  const actor = badgeCount(actorId);
+  if (!target || target === actor || !ALERT_KINDS.has(kind)) return [];
+  return [
+    {
+      sql: `INSERT INTO notifications
+              (user_id, actor_id, kind, post_id, snippet, is_read, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, strftime('%Y-%m-%d %H:%M', 'now'))`,
+      args: [target, actor, kind, postId ?? null, alertSnippet(snippet)],
+    },
+    {
+      sql: `DELETE FROM notifications
+             WHERE user_id = ?
+               AND id NOT IN (SELECT id FROM notifications
+                               WHERE user_id = ?
+                               ORDER BY id DESC LIMIT ${ALERT_LIMIT})`,
+      args: [target, target],
+    },
+  ];
+}
+
+/** Queue one alert, ignoring self-actions and unknown recipients. */
+async function notifyAlert(env, userId, actorId, kind, postId, snippet) {
+  const statements = alertStatements(userId, actorId, kind, postId, snippet);
+  if (!statements.length) return false;
+  await runWrite(env, statements);
+  return true;
+}
+
+/** Alert every registered operator named with `@handle` in the given text. */
+async function notifyMentions(env, actorId, postId, snippet, ...values) {
+  const handles = mentionHandles(...values);
+  if (!handles.length) return 0;
+  const marks = handles.map(() => "?").join(",");
+  const [found] = await runBatch(env, [
+    {
+      sql: `SELECT id FROM users WHERE username COLLATE NOCASE IN (${marks})`,
+      args: handles,
+    },
+  ]);
+  const statements = [];
+  for (const row of found.rows) {
+    statements.push(
+      ...alertStatements(badgeCount(row.id), actorId, "mention", postId, snippet),
+    );
+  }
+  if (statements.length) await runWrite(env, statements);
+  return found.rows.length;
 }
 
 // --------------------------------------------------------- content moderation
@@ -1885,6 +2023,8 @@ async function getState(env, body = {}, request = null) {
   }
   const shared = await loadSharedState(env);
   const me = body?.token ? await currentUser(env, body.token) : null;
+  // every poll is the caller's heartbeat: presence is live for everyone else
+  if (me) await touchPresence(env, me, "");
   const etag = { ETag: `"${shared.version}"` };
   const since = stateSince(body, request);
 
@@ -1898,10 +2038,15 @@ async function getState(env, body = {}, request = null) {
         etag,
       );
     }
-    const [unread] = await runBatch(env, [
+    const [unread, alerts] = await runBatch(env, [
       {
         sql: `SELECT COUNT(*) AS total FROM direct_messages
                WHERE recipient_id = ? AND is_read = 0`,
+        args: [me.id],
+      },
+      {
+        sql: `SELECT COUNT(*) AS total FROM notifications
+               WHERE user_id = ? AND is_read = 0`,
         args: [me.id],
       },
     ]);
@@ -1911,6 +2056,7 @@ async function getState(env, body = {}, request = null) {
         unchanged: true,
         version: shared.version,
         unread_dm_count: badgeCount(unread.rows[0]?.total),
+        unread_alert_count: badgeCount(alerts.rows[0]?.total),
       },
       200,
       etag,
@@ -1951,6 +2097,23 @@ async function getState(env, body = {}, request = null) {
       (sum, thread) => sum + thread.unread,
       0,
     );
+    const [alerts, alertCount] = await runBatch(env, [
+      {
+        sql: `SELECT n.*, COALESCE(u.username, '') AS actor_username,
+                     COALESCE(u.accent_color, '#7bd88f') AS actor_accent
+                FROM notifications n LEFT JOIN users u ON u.id = n.actor_id
+               WHERE n.user_id = ?
+               ORDER BY n.id DESC LIMIT ${ALERTS_LIMIT}`,
+        args: [me.id],
+      },
+      {
+        sql: `SELECT COUNT(*) AS total FROM notifications
+               WHERE user_id = ? AND is_read = 0`,
+        args: [me.id],
+      },
+    ]);
+    state.alerts = alerts.rows;
+    state.unread_alert_count = badgeCount(alertCount.rows[0]?.total);
     if (isModeratorRow(me.row)) {
       const [banned] = await runBatch(env, [
         { sql: "SELECT username FROM banned_usernames ORDER BY username" },
@@ -2001,6 +2164,10 @@ async function createPost(env, body) {
       args: [me.id, caption, code, language],
     },
   ]);
+
+  // the caption is where an @mention appears; the code is not searched
+  await notifyMentions(env, me.id, inserted.lastInsertRowId, caption, caption);
+  await touchPresence(env, me, "posting");
 
   return json({ ok: true, id: inserted.lastInsertRowId });
 }
@@ -2117,19 +2284,39 @@ async function toggleFriend(env, body) {
         args: [me.id, target],
       },
     ]);
+    await notifyAlert(
+      env,
+      target,
+      me.id,
+      "friend",
+      null,
+      "accepted your friend request",
+    );
+    await touchPresence(env, me, "friend");
     return json({ ok: true, result: "accepted" });
   }
   if (outgoing === "pending") {
     return json({ ok: true, result: "pending" });
   }
 
-  await runWrite(env, [
+  const [sent] = await runWrite(env, [
     {
       sql: `INSERT INTO friendships (user_id, friend_id, status) VALUES (?, ?, 'pending')
             ON CONFLICT(user_id, friend_id) DO NOTHING`,
       args: [me.id, target],
     },
   ]);
+  if (Number(sent.affected || 0) > 0) {
+    await notifyAlert(
+      env,
+      target,
+      me.id,
+      "friend",
+      null,
+      "sent you a friend request",
+    );
+  }
+  await touchPresence(env, me, "friend");
   return json({ ok: true, result: "sent" });
 }
 
@@ -2177,6 +2364,12 @@ async function yankPost(env, body) {
     },
     { sql: "SELECT yanks FROM posts WHERE id = ?", args: [postId] },
   ]);
+
+  // only the first press from this operator is worth an alert
+  if (Number(results[0].affected || 0) > 0) {
+    await notifyAlert(env, post.user_id, me.id, "yank", postId, "");
+  }
+  await touchPresence(env, me, "yanking");
 
   const row = results[2].rows[0];
   return json({ ok: true, post_id: postId, yanks: Number(row?.yanks || 0) });
@@ -2500,9 +2693,10 @@ async function createReply(env, body) {
   if (blocked) return blocked;
 
   const [found] = await runBatch(env, [
-    { sql: "SELECT id FROM posts WHERE id = ?", args: [postId] },
+    { sql: "SELECT id, user_id FROM posts WHERE id = ?", args: [postId] },
   ]);
-  if (!found.rows[0]) return fail("that post is already gone", 404);
+  const post = found.rows[0];
+  if (!post) return fail("that post is already gone", 404);
 
   const [inserted] = await runWrite(env, [
     {
@@ -2511,12 +2705,17 @@ async function createReply(env, body) {
       args: [postId, me.id, replyBody],
     },
   ]);
+  const replyId = inserted.lastInsertRowId;
+  await notifyAlert(env, post.user_id, me.id, "reply", postId, replyBody);
+  // a reply is a post too: an @mention in it alerts the same way
+  await notifyMentions(env, me.id, postId, replyBody, replyBody);
+  await touchPresence(env, me, "replying");
   const [again] = await runBatch(env, [
     {
-      sql: `SELECT r.*, u.username, u.accent_color
-              FROM post_replies r JOIN users u ON u.id = r.user_id
-             WHERE r.id = ?`,
-      args: [inserted.lastInsertRowId],
+              sql: `SELECT r.*, u.username, u.accent_color
+                FROM post_replies r JOIN users u ON u.id = r.user_id
+               WHERE r.id = ?`,
+        args: [replyId],
     },
   ]);
   return json({ ok: true, reply: again.rows[0] || null });
@@ -2593,6 +2792,23 @@ async function sendDm(env, body) {
     id: inserted.lastInsertRowId,
     recipient_id: recipientId,
   });
+}
+
+/** Mark the signed-in operator's own alerts as read; nobody else's. */
+async function markAlertsRead(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const limited = rateLimit(`markalerts:${me.id}`, MARK_READ_LIMIT);
+  if (!limited.ok) return tooMany(limited, "alert reads");
+
+  const [result] = await runWrite(env, [
+    {
+      sql: "UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0",
+      args: [me.id],
+    },
+  ]);
+  return json({ ok: true, marked: result.affected });
 }
 
 /** Mark the signed-in operator's received messages as read. */
@@ -2804,6 +3020,8 @@ export default {
           return await sendDm(env, body);
         case "mark_dms_read":
           return await markDmsRead(env, body);
+        case "mark_alerts_read":
+          return await markAlertsRead(env, body);
         case "logout":
           return await logout(env, body);
         case "bootstrap_owner":
@@ -2844,6 +3062,7 @@ export {
   passcodeNeedsRehash,
   verifyPasscode,
   clearWordListCache,
+  markAlertsRead,
   markDmsRead,
   normalizeForFilter,
   parseExtraBadges,
