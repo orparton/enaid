@@ -67,7 +67,7 @@ from widgets import (
     TEXT,
     badges_text,
 )
-from modals import AlertsModal, SettingsModal
+from modals import AlertsModal, PostViewerModal, SettingsModal
 
 LOGO = r""" ___ _ __   __ _(_) __| |
 / _ \ '_ \ / _` | |/ _` |
@@ -782,6 +782,7 @@ class MainScreen(Screen):
         Binding("s", "save_post", "save", show=False),
         Binding("asterisk", "toggle_bookmark", "bookmark", show=False),
         Binding("d", "delete_post", "delete", show=False),
+        Binding("enter", "inspect_post", "inspect", show=False),
         Binding("r", "reply", "reply", show=False),
         Binding("i", "inbox", "inbox", show=False),
         Binding("a", "alerts", "alerts", show=False),
@@ -1630,6 +1631,28 @@ class MainScreen(Screen):
             self._set_keybar()
 
     # ------------------------------------------------------------------- v0.3
+
+    def action_inspect_post(self) -> None:
+        """`enter`: read the selected post in full, scrollable and untruncated."""
+        post = self.feed.current_post()
+        if post is None:
+            self.flash("no post selected")
+            return
+        self.app.push_screen(
+            PostViewerModal(post, self.app.operator or {}), self._after_inspect
+        )
+
+    def _after_inspect(self, choice: str | None) -> None:
+        """The viewer hands back the one action pressed inside it."""
+        self._note_activity()
+        if choice == "yank":
+            self.action_yank_code()
+        elif choice == "save":
+            self.action_save_post()
+        elif choice == "run":
+            self.action_run_sandbox()
+        elif choice == "replies":
+            self.action_reply()
 
     def action_reply(self) -> None:
         """`r`: open the selected post's [ REPLIES ] thread."""

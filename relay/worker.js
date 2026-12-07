@@ -106,7 +106,11 @@ const MAX_USERNAME = 16;
 const MIN_PASSCODE = 6;
 const MAX_PASSCODE = 128;
 const MAX_CAPTION = 200;
-const MAX_CODE = 20000;
+
+// A program or art post can carry a whole file; a random note stays short.
+// Both ceilings keep one paste from bloating `get_state` or a Turso row.
+const MAX_PROGRAM_CODE = 16000;
+const MAX_RANDOM_CODE = 2000;
 const MAX_BIO = 240;
 const MAX_STATUS = 40;
 const MAX_AVATAR = 25000;
@@ -2395,6 +2399,15 @@ async function getState(env, body = {}, request = null) {
   return json(state, 200, etag);
 }
 
+// `16,000` -- the ceiling reads the same as a count and as the client message
+function withThousands(value) {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function postCodeLimit(language) {
+  return language === "random" ? MAX_RANDOM_CODE : MAX_PROGRAM_CODE;
+}
+
 async function createPost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
@@ -2413,8 +2426,11 @@ async function createPost(env, body) {
   if (caption.length > MAX_CAPTION) {
     return fail(`caption must be under ${MAX_CAPTION} chars`);
   }
-  if (rawCode.length > MAX_CODE) {
-    return fail(`code must be under ${MAX_CODE} chars`);
+  const codeLimit = postCodeLimit(language);
+  if (rawCode.length > codeLimit) {
+    return fail(
+      `Post exceeds maximum length (${withThousands(codeLimit)} chars)`,
+    );
   }
   // art keeps its colour, but never its terminal escapes
   const code = sanitizeAnsi(rawCode);

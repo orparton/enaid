@@ -251,6 +251,14 @@ Screen {
     padding: 0;
 }
 
+/* the collapsed-card hint: the way into [ POST VIEWER ] */
+.post-more {
+    width: 1fr;
+    height: auto;
+    padding: 0 0 0 2;
+    color: $primary;
+}
+
 .feed-empty {
     width: 1fr;
     height: auto;
@@ -537,6 +545,55 @@ TextArea:focus {
     height: 1;
     color: $panel;
     margin-top: 1;
+}
+
+/* ------------------------------------------------------------ post viewer */
+
+#viewer-modal {
+    width: 104;
+    max-width: 96%;
+    height: 88%;
+}
+
+#viewer-meta {
+    width: 1fr;
+    height: auto;
+    color: $foreground;
+}
+
+#viewer-caption {
+    width: 1fr;
+    height: auto;
+    margin-bottom: 1;
+    color: $foreground;
+}
+
+#viewer-body {
+    width: 1fr;
+    height: 1fr;
+    border: solid $panel;
+    background: $background;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: $panel;
+    scrollbar-background: $background;
+}
+
+#viewer-code {
+    width: 1fr;
+    height: auto;
+}
+
+#viewer-actions {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+}
+
+#viewer-actions ActionLabel {
+    width: auto;
+    height: 1;
+    margin-right: 1;
 }
 
 /* ------------------------------------------------------ replies / inbox / mod */
