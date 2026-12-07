@@ -392,14 +392,15 @@ class MainScreenWaveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([row["id"] for row in pinned], [selected["id"]])
             self.assertEqual(app.screen.feed.current_post()["id"], selected["id"])
 
-    async def test_owner_keybar_advertises_pin(self):
+    async def test_owner_keybar_stays_streamlined(self):
         app = self._app(as_owner=True)
         async with app.run_test() as pilot:
             await pilot.pause()
             bar = app.screen.query_one("#keybar").content.plain
-            self.assertIn("p:pin", bar)
-            self.assertIn("u:users", bar)
             self.assertIn("/:search", bar)
+            self.assertIn("o:settings", bar)
+            self.assertNotIn("p:pin", bar)
+            self.assertNotIn("u:users", bar)
 
     async def test_member_keybar_has_no_pin(self):
         app = self._app()

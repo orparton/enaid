@@ -397,68 +397,46 @@ def _post_ids(values: Any) -> set[int]:
     return ids
 
 
+# The footer only prints the keys a session presses all day. Everything else
+# stays live as a hotkey and is listed inside [ SETTINGS ] (`o`), so the bar
+# fits on one line even in a narrow terminal instead of wrapping.
 KEYBINDS = [
     ("j/k", "scroll"),
-    ("u", "users"),
+    ("tab", "filter"),
     ("/", "search"),
-    ("n", "new-post"),
-    ("e", "edit-profile"),
-    ("f", "friend"),
-    ("m", "my-profile"),
-    ("b", "badges"),
-    ("y", "yank"),
-    ("s", "save"),
-    ("*", "bookmark"),
-    ("d", "delete"),
+    ("n", "post"),
     ("r", "reply"),
+    ("y", "yank"),
     ("i", "inbox"),
     ("a", "alerts"),
-    ("t", "theme"),
     ("o", "settings"),
-    ("tab", "filter"),
     ("q", "quit"),
 ]
 
-# Only the [owner] and appointed [mod]s can pin or moderate, so these keys
-# appear only there -- inserted just before the tab/quit pair.
-MOD_KEYBINDS = [("p", "pin"), ("x", "mod")]
+# A quick action in [ SETTINGS ] closes the card and then dispatches the very
+# hotkey the main screen already answers, so the footer and the card can never
+# drift apart: both routes run one implementation.
+SETTINGS_ACTIONS = {
+    "edit": "edit_profile",
+    "badges": "badges",
+    "users": "focus_users",
+    "profile": "my_profile",
+    "mod": "mod",
+}
 
 
-def keybar_text(
-    moderator: bool = False,
-    unread: int = 0,
-    runnable: bool = False,
-    alerts: int = 0,
-) -> Text:
-    """The footer: every key, plus the live unread counts and `v`."""
+def keybar_text(unread: int = 0, alerts: int = 0) -> Text:
+    """The footer: the daily keys, plus the live inbox and alert counts."""
     counts = {"i": unread, "a": alerts}
     labels = {"i": "inbox", "a": "alerts"}
-    entries: list[tuple[str, str]] = [
-        (
-            keys,
-            f"{labels[keys]} ({counts[keys]})"
-            if keys in counts and counts[keys] > 0
-            else label,
-        )
-        for keys, label in KEYBINDS
-    ]
-    extra = list(MOD_KEYBINDS) if moderator else []
-    if runnable:
-        extra.insert(0, ("v", "run"))
-    if extra:
-        spot = next(
-            (index for index, (keys, _label) in enumerate(entries) if keys == "tab"),
-            len(entries),
-        )
-        entries[spot:spot] = extra
-
     bar = Text()
-    for index, (keys, label) in enumerate(entries):
+    for index, (keys, label) in enumerate(KEYBINDS):
         if index:
             bar.append("  ", style=MUTED)
-        alert = keys in counts and counts[keys] > 0
-        bar.append(keys, style=f"bold {ACCENT}" if alert else f"bold {TEXT}")
-        bar.append(":" + label, style=ACCENT if alert else MUTED)
+        waiting = int(counts.get(keys) or 0) > 0
+        text = f"{labels[keys]} ({counts[keys]})" if waiting else label
+        bar.append(keys, style=f"bold {ACCENT}" if waiting else f"bold {TEXT}")
+        bar.append(":" + text, style=ACCENT if waiting else MUTED)
     return bar
 
 
@@ -839,15 +817,10 @@ class MainScreen(Screen):
     # ------------------------------------------------------------------ data
 
     def _set_keybar(self) -> None:
-        """Repaint the footer, including the unread count and `v:run`."""
+        """Repaint the footer, including the live inbox and alert counts."""
         try:
             self.query_one("#keybar", Static).update(
-                keybar_text(
-                    is_moderator(self.app.operator or {}),
-                    self._unread,
-                    runnable_post(self.feed.current_post()),
-                    self._alerts,
-                )
+                keybar_text(self._unread, self._alerts)
             )
         except NoMatches:
             pass
@@ -1613,7 +1586,7 @@ class MainScreen(Screen):
         self.run_worker(self._reload_all(), group="theme")
 
     def action_settings(self) -> None:
-        """`o`: preferences, the active relay, the build, and log out."""
+        """`o`: preferences, quick actions, the active relay, and log out."""
         self.app.push_screen(
             SettingsModal(
                 self.app.user_settings(),
@@ -1621,7 +1594,19 @@ class MainScreen(Screen):
                 themes=THEME_ORDER,
                 on_apply=self.app.apply_user_settings,
                 on_logout=self.action_logout,
-            )
+                moderator=is_moderator(self.app.operator or {}),
+            ),
+            self._after_settings,
+        )
+
+    def _after_settings(self, action: str | None) -> None:
+        """A quick action picked in [ SETTINGS ] runs its own screen hotkey."""
+        name = SETTINGS_ACTIONS.get(str(action or ""))
+        if name is None:
+            return
+        self._note_activity()
+        self.run_worker(
+            self.app.run_action(name, default_namespace=self), group="settings"
         )
 
 

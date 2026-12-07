@@ -125,10 +125,15 @@ class ExportTests(unittest.TestCase):
             main.export_display(path), "~/enaid_exports/orparton_post_12.py"
         )
 
-    def test_footer_offers_both_new_keys(self):
+    def test_both_new_keys_stay_discoverable_in_settings(self):
+        from modals import SettingsModal
+
         bar = main.keybar_text().plain
-        self.assertIn("s:save", bar)
-        self.assertIn("*:bookmark", bar)
+        self.assertNotIn("s:save", bar)
+        self.assertNotIn("*:bookmark", bar)
+        hotkeys = SettingsModal({})._hotkeys_text().plain
+        self.assertIn("s:save", hotkeys)
+        self.assertIn("*:bookmark", hotkeys)
 
 
 class SavedFilterTests(unittest.TestCase):

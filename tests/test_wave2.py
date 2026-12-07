@@ -286,13 +286,14 @@ class WaveTwoScreenTests(WaveTwoBase):
             self.assertNotIn("x:mod", bar)
             self.assertNotIn("p:pin", bar)
 
-    async def test_owner_keybar_advertises_moderation(self):
+    async def test_owner_footer_leaves_moderation_to_settings(self):
         app = self._app(self.owner)
         async with app.run_test() as pilot:
             await pilot.pause()
             bar = app.screen.query_one("#keybar").content.plain
-            self.assertIn("x:mod", bar)
-            self.assertIn("p:pin", bar)
+            self.assertIn("o:settings", bar)
+            self.assertNotIn("x:mod", bar)
+            self.assertNotIn("p:pin", bar)
 
     async def test_unread_inbox_is_highlighted_in_the_footer(self):
         await self.backend.send_dm(self.other["id"], self.member["id"], "ping")
