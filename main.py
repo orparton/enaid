@@ -36,6 +36,7 @@ from db import (
 )
 from widgets import (
     AMBER,
+    APP_VERSION,
     BG,
     FILTERS,
     ActionLabel,
@@ -64,12 +65,17 @@ from widgets import (
     TEXT,
     badges_text,
 )
-from modals import AlertsModal
+from modals import AlertsModal, SettingsModal
 
 LOGO = r""" ___ _ __   __ _(_) __| |
 / _ \ '_ \ / _` | |/ _` |
 |  __/ | | | (_| | | (_| |
  \___|_| |_|\__,_|_|\__,_|"""
+
+
+def brand_text() -> Text:
+    """The top-left header: `enaid v<APP_VERSION>`, styled for the topbar."""
+    return Text(f"enaid v{APP_VERSION}", style=f"bold {TEXT}")
 
 # Below these sizes the stacked left column cannot show the whole portrait
 # next to the peer list (it is too short, or too narrow to fit the art), so
@@ -173,7 +179,15 @@ def build_theme(name: str) -> Theme:
     )
 
 
-# The chosen theme is a local preference, never something the relay sees.
+# Preferences are local, never something the relay sees. config.json carries
+# the theme plus the two switches; keys this app does not know are preserved.
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "theme": DEFAULT_THEME,
+    "animate_ascii": True,
+    "confirm_delete": True,
+}
+
+
 def config_dir() -> Path:
     """``$XDG_CONFIG_HOME/enaid`` or ``~/.config/enaid``."""
     override = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
@@ -185,32 +199,62 @@ def config_path() -> Path:
     return config_dir() / "config.json"
 
 
-def load_theme_preference(path: str | Path | None = None) -> str:
-    """The saved theme key, or the amber default when nothing is readable."""
+def _as_bool(value: Any, default: bool) -> bool:
+    """A config value as a bool: real bools, 0/1, and on/off strings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def normalize_settings(data: Any) -> dict[str, Any]:
+    """A complete settings dict; anything unreadable falls back to default."""
+    raw = data if isinstance(data, dict) else {}
+    return {
+        "theme": theme_key(raw.get("theme")),
+        "animate_ascii": _as_bool(
+            raw.get("animate_ascii"), DEFAULT_SETTINGS["animate_ascii"]
+        ),
+        "confirm_delete": _as_bool(
+            raw.get("confirm_delete"), DEFAULT_SETTINGS["confirm_delete"]
+        ),
+    }
+
+
+def _read_config(path: str | Path | None = None) -> dict[str, Any]:
+    """The raw config file, or an empty dict when none is readable."""
     target = Path(path) if path is not None else config_path()
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return DEFAULT_THEME
-    if not isinstance(data, dict):
-        return DEFAULT_THEME
-    return theme_key(data.get("theme"))
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def save_theme_preference(
-    name: Any, path: str | Path | None = None
-) -> str:
-    """Persist the chosen theme, keeping any other keys the file carries."""
-    key = theme_key(name)
+def load_settings(path: str | Path | None = None) -> dict[str, Any]:
+    """Every local preference, normalised, with amber/on/on defaults."""
+    return normalize_settings(_read_config(path))
+
+
+def save_settings(
+    settings: dict[str, Any] | None, path: str | Path | None = None
+) -> dict[str, Any]:
+    """Persist preferences, keeping any other keys the file carries."""
     target = Path(path) if path is not None else config_path()
-    data: dict[str, Any] = {}
-    try:
-        existing = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(existing, dict):
-            data = existing
-    except (OSError, ValueError):
-        data = {}
-    data["theme"] = key
+    merged = load_settings(target)
+    for key in DEFAULT_SETTINGS:
+        if isinstance(settings, dict) and key in settings:
+            merged[key] = settings[key]
+    merged = normalize_settings(merged)
+    data = _read_config(target)
+    data.update(merged)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         scratch = target.with_suffix(".tmp")
@@ -218,7 +262,22 @@ def save_theme_preference(
         scratch.replace(target)
     except OSError:
         pass  # a read-only home must never take the app down
-    return key
+    return merged
+
+
+def load_theme_preference(path: str | Path | None = None) -> str:
+    """The saved theme key, or the amber default when nothing is readable."""
+    return load_settings(path)["theme"]
+
+
+def save_theme_preference(name: Any, path: str | Path | None = None) -> str:
+    """Persist the chosen theme, keeping the other preferences."""
+    return save_settings({"theme": theme_key(name)}, path)["theme"]
+
+
+def delete_needs_confirmation(settings: dict[str, Any] | None) -> bool:
+    """`confirm_delete` on: `d` asks before a post leaves the feed."""
+    return bool(normalize_settings(settings).get("confirm_delete"))
 
 
 def sync_delay(idle_for: float) -> float:
@@ -353,6 +412,7 @@ KEYBINDS = [
     ("i", "inbox"),
     ("a", "alerts"),
     ("t", "theme"),
+    ("o", "settings"),
     ("tab", "filter"),
     ("q", "quit"),
 ]
@@ -643,6 +703,7 @@ class MainScreen(Screen):
         Binding("i", "inbox", "inbox", show=False),
         Binding("a", "alerts", "alerts", show=False),
         Binding("t", "theme", "theme", show=False),
+        Binding("o", "settings", "settings", show=False),
         Binding("v", "run_sandbox", "run", show=False),
         Binding("x", "mod", "mod", show=False),
         Binding("p", "pin_post", "pin", show=False),
@@ -703,7 +764,7 @@ class MainScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Horizontal(
-            Static(Text("enaid v0.1", style=f"bold {TEXT}"), id="brand"),
+            Static(brand_text(), id="brand"),
             Static("", id="who"),
             id="topbar",
         )
@@ -783,10 +844,9 @@ class MainScreen(Screen):
             return 0
 
     def _who_text(self, user: dict[str, Any]) -> Text:
+        """Top-right identity: `@handle [badges]`, no state word or dot."""
         who = Text()
         who.append(f"@{user['username']}", style=f"bold {TEXT}")
-        who.append("  ")
-        who.append_text(presence_text(user))
         who.append_text(badges_text(user, limit=3))
         return who
 
@@ -1234,6 +1294,10 @@ class MainScreen(Screen):
             self.flash("only the author or a moderator can delete that post")
             return
         post_id = post["id"]
+        if not delete_needs_confirmation(self.app.user_settings()):
+            # `confirm_delete` off: `d` removes the post in one keypress
+            self._after_delete(True, post_id)
+            return
         self.app.push_screen(
             ConfirmDeleteModal(post),
             lambda confirmed: self._after_delete(confirmed, post_id),
@@ -1527,6 +1591,18 @@ class MainScreen(Screen):
         self._fingerprint = None
         self.run_worker(self._reload_all(), group="theme")
 
+    def action_settings(self) -> None:
+        """`o`: preferences, the active relay, the build, and log out."""
+        self.app.push_screen(
+            SettingsModal(
+                self.app.user_settings(),
+                host=self.app.db.label,
+                themes=THEME_ORDER,
+                on_apply=self.app.apply_user_settings,
+                on_logout=self.action_logout,
+            )
+        )
+
 
 class EnaidApp(App[None]):
     CSS_PATH = "enaid.tcss"
@@ -1537,6 +1613,7 @@ class EnaidApp(App[None]):
         self.startup_error: str | None = None
         self.operator: dict[str, Any] | None = None
         self._theme_name = DEFAULT_THEME
+        self._settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         try:
             self.db = configure(env_file=env_file)
         except EnaidError as exc:
@@ -1570,13 +1647,41 @@ class EnaidApp(App[None]):
     def cycle_theme(self) -> str:
         """Advance one palette, and remember the choice for next launch."""
         key = self.apply_theme(next_theme(getattr(self, "_theme_name", DEFAULT_THEME)))
-        save_theme_preference(key)
+        self._settings = save_settings({"theme": key})
         return key
+
+    def user_settings(self) -> dict[str, Any]:
+        """A copy of the live preferences, for the [ SETTINGS ] card."""
+        return dict(self._settings)
+
+    def apply_user_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """Persist a settings patch and apply it to the running app."""
+        self._settings = save_settings(settings)
+        self.apply_theme(self._settings["theme"])
+        widgets_module.set_animation_enabled(self._settings["animate_ascii"])
+        self._apply_animation_preferences()
+        return dict(self._settings)
+
+    def _apply_animation_preferences(self) -> None:
+        """Start or freeze the ASCII timers on whichever screen is showing."""
+        if not self.is_running:
+            return
+        screen = self.screen
+        if not isinstance(screen, MainScreen):
+            return
+        if self._settings.get("animate_ascii", True):
+            screen.profile.resume_animation()
+            screen.feed.resume_animation()
+        else:
+            screen.profile.freeze_animation()
+            screen.feed.freeze_animation()
 
     async def on_mount(self) -> None:
         for name in THEME_ORDER:
             self.register_theme(build_theme(name))
-        self.apply_theme(load_theme_preference())
+        self._settings = load_settings()
+        self.apply_theme(self._settings["theme"])
+        widgets_module.set_animation_enabled(self._settings["animate_ascii"])
         try:
             await self.db.connect()
             await self.db.initialize()

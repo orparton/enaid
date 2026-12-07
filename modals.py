@@ -6,10 +6,10 @@ the alerts screen lives here and is imported by ``main.py`` alongside the rest.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from rich.text import Text
-from textual import events
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
@@ -19,7 +19,7 @@ from textual.widgets import Static
 
 from ascii_anim import sanitize_text
 from db import EnaidError
-from widgets import AMBER, MUTED, TEXT
+from widgets import AMBER, APP_VERSION, MUTED, TEXT, ActionLabel
 
 # What each alert kind reads as next to the actor's handle.
 ALERT_VERBS = {
@@ -216,3 +216,170 @@ class AlertsModal(ModalScreen[int | None]):
             )
         except Exception:  # pragma: no cover - the hint is best effort
             pass
+
+
+def switch_label(value: Any) -> str:
+    """`on` / `off` for one boolean preference."""
+    return "on" if bool(value) else "off"
+
+
+class SettingsModal(ModalScreen[None]):
+    """`o`: local preferences, the active relay, the build, and log out.
+
+    Every toggle is applied and written to ``config.json`` the moment it
+    changes, so closing the card never loses a preference. ``on_apply`` is the
+    app's own save hook: it normalises the patch, repaints the theme and
+    starts or freezes the ASCII timers, then hands the result back.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "close", show=False),
+        Binding("o", "close", "close", show=False),
+        Binding("t", "cycle_theme", "theme", show=False),
+        Binding("a", "toggle_animate", "animate", show=False),
+        Binding("c", "toggle_confirm", "confirm", show=False),
+        Binding("l", "logout", "logout", show=False),
+    ]
+
+    def __init__(
+        self,
+        settings: dict[str, Any],
+        *,
+        host: str = "",
+        themes: tuple[str, ...] | None = None,
+        on_apply: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        on_logout: Callable[[], Any] | None = None,
+        version: str = APP_VERSION,
+    ) -> None:
+        super().__init__()
+        self.settings = dict(settings or {})
+        self.host = str(host or "unknown")
+        self.themes = tuple(themes or ())
+        self.version = str(version)
+        self._on_apply = on_apply
+        self._on_logout = on_logout
+
+    # ------------------------------------------------------------------ render
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings-modal", classes="modal"):
+            yield Static(
+                Text(
+                    "local preferences // ~/.config/enaid/config.json",
+                    style=MUTED,
+                ),
+                id="settings-head",
+            )
+            yield ActionLabel(self._theme_label(), widget_id="settings-theme")
+            yield ActionLabel(self._animate_label(), widget_id="settings-animate")
+            yield ActionLabel(self._confirm_label(), widget_id="settings-confirm")
+            yield Static(self._info_text(), id="settings-info")
+            yield ActionLabel(
+                "[ log out ]", widget_id="settings-logout", render_style=AMBER
+            )
+            yield Static(
+                Text(
+                    "t: theme   a: animate ascii   c: confirm delete   "
+                    "l: log out   esc: close",
+                    style=MUTED,
+                ),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#settings-modal", Vertical)
+        box.border_title = Text("[ SETTINGS ]")
+        box.styles.border_title_color = AMBER
+        self.set_focus(None)
+
+    def _theme_label(self) -> str:
+        return f"[ theme: {self.settings.get('theme', 'amber')} ]"
+
+    def _animate_label(self) -> str:
+        return f"[ animate ascii: {switch_label(self.settings.get('animate_ascii', True))} ]"
+
+    def _confirm_label(self) -> str:
+        return f"[ confirm delete: {switch_label(self.settings.get('confirm_delete', True))} ]"
+
+    def _info_text(self) -> Text:
+        info = Text()
+        info.append("build  ", style=MUTED)
+        info.append(f"enaid v{self.version}", style=f"bold {TEXT}")
+        info.append("\nrelay  ", style=MUTED)
+        info.append(self.host, style=TEXT)
+        return info
+
+    def _paint(self) -> None:
+        """Relabel the toggles after a change; safe before the card mounts."""
+        if not self.is_mounted:
+            return
+        for widget_id, label in (
+            ("settings-theme", self._theme_label()),
+            ("settings-animate", self._animate_label()),
+            ("settings-confirm", self._confirm_label()),
+        ):
+            try:
+                button = self.query_one(f"#{widget_id}", ActionLabel)
+            except Exception:  # pragma: no cover - the card is still mounting
+                continue
+            button.label = label
+            button.refresh()
+        try:
+            self.query_one("#settings-info", Static).update(self._info_text())
+        except Exception:  # pragma: no cover - the card is still mounting
+            pass
+
+    # --------------------------------------------------------------- toggles
+
+    def _commit(self) -> None:
+        """Hand the whole settings dict to the app, which saves and applies it."""
+        if self._on_apply is not None:
+            updated = self._on_apply(dict(self.settings))
+            if isinstance(updated, dict):
+                self.settings = updated
+        self._paint()
+
+    def action_toggle_animate(self) -> None:
+        self.settings["animate_ascii"] = not bool(
+            self.settings.get("animate_ascii", True)
+        )
+        self._commit()
+
+    def action_toggle_confirm(self) -> None:
+        self.settings["confirm_delete"] = not bool(
+            self.settings.get("confirm_delete", True)
+        )
+        self._commit()
+
+    def action_cycle_theme(self) -> None:
+        current = str(self.settings.get("theme", "amber"))
+        if self.themes:
+            index = self.themes.index(current) if current in self.themes else 0
+            self.settings["theme"] = self.themes[(index + 1) % len(self.themes)]
+        self._commit()
+
+    @on(ActionLabel.Pressed)
+    def settings_control_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        control_id = str(getattr(event.control, "id", "") or "")
+        actions = {
+            "settings-theme": self.action_cycle_theme,
+            "settings-animate": self.action_toggle_animate,
+            "settings-confirm": self.action_toggle_confirm,
+            "settings-logout": self.action_logout,
+        }
+        action = actions.get(control_id)
+        if action is not None:
+            action()
+
+    # ---------------------------------------------------------------- actions
+
+    def action_logout(self) -> None:
+        """`l`: close the card first, then revoke the session behind it."""
+        callback = self._on_logout
+        self.dismiss(None)
+        if callback is not None:
+            self.call_later(callback)
+
+    def action_close(self) -> None:
+        self.dismiss(None)

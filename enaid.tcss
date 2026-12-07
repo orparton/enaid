@@ -450,6 +450,28 @@ TextArea:focus {
     color: $foreground;
 }
 
+#settings-modal {
+    width: 76;
+}
+
+#settings-head {
+    width: 1fr;
+    height: auto;
+    color: $panel;
+}
+
+#settings-modal ActionLabel {
+    width: 1fr;
+    height: 1;
+}
+
+#settings-info {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: $foreground;
+}
+
 #post-code {
     height: 9;
 }

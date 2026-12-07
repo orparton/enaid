@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "enaid"
-version = "0.3.0"
+version = "0.5.0b0"
 description = "A terminal code-sharing social app: a live feed of snippets, ASCII art and profiles in one TUI."
 readme = "README.md"
 requires-python = ">=3.10"

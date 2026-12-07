@@ -132,6 +132,7 @@ to point at your own relay.
 | `u` | toggle focus to `[ USERS ]` (`enter` inspects a profile, `f` sends/accepts a friend request) |
 | `i` | open `[ INBOX // DMs ]` to read and send private direct messages |
 | `b` | open `[ BADGES ]` to view every earnable lowercase badge and your progress |
+| `o` | open `[ SETTINGS ]`: theme, ASCII animation, delete confirmation, the active relay and build, and `[ log out ]` |
 | `f` | send or accept a friend request with the selected post's author or `[ USERS ]` row |
 | `m` | toggle `[ PROFILE ]` between your own pinned profile and the selected author |
 | `d` | delete your own post, or your reply inside `[ REPLIES ]` (authors or `[owner]`; asks once) |
@@ -145,6 +146,21 @@ the client re-syncs every 8 seconds while you are using it, backs off to every
 keypress or modal submit resumes the fast rate). The relay answers an
 unchanged poll with a version stamp instead of the whole feed, and serves all
 terminals in a colo from one cached snapshot.
+
+## Settings
+
+Press `o` for the `[ SETTINGS ]` card. Every change is written immediately to
+`~/.config/enaid/config.json` (or `$XDG_CONFIG_HOME/enaid/config.json`):
+
+| key | default | effect |
+| --- | --- | --- |
+| `theme` | `amber` | one of `amber`, `matrix`, `cyber`, `dracula`, `mono` (`t` cycles) |
+| `animate_ascii` | `true` | when `false`, ASCII art renders frame 0 once and no animation timer runs (`a` toggles) |
+| `confirm_delete` | `true` | when `false`, `d` deletes a post without the confirmation card (`c` toggles) |
+
+The same card shows the active relay host, the `enaid v0.5.0-beta` build, and
+`[ log out ]` (`l`), which revokes this session and returns to the login
+screen. Unknown keys in `config.json` are preserved.
 
 ## Badges
 
