@@ -25,6 +25,7 @@ from textual.widgets import Input, Static
 import widgets as widgets_module
 from ascii_anim import sanitize_ansi, sanitize_text
 from db import (
+    BANNED_USERNAME_ERROR,
     HANDLE_RE,
     HANDLE_RULE,
     PASSCODE_MIN,
@@ -549,6 +550,25 @@ class LoginScreen(Screen):
                     classes="compact-input",
                 )
                 yield Static("", id="login-error")
+                with Vertical(id="login-appeal"):
+                    yield Static(
+                        Text(
+                            "banned? one appeal, read by a moderator",
+                            style=MUTED,
+                        ),
+                        classes="field-label",
+                    )
+                    yield Input(
+                        placeholder="why should the ban be lifted? (max 280)",
+                        max_length=280,
+                        id="login-appeal-message",
+                        classes="compact-input",
+                    )
+                    yield ActionLabel(
+                        "[ appeal ban ]",
+                        widget_id="login-appeal-go",
+                        classes="github-button",
+                    )
                 yield ActionLabel(
                     "[ LOGIN WITH GITHUB ]",
                     widget_id="login-github",
@@ -576,6 +596,7 @@ class LoginScreen(Screen):
                 Text(f"[+] {self.notice}", style=MUTED)
             )
 
+        self.query_one("#login-appeal", Vertical).styles.display = "none"
         self.query_one("#login-handle", Input).focus()
         await self._show_operators()
 
@@ -607,6 +628,65 @@ class LoginScreen(Screen):
     def _error(self, message: str) -> None:
         self.query_one("#login-error", Static).update(Text(f"[!] {message}", style=TEXT))
 
+    def _show_appeal(self, handle: str) -> None:
+        """A banned handle gets its one appeal, right here on the login card."""
+        try:
+            box = self.query_one("#login-appeal", Vertical)
+        except NoMatches:
+            return
+        box.styles.display = "block"
+        message = self.query_one("#login-appeal-message", Input)
+        message.value = ""
+        message.focus()
+        self.query_one("#login-error", Static).update(
+            Text(
+                f"[!] @{handle} is permanently banned \u2014 you may appeal once",
+                style=TEXT,
+            )
+        )
+
+    def _hide_appeal(self) -> None:
+        try:
+            self.query_one("#login-appeal", Vertical).styles.display = "none"
+        except NoMatches:
+            return
+
+    @on(ActionLabel.Pressed, "#login-appeal-go")
+    async def appeal_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._send_appeal()
+
+    async def _send_appeal(self) -> None:
+        """Submit the one appeal a banned handle may leave."""
+        if self._busy:
+            return
+        handle = self.query_one("#login-handle", Input).value.strip().lstrip("@")
+        if not HANDLE_RE.fullmatch(handle):
+            self._error(HANDLE_RULE)
+            return
+        message = self.query_one("#login-appeal-message", Input).value
+        if not message.strip():
+            self._error("write a short reason for the appeal")
+            return
+
+        self._busy = True
+        try:
+            await self.app.db.submit_appeal(handle, message)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+        finally:
+            self._busy = False
+
+        self.query_one("#login-appeal-message", Input).value = ""
+        self._hide_appeal()
+        self.query_one("#login-error", Static).update(
+            Text(
+                f"[+] appeal sent for @{handle.lower()} // a moderator will review it",
+                style=MUTED,
+            )
+        )
+
     def action_github_login(self) -> None:
         self.app.push_screen(GitHubLoginModal(), self._after_github)
 
@@ -623,6 +703,7 @@ class LoginScreen(Screen):
         """Swap the device-flow token for a signed-in operator."""
         if self._busy:
             return
+        self._hide_appeal()
         self._busy = True
         self.query_one("#login-error", Static).update(Text(""))
         try:
@@ -640,6 +721,9 @@ class LoginScreen(Screen):
     async def handle_login(self, event: Input.Submitted) -> None:
         if event.input.id == "login-handle":
             self.query_one("#login-passcode", Input).focus()
+            return
+        if event.input.id == "login-appeal-message":
+            await self._send_appeal()
             return
         await self._submit()
 
@@ -659,12 +743,17 @@ class LoginScreen(Screen):
             self.query_one("#login-passcode", Input).focus()
             return
 
+        self._hide_appeal()
         self._busy = True
         self.query_one("#login-error", Static).update(Text(""))
         try:
             user = await self.app.db.login_or_register(handle, passcode)
         except (EnaidError, sqlite3.Error) as exc:
-            self._error(str(exc))
+            message = str(exc)
+            if message == BANNED_USERNAME_ERROR:
+                self._show_appeal(handle)
+            else:
+                self._error(message)
             return
         finally:
             self._busy = False

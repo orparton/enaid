@@ -75,7 +75,10 @@ class WallBase(unittest.IsolatedAsyncioTestCase):
 class BanReasonTests(WallBase):
     async def test_the_reason_is_stored_and_published(self):
         await self.backend.ban_user(
-            self.owner["id"], self.bad["id"], "posted fork bomb"
+            self.owner["id"],
+            self.bad["id"],
+            "posted fork bomb",
+            on_wall_of_shame=True,
         )
 
         stored = self.backend.conn.execute(
@@ -94,11 +97,14 @@ class BanReasonTests(WallBase):
             self.owner["id"],
             self.bad["id"],
             "\x1b[31mspam\x1b[0m\n\tand\r\nflood\x07",
+            on_wall_of_shame=True,
         )
         self.assertEqual((await self._wall())[0]["reason"], "spam and flood")
 
     async def test_a_blank_reason_becomes_the_default(self):
-        await self.backend.ban_user(self.owner["id"], self.bad["id"], "  \n\t ")
+        await self.backend.ban_user(
+            self.owner["id"], self.bad["id"], "  \n\t ", on_wall_of_shame=True
+        )
         wall = await self._wall()
         self.assertEqual(wall[0]["reason"], DEFAULT_BAN_REASON)
         self.assertEqual(DEFAULT_BAN_REASON, "violated rules")
@@ -108,13 +114,18 @@ class BanReasonTests(WallBase):
             os.environ, {"ENAID_BLOCKED_TERMS": "badword"}, clear=False
         ):
             await self.backend.ban_user(
-                self.owner["id"], self.bad["id"], "you b4dw0rd"
+                self.owner["id"],
+                self.bad["id"],
+                "you b4dw0rd",
+                on_wall_of_shame=True,
             )
         self.assertEqual((await self._wall())[0]["reason"], DEFAULT_BAN_REASON)
 
     async def test_a_reason_is_cut_to_the_length_limit(self):
         self.assertEqual(normalize_ban_reason("x" * 200), "x" * BAN_REASON_LIMIT)
-        await self.backend.ban_user(self.owner["id"], self.bad["id"], "y" * 200)
+        await self.backend.ban_user(
+            self.owner["id"], self.bad["id"], "y" * 200, on_wall_of_shame=True
+        )
         self.assertEqual(
             len((await self._wall())[0]["reason"]), BAN_REASON_LIMIT
         )
@@ -127,8 +138,12 @@ class BanReasonTests(WallBase):
             accent_color="#ff5f5f",
             passcode="secret4",
         )
-        await self.backend.ban_user(self.owner["id"], self.bad["id"], "spam")
-        await self.backend.ban_user(self.owner["id"], other["id"], "fork bomb")
+        await self.backend.ban_user(
+            self.owner["id"], self.bad["id"], "spam", on_wall_of_shame=True
+        )
+        await self.backend.ban_user(
+            self.owner["id"], other["id"], "fork bomb", on_wall_of_shame=True
+        )
         self.assertEqual(
             [entry["username"] for entry in await self._wall()],
             ["hexwitch", "badactor"],
@@ -144,8 +159,8 @@ class BanReasonTests(WallBase):
             for index in range(BAN_LIST_LIMIT + 5):
                 self.backend.conn.execute(
                     """INSERT INTO banned_usernames
-                         (username, banned_by, reason, banned_at)
-                       VALUES (?, 'owner', '', '2026-01-01 00:00:00')""",
+                         (username, banned_by, reason, banned_at, on_wall_of_shame)
+                       VALUES (?, 'owner', '', '2026-01-01 00:00:00', 1)""",
                     (f"spam_{index:02d}",),
                 )
         wall = await self._wall()
@@ -156,7 +171,9 @@ class BanReasonTests(WallBase):
 
     async def test_a_moderator_ban_also_carries_its_reason(self):
         await self.backend.set_mod(self.owner["id"], self.member["id"], True)
-        await self.backend.ban_user(self.member["id"], self.bad["id"], "harassment")
+        await self.backend.ban_user(
+            self.member["id"], self.bad["id"], "harassment", on_wall_of_shame=True
+        )
         self.assertEqual((await self._wall())[0]["reason"], "harassment")
 
 
@@ -212,7 +229,10 @@ class WallScreenTests(WallBase):
         from widgets import WallOfShameModal
 
         await self.backend.ban_user(
-            self.owner["id"], self.bad["id"], "posted fork bomb"
+            self.owner["id"],
+            self.bad["id"],
+            "posted fork bomb",
+            on_wall_of_shame=True,
         )
         app = self._app(self.member)
         async with app.run_test() as pilot:
@@ -231,7 +251,9 @@ class WallScreenTests(WallBase):
             await pilot.pause()
 
     async def test_the_footer_counts_banned_handles(self):
-        await self.backend.ban_user(self.owner["id"], self.bad["id"], "spam")
+        await self.backend.ban_user(
+            self.owner["id"], self.bad["id"], "spam", on_wall_of_shame=True
+        )
         app = self._app(self.member)
         async with app.run_test() as pilot:
             await pilot.pause()
@@ -266,6 +288,13 @@ class BanReasonMigrationTests(unittest.IsolatedAsyncioTestCase):
                 )
             }
             self.assertIn("reason", columns)
+            self.assertIn("on_wall_of_shame", columns)
+            # a legacy row predates the toggle, so it is quiet until it opts in
+            self.assertEqual(await backend.banned_users(), [])
+            backend.conn.execute(
+                "UPDATE banned_usernames SET on_wall_of_shame = 1"
+            )
+            backend.conn.commit()
             wall = await backend.banned_users()
             self.assertEqual(wall[0]["username"], "badactor")
             self.assertEqual(wall[0]["reason"], DEFAULT_BAN_REASON)

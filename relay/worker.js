@@ -41,8 +41,13 @@
  *   yank_post         {token, post_id}              -> {yanks}, once per user
  *   delete_post       {token, post_id}              author, [mod] or [owner]
  *   pin_post          {token, post_id}              [mod] or [owner]
- *   ban_user          {token, user_id}              [mod] or [owner], never the owner
+ *   ban_user          {token, user_id, reason?, on_wall_of_shame?}
+ *                                                   [mod] or [owner], never the owner
  *   unban_username    {token, username}             [mod] or [owner]
+ *   submit_appeal     {username, message}           no token; one per locked handle
+ *   resolve_appeal    {token, username, approve?}   [mod] or [owner]
+ *   suspend_user      {token, username, duration_minutes, reason?}
+ *   unsuspend_user    {token, username}             [mod] or [owner]
  *   grant_badge       {token, user_id, badge}       [owner] only, custom badges
  *   set_mod           {token, user_id, is_mod}      [owner] only, appoints a [mod]
  *   logout            {token}                       revokes every live session token
@@ -73,6 +78,10 @@ const ACTIONS = new Set([
   "delete_post",
   "ban_user",
   "unban_username",
+  "submit_appeal",
+  "resolve_appeal",
+  "suspend_user",
+  "unsuspend_user",
   "grant_badge",
   "set_mod",
   "create_reply",
@@ -243,6 +252,7 @@ const TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 // Per-isolate rate limits. Cloudflare runs many isolates, so this throttles a
 // single attacker rather than pretending to be a global quota.
 const LOGIN_LIMIT = { max: 5, window: 60 };
+const APPEAL_LIMIT = { max: 3, window: 300 };
 const GITHUB_LOGIN_LIMIT = { max: 10, window: 60 };
 const POST_LIMIT = { max: 10, window: 600 };
 const YANK_LIMIT = { max: 60, window: 60 };
@@ -315,6 +325,14 @@ const BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS";
 const BAN_REASON_MAX = 80;
 const BAN_LIST_LIMIT = 50;
 const DEFAULT_BAN_REASON = "violated rules";
+// An unban appeal: one message per locked handle, up to 280 chars, from a
+// signed-out client. A handle may appeal once while its appeal is pending.
+const APPEAL_MESSAGE_MAX = 280;
+const APPEAL_LIST_LIMIT = 100;
+const APPEAL_REQUIRED_ERROR = "an appeal message is required";
+const APPEAL_NOT_BANNED_ERROR = "that handle is not banned";
+const APPEAL_PENDING_ERROR = "An appeal for this handle is already pending.";
+const APPEAL_MISSING_ERROR = "no pending appeal for that handle";
 // A suspension is a timed mute, not a ban: it expires on its own, it never
 // locks a handle, and it never appears on the Wall of Shame.
 const SUSPEND_MAX_MINUTES = 365 * 24 * 60;
@@ -416,12 +434,20 @@ const SCHEMA = [
      PRIMARY KEY (user_id, friend_id),
      CHECK (user_id != friend_id)
    )`,
-  // handles an [owner] banned for good: the row outlives the account
+  // handles an [owner] banned for good: the row outlives the account.
+  // on_wall_of_shame is opt-in: 0 locks the handle quietly.
   `CREATE TABLE IF NOT EXISTS banned_usernames (
      username TEXT PRIMARY KEY,
      banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
      banned_by TEXT NOT NULL DEFAULT 'owner',
-     reason TEXT DEFAULT ''
+     reason TEXT DEFAULT '',
+     on_wall_of_shame INTEGER DEFAULT 0
+   )`,
+  // one unban appeal per locked handle, written without a session token
+  `CREATE TABLE IF NOT EXISTS ban_appeals (
+     username TEXT PRIMARY KEY,
+     message TEXT NOT NULL,
+     created_at TEXT DEFAULT CURRENT_TIMESTAMP
    )`,
   `CREATE TABLE IF NOT EXISTS post_replies (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -487,6 +513,7 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'`,
   `ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''`,
+  `ALTER TABLE banned_usernames ADD COLUMN on_wall_of_shame INTEGER DEFAULT 0`,
   `ALTER TABLE state_meta ADD COLUMN pending INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE state_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`,
@@ -2160,8 +2187,9 @@ async function readSharedState(env) {
              LIMIT ${REPLIES_LIMIT}`,
     },
     {
-      // the public Wall of Shame (`w`): the newest bans and their reasons
+      // the public Wall of Shame (`w`): only bans that opted in, newest first
       sql: `SELECT username, reason, banned_at FROM banned_usernames
+             WHERE on_wall_of_shame = 1
              ORDER BY banned_at DESC, rowid DESC LIMIT ${BAN_LIST_LIMIT}`,
     },
   ]);
@@ -2334,12 +2362,17 @@ async function getState(env, body = {}, request = null) {
     state.alerts = alerts.rows;
     state.unread_alert_count = badgeCount(alertCount.rows[0]?.total);
     if (isModeratorRow(me.row)) {
-      const [banned, suspended] = await runBatch(env, [
+      const [banned, suspended, appeals] = await runBatch(env, [
         { sql: "SELECT username FROM banned_usernames ORDER BY username" },
         {
           sql: `SELECT username, suspended_until, suspend_reason FROM users
                  WHERE suspended_until > unixepoch()
                  ORDER BY suspended_until ASC LIMIT ${SUSPEND_LIST_LIMIT}`,
+        },
+        {
+          sql: `SELECT username, message, created_at FROM ban_appeals
+                 ORDER BY created_at ASC, username ASC
+                 LIMIT ${APPEAL_LIST_LIMIT}`,
         },
       ]);
       state.banned_usernames = banned.rows.map((row) =>
@@ -2350,6 +2383,11 @@ async function getState(env, body = {}, request = null) {
         suspended_until: badgeCount(row.suspended_until),
         suspend_reason:
           String(row.suspend_reason || "") || DEFAULT_SUSPEND_REASON,
+      }));
+      state.ban_appeals = appeals.rows.map((row) => ({
+        username: String(row.username || ""),
+        message: String(row.message || ""),
+        created_at: String(row.created_at || ""),
       }));
     }
   }
@@ -2777,17 +2815,22 @@ async function banUser(env, body) {
     body.reason,
     DEFAULT_BAN_REASON,
   );
+  // the wall is opt-in: a banned handle stays off it unless the operator says
+  // otherwise, so a quiet ban still locks the handle for good
+  const onWall = Number(body.on_wall_of_shame || 0) === 1 ? 1 : 0;
   await runWrite(env, [
     {
-      // the handle outlives the row: record it, who issued the ban and why,
-      // before the account is removed
-      sql: `INSERT INTO banned_usernames (username, banned_by, reason)
-            VALUES (?, ?, ?)
+      // the handle outlives the row: record it, who issued the ban, why, and
+      // whether it is public, before the account is removed
+      sql: `INSERT INTO banned_usernames
+              (username, banned_by, reason, on_wall_of_shame)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(username) DO NOTHING`,
       args: [
         String(target.username || "").toLowerCase(),
         isOwnerRow(me.row) ? "owner" : "mod",
         reason,
+        onWall,
       ],
     },
     {
@@ -2852,10 +2895,104 @@ async function unbanUsername(env, body) {
 
   const [result] = await runWrite(env, [
     { sql: "DELETE FROM banned_usernames WHERE username = ?", args: [handle] },
+    // lifting the ban settles the pending appeal with it
+    { sql: "DELETE FROM ban_appeals WHERE username = ?", args: [handle] },
   ]);
   if (!result.affected) return fail("that handle is not banned", 404);
 
   return json({ ok: true, username: handle });
+}
+
+/**
+ * Unauthenticated: a banned operator appeals their ban once.
+ *
+ * The handle must be locked and must not already have a pending appeal, so a
+ * banned row cannot be used as a public message board. The message is
+ * sanitized, length-capped and screened like every other submission; the
+ * appeal never unbans anyone by itself.
+ */
+async function submitAppeal(env, body) {
+  const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
+  if (!handle) return fail("a username is required");
+
+  const [banned, pending] = await runBatch(env, [
+    {
+      sql: "SELECT username FROM banned_usernames WHERE username = ?",
+      args: [handle],
+    },
+    { sql: "SELECT 1 FROM ban_appeals WHERE username = ?", args: [handle] },
+  ]);
+  if (!banned.rows.length) return fail(APPEAL_NOT_BANNED_ERROR, 404);
+  if (pending.rows.length) return fail(APPEAL_PENDING_ERROR, 409);
+
+  const message = text(body.message)
+    .replace(/\s+/g, " ")
+    .slice(0, APPEAL_MESSAGE_MAX)
+    .trim();
+  if (!message) return fail(APPEAL_REQUIRED_ERROR);
+  const blocked = await blockedSubmission(env, message);
+  if (blocked) return blocked;
+
+  const [result] = await runWrite(env, [
+    {
+      sql: "INSERT OR IGNORE INTO ban_appeals (username, message) VALUES (?, ?)",
+      args: [handle, message],
+    },
+  ]);
+  if (!result.affected) return fail(APPEAL_PENDING_ERROR, 409);
+  return json({ ok: true, username: handle });
+}
+
+/**
+ * [owner]/[mod]-only: approve an appeal (unban, with the usual provenance
+ * check) or dismiss it while keeping the handle locked.
+ */
+async function resolveAppeal(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isModeratorRow(me.row)) {
+    return fail(
+      "only an [owner] or [mod] can resolve a ban appeal",
+      403,
+      "forbidden",
+    );
+  }
+
+  const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
+  if (!handle) return fail("a username is required");
+
+  const [pending] = await runBatch(env, [
+    { sql: "SELECT 1 FROM ban_appeals WHERE username = ?", args: [handle] },
+  ]);
+  if (!pending.rows.length) return fail(APPEAL_MISSING_ERROR, 404);
+
+  if (Number(body.approve || 0) !== 1) {
+    await runWrite(env, [
+      { sql: "DELETE FROM ban_appeals WHERE username = ?", args: [handle] },
+    ]);
+    return json({ ok: true, username: handle, approved: 0 });
+  }
+
+  // approving is a real unban, so it follows the same provenance rule
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT banned_by FROM banned_usernames WHERE username = ?",
+      args: [handle],
+    },
+  ]);
+  const entry = found.rows[0];
+  if (!entry) return fail("that handle is not banned", 404);
+  const ownerBan = String(entry.banned_by || "owner") === "owner";
+  if (ownerBan && !isOwnerRow(me.row)) {
+    return fail("only an [owner] can lift an owner ban", 403, "forbidden");
+  }
+
+  const [result] = await runWrite(env, [
+    { sql: "DELETE FROM banned_usernames WHERE username = ?", args: [handle] },
+    { sql: "DELETE FROM ban_appeals WHERE username = ?", args: [handle] },
+  ]);
+  if (!result.affected) return fail("that handle is not banned", 404);
+  return json({ ok: true, username: handle, approved: 1 });
 }
 
 /**
@@ -3396,6 +3533,11 @@ export default {
       const limited = rateLimit(`login:${clientIp(request)}`, LOGIN_LIMIT);
       if (!limited.ok) return tooMany(limited, "sign-in attempts");
     }
+    // an appeal is unauthenticated, so the per-IP cap is its only speed bump
+    if (action === "submit_appeal") {
+      const limited = rateLimit(`appeal:${clientIp(request)}`, APPEAL_LIMIT);
+      if (!limited.ok) return tooMany(limited, "appeals");
+    }
 
     try {
       await ensureSchema(env);
@@ -3428,6 +3570,10 @@ export default {
           return await banUser(env, body);
         case "unban_username":
           return await unbanUsername(env, body);
+        case "submit_appeal":
+          return await submitAppeal(env, body);
+        case "resolve_appeal":
+          return await resolveAppeal(env, body);
         case "suspend_user":
           return await suspendUser(env, body);
         case "unsuspend_user":
@@ -3495,6 +3641,8 @@ export {
   resetStateCache,
   sendDm,
   setMod,
+  submitAppeal,
+  resolveAppeal,
   suspendUser,
   toggleBookmark,
   toggleFriend,

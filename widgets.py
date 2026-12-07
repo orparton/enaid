@@ -2466,6 +2466,7 @@ class ModerationModal(ModalScreen[bool]):
         self.me = dict(me)
         self.changed = False
         self._pending_ban = ""
+        self._on_wall = False
         self._suspend_minutes = SUSPEND_PRESETS[0][0]
 
     @property
@@ -2495,6 +2496,11 @@ class ModerationModal(ModalScreen[bool]):
                     classes="compact-input",
                 )
             yield ActionLabel(
+                self._wall_label(),
+                widget_id="mod-ban-wall",
+                render_style=MUTED,
+            )
+            yield ActionLabel(
                 "[ BAN & LOCK USER ]",
                 widget_id="mod-ban-go",
                 classes="github-button",
@@ -2514,6 +2520,11 @@ class ModerationModal(ModalScreen[bool]):
                 widget_id="mod-unban-go",
                 classes="github-button",
             )
+            yield Static(
+                Text("pending unban appeals", style=MUTED), classes="field-label"
+            )
+            with Vertical(id="mod-appeals"):
+                yield Static(Text("loading...", style=MUTED))
             yield Static(
                 Text("timed suspension  //  mute, never erase", style=MUTED),
                 classes="field-label",
@@ -2614,11 +2625,26 @@ class ModerationModal(ModalScreen[bool]):
         box.styles.border_title_color = ACCENT
         self.query_one("#mod-ban", Input).focus()
         self._paint_presets()
+        self._paint_wall()
         self.run_worker(self._reload_mod_lists(), group="mod")
 
     async def _reload_mod_lists(self) -> None:
         await self._reload_banned()
+        await self._reload_appeals()
         await self._reload_suspended()
+
+    def _wall_label(self) -> str:
+        return "[{}] include on wall of shame".format("x" if self._on_wall else " ")
+
+    def _paint_wall(self) -> None:
+        """The opt-in toggle keeps its words; only the box and colour move."""
+        try:
+            button = self.query_one("#mod-ban-wall", ActionLabel)
+        except NoMatches:
+            return
+        button.label = self._wall_label()
+        button.render_style = ACCENT if self._on_wall else MUTED
+        button.refresh()
 
     def _paint_presets(self) -> None:
         """Mark the selected duration: the label text itself never moves."""
@@ -2659,6 +2685,48 @@ class ModerationModal(ModalScreen[bool]):
             body.append("none", style=MUTED)
         self.query_one("#mod-banned", Static).update(body)
 
+    async def _reload_appeals(self) -> None:
+        try:
+            entries = await self.app.db.ban_appeals(self._me_id)
+        except EnaidError as exc:
+            self._note(str(exc))
+            entries = []
+        if not self.is_mounted:
+            return
+        try:
+            box = self.query_one("#mod-appeals", Vertical)
+        except NoMatches:
+            return
+        await box.remove_children()
+        if not entries:
+            await box.mount(Static(Text("none", style=MUTED)))
+            return
+        for entry in entries:
+            await box.mount(self._appeal_row(entry))
+
+    def _appeal_row(self, entry: dict[str, Any]) -> Horizontal:
+        """One appealed handle, its message, and the two ways to settle it."""
+        handle = str(entry.get("username") or "")
+        body = Text()
+        body.append(f"@{handle}", style=f"bold {ACCENT}")
+        body.append(
+            "  " + str(entry.get("message") or ""), style=TEXT
+        )
+        return Horizontal(
+            Static(body, classes="mod-appeal-text"),
+            ActionLabel(
+                "[ unban ]",
+                widget_id=f"appeal-unban-{handle}",
+                classes="github-button mod-appeal-unban",
+            ),
+            ActionLabel(
+                "[ dismiss ]",
+                widget_id=f"appeal-dismiss-{handle}",
+                classes="github-button mod-appeal-dismiss",
+            ),
+            classes="mod-appeal",
+        )
+
     async def _reload_suspended(self) -> None:
         try:
             entries = await self.app.db.suspended_users(self._me_id)
@@ -2682,6 +2750,17 @@ class ModerationModal(ModalScreen[bool]):
                     str(entry.get("suspend_reason") or ""), style=TEXT
                 )
         self.query_one("#mod-suspended", Static).update(body)
+
+    @on(ActionLabel.Pressed, "#mod-ban-wall")
+    def wall_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self._on_wall = not self._on_wall
+        self._paint_wall()
+        self._note(
+            "this ban will appear on the wall of shame"
+            if self._on_wall
+            else "this ban will stay off the wall of shame"
+        )
 
     @on(ActionLabel.Pressed, "#mod-ban-go")
     async def ban_pressed(self, event: ActionLabel.Pressed) -> None:
@@ -2707,15 +2786,22 @@ class ModerationModal(ModalScreen[bool]):
             self._note("no such operator")
             return
         try:
-            await self.app.db.ban_user(self._me_id, int(user["id"]), reason)
+            await self.app.db.ban_user(
+                self._me_id,
+                int(user["id"]),
+                reason,
+                on_wall_of_shame=self._on_wall,
+            )
         except EnaidError as exc:
             self._note(str(exc))
             return
         self.changed = True
         self.query_one("#mod-ban", Input).value = ""
         self.query_one("#mod-ban-reason", Input).value = ""
-        self._note(f"banned @{handle} // handle locked for good", ok=True)
+        suffix = " // on the wall of shame" if self._on_wall else ""
+        self._note(f"banned @{handle} // handle locked{suffix}", ok=True)
         await self._reload_banned()
+        await self._reload_appeals()
 
     @on(ActionLabel.Pressed, "#mod-unban-go")
     async def unban_pressed(self, event: ActionLabel.Pressed) -> None:
@@ -2733,6 +2819,42 @@ class ModerationModal(ModalScreen[bool]):
         self.query_one("#mod-unban", Input).value = ""
         self._note(f"@{lifted} is no longer banned", ok=True)
         await self._reload_banned()
+
+    @on(ActionLabel.Pressed, ".mod-appeal-unban")
+    async def appeal_unban_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._resolve_appeal(event, approve=True)
+
+    @on(ActionLabel.Pressed, ".mod-appeal-dismiss")
+    async def appeal_dismiss_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        await self._resolve_appeal(event, approve=False)
+
+    async def _resolve_appeal(
+        self, event: ActionLabel.Pressed, approve: bool
+    ) -> None:
+        widget_id = event.control.id or ""
+        prefix = "appeal-unban-" if approve else "appeal-dismiss-"
+        handle = widget_id[len(prefix) :] if widget_id.startswith(prefix) else ""
+        if not handle:
+            return
+        try:
+            await self.app.db.resolve_appeal(
+                self._me_id, handle, approve=approve
+            )
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self._note(
+            f"@{handle} is no longer banned"
+            if approve
+            else f"appeal from @{handle} dismissed",
+            ok=True,
+        )
+        self.query_one("#mod-unban", Input).value = ""
+        await self._reload_banned()
+        await self._reload_appeals()
 
     @on(ActionLabel.Pressed, ".suspend-preset")
     def preset_pressed(self, event: ActionLabel.Pressed) -> None:
