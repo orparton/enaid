@@ -989,11 +989,6 @@ def presence_state(last_seen_at: Any, now: float | None = None) -> str:
     return "offline"
 
 
-def presence_label(state: str) -> str:
-    """The bracket tag shown next to a handle."""
-    return {"online": "ONLINE", "idle": "IDLE"}.get(str(state), "OFFLINE")
-
-
 def presence_glyph(state: str) -> str:
     """Green dot, half-lit dot, hollow dot."""
     return {"online": "\u25cf", "idle": "\u25d0"}.get(str(state), "\u25cb")
