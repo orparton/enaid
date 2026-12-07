@@ -3600,6 +3600,86 @@ test("early needs a linked github account", () => {
   assert.ok(!isReservedHandle("alice"));
 });
 
+// ---------------------------------------------------------- post payloads
+
+// A cold session for payload tests only. Each caller gets its own id, so the
+// per-user post rate limit is never shared with the cases above.
+function payloadStub(id) {
+  return tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return meRow({ id: Number(args[0]), username: `payload${id}` });
+    }
+    if (sql.startsWith("INSERT INTO posts")) return { write: true };
+    return null;
+  });
+}
+
+const postWrites = (stub) =>
+  stub.writes.filter((entry) => entry.sql.includes("INSERT INTO posts"));
+
+test("a program post may carry the full 16,000 characters", async () => {
+  const stub = payloadStub(61);
+  try {
+    const response = await createPost(LINK_ENV, {
+      token: sessionToken(61),
+      caption: "one file",
+      code_snippet: "#".repeat(16000),
+      language: "python",
+    });
+    assert.equal(response.status, 200);
+    const writes = postWrites(stub);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].args[2].length, 16000);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a program post above the cap is refused before any write", async () => {
+  const stub = payloadStub(62);
+  try {
+    const response = await createPost(LINK_ENV, {
+      token: sessionToken(62),
+      caption: "too big",
+      code_snippet: "x".repeat(16001),
+      language: "python",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(data.ok, false);
+    assert.equal(data.error, "Post exceeds maximum length (16,000 chars)");
+    assert.equal(postWrites(stub).length, 0, "an oversized post is never written");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a random post keeps its shorter 2,000 character ceiling", async () => {
+  const stub = payloadStub(63);
+  try {
+    const short = await createPost(LINK_ENV, {
+      token: sessionToken(63),
+      caption: "note",
+      code_snippet: "y".repeat(2000),
+      language: "random",
+    });
+    assert.equal(short.status, 200);
+
+    const big = await createPost(LINK_ENV, {
+      token: sessionToken(63),
+      caption: "note",
+      code_snippet: "y".repeat(2001),
+      language: "random",
+    });
+    const data = await big.json();
+    assert.equal(big.status, 400);
+    assert.equal(data.error, "Post exceeds maximum length (2,000 chars)");
+    assert.equal(postWrites(stub).length, 1, "only the accepted post is stored");
+  } finally {
+    stub.restore();
+  }
+});
+
 // ------------------------------------------------------------- suspensions
 
 const unixNow = () => Math.floor(Date.now() / 1000);

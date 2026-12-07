@@ -17,7 +17,7 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
-from ascii_anim import sanitize_text
+from ascii_anim import sanitize_ansi, sanitize_text
 from db import EnaidError
 import widgets
 from widgets import APP_VERSION, ActionLabel
@@ -219,6 +219,138 @@ class AlertsModal(ModalScreen[int | None]):
             pass
 
 
+# What the viewer's quick buttons hand back to the main screen; the screen
+# then presses the matching hotkey, so the two paths never diverge.
+VIEWER_ACTIONS = frozenset({"yank", "save", "run", "replies"})
+
+
+class PostViewerModal(ModalScreen[str | None]):
+    """`enter` on a feed card: the whole post, scrollable and untruncated.
+
+    A card in [ FEED ] collapses after twelve lines, so this is where a long
+    program or art post is actually read. The buttons and hotkeys both close
+    the card with the name of one action; ``main`` performs it on the same
+    selected post, which is what keeps `y`/`s`/`v` operating on the full body.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "close", show=False),
+        Binding("y", "yank", "yank", show=False),
+        Binding("s", "save", "save", show=False),
+        Binding("v", "run", "run", show=False),
+        Binding("r", "replies", "replies", show=False),
+    ]
+
+    def __init__(self, post: dict[str, Any], me: dict[str, Any] | None = None) -> None:
+        super().__init__()
+        self.post = dict(post)
+        self.me = dict(me or {})
+
+    @property
+    def code(self) -> str:
+        """The stored body, always whole: the card's preview never writes back."""
+        return str(self.post.get("code_snippet") or "")
+
+    def compose(self) -> ComposeResult:
+        caption = sanitize_text(str(self.post.get("caption") or "")).strip()
+        with Vertical(id="viewer-modal", classes="modal"):
+            yield Static(self._meta(), id="viewer-meta")
+            yield Static(
+                Text(caption, style=widgets.TEXT)
+                if caption
+                else Text("(no caption)", style=widgets.MUTED),
+                id="viewer-caption",
+            )
+            with VerticalScroll(id="viewer-body"):
+                yield Static(self._body(), id="viewer-code")
+            with Horizontal(id="viewer-actions"):
+                yield ActionLabel(
+                    "[ yank (y) ]", widget_id="viewer-yank", classes="github-button"
+                )
+                yield ActionLabel(
+                    "[ save file (s) ]",
+                    widget_id="viewer-save",
+                    classes="github-button",
+                )
+                yield ActionLabel(
+                    "[ run sandbox (v) ]",
+                    widget_id="viewer-run",
+                    classes="github-button",
+                )
+                yield ActionLabel(
+                    "[ replies (r) ]",
+                    widget_id="viewer-replies",
+                    classes="github-button",
+                )
+            yield Static(
+                Text(
+                    f"{len(self.code.splitlines())} lines   "
+                    "esc: close   y: yank   s: save   v: run   r: replies",
+                    style=widgets.MUTED,
+                ),
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#viewer-modal", Vertical)
+        handle = sanitize_text(str(self.post.get("username") or "unknown"))
+        box.border_title = Text(f"[ POST VIEWER // @{handle} ]")
+        box.styles.border_title_color = widgets.ACCENT
+
+    def _meta(self) -> Text:
+        """Author, badges, tag and the counts a card shows, all in one line."""
+        post = self.post
+        line = Text()
+        line.append(
+            f"@{sanitize_text(str(post.get('username') or 'unknown'))}",
+            style=f"bold {widgets.TEXT}",
+        )
+        line.append_text(
+            widgets.badges_text({"badges": post.get("author_badges") or []})
+        )
+        line.append(f"  [{widgets.post_tag(post)}]", style=widgets.TEXT)
+        line.append(f"  {widgets.yank_badge(post)}", style=widgets.MUTED)
+        line.append(f"  {widgets.reply_badge(post)}", style=widgets.MUTED)
+        when = sanitize_text(str(post.get("created_at") or ""))[:16]
+        if when:
+            line.append(f"  {when}", style=widgets.MUTED)
+        if widgets.pinned(post):
+            line.append("  [pinned]", style=f"bold {widgets.PRIMARY}")
+        if int(post.get("bookmarked") or 0):
+            line.append("  [saved]", style=f"bold {widgets.ACCENT}")
+        return line
+
+    def _body(self) -> Any:
+        """The full body: art keeps its colour, code keeps its lexer."""
+        if widgets.post_tag(self.post) == "ascii":
+            return Text.from_ansi(sanitize_ansi(self.code))
+        return widgets.code_syntax(
+            self.code, str(self.post.get("language") or ""), wrap=True
+        )
+
+    @on(ActionLabel.Pressed)
+    def _pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        choice = str(event.control.id or "").replace("viewer-", "", 1)
+        if choice in VIEWER_ACTIONS:
+            self.dismiss(choice)
+
+    def action_yank(self) -> None:
+        self.dismiss("yank")
+
+    def action_save(self) -> None:
+        self.dismiss("save")
+
+    def action_run(self) -> None:
+        self.dismiss("run")
+
+    def action_replies(self) -> None:
+        self.dismiss("replies")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 def switch_label(value: Any) -> str:
     """`on` / `off` for one boolean preference."""
     return "on" if bool(value) else "off"
@@ -235,6 +367,7 @@ QUICK_ACTIONS = (
     ("mod", "[ mod console (x) ]"),
 )
 POST_HOTKEYS = (
+    ("enter", "inspect"),
     ("f", "friend"),
     ("s", "save"),
     ("*", "bookmark"),
