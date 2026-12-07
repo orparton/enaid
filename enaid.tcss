@@ -57,7 +57,8 @@ Screen {
     border: solid $primary;
     border-title-align: left;
     border-title-color: $accent;
-    background: $surface;
+    /* every panel keeps the same pure-black canvas, whatever the phosphor */
+    background: #000000;
     padding: 0 1;
     overflow-x: hidden;
     overflow-y: auto;

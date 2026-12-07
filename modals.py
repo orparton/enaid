@@ -19,7 +19,8 @@ from textual.widgets import Static
 
 from ascii_anim import sanitize_text
 from db import EnaidError
-from widgets import AMBER, APP_VERSION, MUTED, TEXT, ActionLabel
+import widgets
+from widgets import APP_VERSION, ActionLabel
 
 # What each alert kind reads as next to the actor's handle.
 ALERT_VERBS = {
@@ -36,18 +37,18 @@ def alert_line(alert: dict[str, Any], selected: bool = False) -> Text:
     actor = sanitize_text(str(alert.get("actor_username") or "someone"))
     kind = str(alert.get("kind") or "")
     line = Text()
-    line.append("> " if selected else "  ", style=AMBER)
-    line.append("[!] " if unread else "[ ] ", style=AMBER if unread else MUTED)
-    line.append(f"@{actor}", style=f"bold {TEXT}")
-    line.append(f"  {ALERT_VERBS.get(kind, kind)}", style=MUTED)
+    line.append("> " if selected else "  ", style=widgets.PRIMARY)
+    line.append("[!] " if unread else "[ ] ", style=widgets.PRIMARY if unread else widgets.MUTED)
+    line.append(f"@{actor}", style=f"bold {widgets.TEXT}")
+    line.append(f"  {ALERT_VERBS.get(kind, kind)}", style=widgets.MUTED)
     snippet = sanitize_text(str(alert.get("snippet") or ""))
     if snippet:
-        line.append(f'  "{snippet}"', style=TEXT)
+        line.append(f'  "{snippet}"', style=widgets.TEXT)
     when = sanitize_text(str(alert.get("created_at") or ""))[:16]
     if when:
-        line.append(f"  {when}", style=MUTED)
+        line.append(f"  {when}", style=widgets.MUTED)
     if int(alert.get("post_id") or 0):
-        line.append("  [post]", style=AMBER)
+        line.append("  [post]", style=widgets.PRIMARY)
     return line
 
 
@@ -110,14 +111,14 @@ class AlertsModal(ModalScreen[int | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="alerts-modal", classes="modal"):
             yield Static(
-                Text("replies, yanks, mentions and friend requests", style=MUTED),
+                Text("replies, yanks, mentions and friend requests", style=widgets.MUTED),
                 id="alerts-head",
             )
             yield VerticalScroll(id="alerts-list")
             yield Static(
                 Text(
                     "j/k: browse   enter: open post   click: open   esc: close",
-                    style=MUTED,
+                    style=widgets.MUTED,
                 ),
                 classes="modal-hint",
             )
@@ -125,7 +126,7 @@ class AlertsModal(ModalScreen[int | None]):
     def on_mount(self) -> None:
         box = self.query_one("#alerts-modal", Vertical)
         box.border_title = Text("[ ALERTS ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = widgets.ACCENT
         self.set_focus(None)
         self.run_worker(self._load(), group="alerts")
 
@@ -155,7 +156,7 @@ class AlertsModal(ModalScreen[int | None]):
         if not self._alerts:
             await listing.mount(
                 Static(
-                    Text("no alerts yet. post, reply and @mention away.", style=MUTED),
+                    Text("no alerts yet. post, reply and @mention away.", style=widgets.MUTED),
                     classes="alert-row",
                 )
             )
@@ -212,7 +213,7 @@ class AlertsModal(ModalScreen[int | None]):
     def _note(self, message: str) -> None:
         try:
             self.query_one(".modal-hint", Static).update(
-                Text(f"[!] {sanitize_text(message)}", style=TEXT)
+                Text(f"[!] {sanitize_text(message)}", style=widgets.TEXT)
             )
         except Exception:  # pragma: no cover - the hint is best effort
             pass
@@ -266,7 +267,7 @@ class SettingsModal(ModalScreen[None]):
             yield Static(
                 Text(
                     "local preferences // ~/.config/enaid/config.json",
-                    style=MUTED,
+                    style=widgets.MUTED,
                 ),
                 id="settings-head",
             )
@@ -275,13 +276,13 @@ class SettingsModal(ModalScreen[None]):
             yield ActionLabel(self._confirm_label(), widget_id="settings-confirm")
             yield Static(self._info_text(), id="settings-info")
             yield ActionLabel(
-                "[ log out ]", widget_id="settings-logout", render_style=AMBER
+                "[ log out ]", widget_id="settings-logout", render_style=widgets.ACCENT
             )
             yield Static(
                 Text(
                     "t: theme   a: animate ascii   c: confirm delete   "
                     "l: log out   esc: close",
-                    style=MUTED,
+                    style=widgets.MUTED,
                 ),
                 classes="modal-hint",
             )
@@ -289,7 +290,7 @@ class SettingsModal(ModalScreen[None]):
     def on_mount(self) -> None:
         box = self.query_one("#settings-modal", Vertical)
         box.border_title = Text("[ SETTINGS ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = widgets.ACCENT
         self.set_focus(None)
 
     def _theme_label(self) -> str:
@@ -303,10 +304,10 @@ class SettingsModal(ModalScreen[None]):
 
     def _info_text(self) -> Text:
         info = Text()
-        info.append("build  ", style=MUTED)
-        info.append(f"enaid v{self.version}", style=f"bold {TEXT}")
-        info.append("\nrelay  ", style=MUTED)
-        info.append(self.host, style=TEXT)
+        info.append("build  ", style=widgets.MUTED)
+        info.append(f"enaid v{self.version}", style=f"bold {widgets.TEXT}")
+        info.append("\nrelay  ", style=widgets.MUTED)
+        info.append(self.host, style=widgets.TEXT)
         return info
 
     def _paint(self) -> None:
@@ -331,15 +332,19 @@ class SettingsModal(ModalScreen[None]):
         # a live theme change repaints the card's own frame and accent
         try:
             box = self.query_one("#settings-modal", Vertical)
-            box.styles.border_title_color = AMBER
+            box.styles.border_title_color = widgets.ACCENT
         except Exception:  # pragma: no cover - the card is still mounting
             pass
         try:
             logout = self.query_one("#settings-logout", ActionLabel)
-            logout.render_style = AMBER
+            logout.render_style = widgets.ACCENT
             logout.refresh()
         except Exception:  # pragma: no cover - the card is still mounting
             pass
+
+    def refresh_theme(self) -> None:
+        """A palette switch under the open card repaints its own frame."""
+        self._paint()
 
     # --------------------------------------------------------------- toggles
 
