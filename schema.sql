@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS users (
     -- derived from the age of last_seen_at, never stored as an online flag.
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     activity TEXT NOT NULL DEFAULT '',
+    -- a timed mute set by the [owner] or a [mod]: the unix second it expires
+    -- at (0 = not suspended) and the one-line reason the muted operator sees.
+    -- Suspensions never touch banned_usernames and never reach the wall.
+    suspended_until INTEGER DEFAULT 0,
+    suspend_reason TEXT DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
 );
 
@@ -78,11 +83,13 @@ CREATE TABLE IF NOT EXISTS post_bookmarks (
 -- Handles a moderator banned for good. The row outlives the account: banned
 -- operators may never register the same handle again, by passcode or github.
 -- banned_by records who issued it ('owner' or 'mod'), so a [mod] can only lift
--- bans a [mod] issued; the safe default for legacy rows is 'owner'.
+-- bans a [mod] issued; the safe default for legacy rows is 'owner'. `reason`
+-- is the one public line the Wall of Shame (`w`) shows beside the handle.
 CREATE TABLE IF NOT EXISTS banned_usernames (
     username TEXT PRIMARY KEY,
     banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    banned_by TEXT NOT NULL DEFAULT 'owner'
+    banned_by TEXT NOT NULL DEFAULT 'owner',
+    reason TEXT DEFAULT ''
 );
 
 -- Comments on a post. A reply belongs to one post and one author, and can

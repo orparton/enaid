@@ -48,6 +48,7 @@ from widgets import (
     InboxModal,
     MUTED,
     ModerationModal,
+    WallOfShameModal,
     filter_posts,
     post_kind,
     presence_text,
@@ -81,7 +82,8 @@ def brand_text() -> Text:
 # next to the peer list (it is too short, or too narrow to fit the art), so
 # the compact layout takes over.
 COMPACT_HEIGHT = 40
-COMPACT_WIDTH = 110
+# the footer's worst case -- all three badges in double digits -- is 120
+COMPACT_WIDTH = 120
 
 # How often the feed and peer list re-check the backend for other machines.
 # Eight seconds stays responsive, and the relay serves every terminal in a
@@ -409,6 +411,7 @@ KEYBINDS = [
     ("y", "yank"),
     ("i", "inbox"),
     ("a", "alerts"),
+    ("w", "shame"),
     ("o", "settings"),
     ("q", "quit"),
 ]
@@ -425,10 +428,10 @@ SETTINGS_ACTIONS = {
 }
 
 
-def keybar_text(unread: int = 0, alerts: int = 0) -> Text:
-    """The footer: the daily keys, plus the live inbox and alert counts."""
-    counts = {"i": unread, "a": alerts}
-    labels = {"i": "inbox", "a": "alerts"}
+def keybar_text(unread: int = 0, alerts: int = 0, banned: int = 0) -> Text:
+    """The footer: the daily keys, plus the live unread, alert and ban counts."""
+    counts = {"i": unread, "a": alerts, "w": banned}
+    labels = {"i": "inbox", "a": "alerts", "w": "shame"}
     bar = Text()
     for index, (keys, label) in enumerate(KEYBINDS):
         if index:
@@ -446,6 +449,7 @@ def _fingerprint(
     peers: list[dict[str, Any]],
     unread: int = 0,
     alerts: int = 0,
+    banned: int = 0,
 ) -> tuple[Any, ...]:
     """One comparable value for a whole view of the world.
 
@@ -465,6 +469,7 @@ def _fingerprint(
         tuple(sorted(_post_ids(me.get("bookmarked_post_ids")))),
         int(unread or 0),
         int(alerts or 0),
+        int(banned or 0),
         tuple(
             (
                 post["id"],
@@ -562,8 +567,6 @@ class LoginScreen(Screen):
         self.query_one("#login-box", Vertical).border_title = Text("[ ENAID // LOGIN ]")
 
         tag = Text()
-        tag.append("backend  ", style=MUTED)
-        tag.append(self.app.db.label, style=TEXT)
         if self.app.startup_error:
             tag.append("\n[!] ", style=TEXT)
             tag.append(self.app.startup_error, style=MUTED)
@@ -697,6 +700,7 @@ class MainScreen(Screen):
         Binding("o", "settings", "settings", show=False),
         Binding("v", "run_sandbox", "run", show=False),
         Binding("x", "mod", "mod", show=False),
+        Binding("w", "shame", "shame", show=False),
         Binding("p", "pin_post", "pin", show=False),
         Binding("u", "focus_users", "users", show=False),
         Binding("slash", "search", "search", show=False),
@@ -735,6 +739,8 @@ class MainScreen(Screen):
         # unread DMs and alerts, shown in the footer and refreshed every tick
         self._unread = 0
         self._alerts = 0
+        # public Wall of Shame size, shown as `w:shame (N)` in the footer
+        self._banned = 0
         # adaptive polling: full speed while the keyboard is in use, slower
         # once nobody has touched it for a while
         self._sync_timer: Any = None
@@ -831,7 +837,7 @@ class MainScreen(Screen):
         """Repaint the footer, including the live inbox and alert counts."""
         try:
             self.query_one("#keybar", Static).update(
-                keybar_text(self._unread, self._alerts)
+                keybar_text(self._unread, self._alerts, self._banned)
             )
         except NoMatches:
             pass
@@ -845,6 +851,13 @@ class MainScreen(Screen):
     async def _alert_count(self, me_id: int) -> int:
         try:
             return max(0, int(await self.app.db.unread_alert_count(int(me_id))))
+        except EnaidError:
+            return 0
+
+    async def _banned_count(self) -> int:
+        """The public Wall of Shame size: every signed-in caller may read it."""
+        try:
+            return len(await self.app.db.banned_users())
         except EnaidError:
             return 0
 
@@ -885,9 +898,10 @@ class MainScreen(Screen):
         self._peers = peers
         self._unread = await self._unread_count(me["id"])
         self._alerts = await self._alert_count(me["id"])
+        self._banned = await self._banned_count()
         self.app.set_operator(me)
         self._fingerprint = _fingerprint(
-            me, posts, peers, self._unread, self._alerts
+            me, posts, peers, self._unread, self._alerts, self._banned
         )
         self.query_one("#who", Static).update(self._who_text(me))
         await self.feed.load(self._visible(posts), select_id=select_id)
@@ -913,10 +927,11 @@ class MainScreen(Screen):
         if me is not None:
             self._unread = await self._unread_count(me["id"])
             self._alerts = await self._alert_count(me["id"])
+            self._banned = await self._banned_count()
             self._peers = await db.list_users(me["id"])
             peers = self._peers
             self._fingerprint = _fingerprint(
-                me, posts, peers, self._unread, self._alerts
+                me, posts, peers, self._unread, self._alerts, self._banned
             )
         if flash:
             self.flash(flash)
@@ -935,8 +950,9 @@ class MainScreen(Screen):
         self._peers = peers
         await self._load_peers(peers)
         await self._sync_profile()
+        self._banned = await self._banned_count()
         self._fingerprint = _fingerprint(
-            me, await db.list_posts(), peers, self._unread, self._alerts
+            me, await db.list_posts(), peers, self._unread, self._alerts, self._banned
         )
 
     # --------------------------------------------------------------- live sync
@@ -989,8 +1005,11 @@ class MainScreen(Screen):
             peers = await db.list_users(me["id"])
             unread = await self._unread_count(me["id"])
             alerts = await self._alert_count(me["id"])
+            banned = await self._banned_count()
 
-            fingerprint = _fingerprint(me, posts, peers, unread, alerts)
+            fingerprint = _fingerprint(
+                me, posts, peers, unread, alerts, banned
+            )
             if fingerprint == self._fingerprint:
                 self._sync_error = None
                 return
@@ -1003,6 +1022,7 @@ class MainScreen(Screen):
             self._peers = peers
             self._unread = unread
             self._alerts = alerts
+            self._banned = banned
             self.app.set_operator(me)
             self.query_one("#who", Static).update(self._who_text(me))
             await self.feed.load(self._visible(posts), select_id=select_id)
@@ -1568,6 +1588,14 @@ class MainScreen(Screen):
         else:
             self._set_keybar()
 
+    def action_shame(self) -> None:
+        """`w`: the public [ WALL OF SHAME ] -- every signed-in operator reads it."""
+        self.app.push_screen(WallOfShameModal(), self._after_shame)
+
+    def _after_shame(self, _result: None = None) -> None:
+        self._note_activity()
+        self._set_keybar()
+
     # --------------------------------------------------------------- v0.4
 
     def action_alerts(self) -> None:
@@ -1597,11 +1625,10 @@ class MainScreen(Screen):
         self.run_worker(self._reload_all(), group="theme")
 
     def action_settings(self) -> None:
-        """`o`: preferences, quick actions, the active relay, and log out."""
+        """`o`: preferences, quick actions, the build, and log out."""
         self.app.push_screen(
             SettingsModal(
                 self.app.user_settings(),
-                host=self.app.db.label,
                 themes=THEME_ORDER,
                 on_apply=self.app.apply_user_settings,
                 on_logout=self.action_logout,

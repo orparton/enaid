@@ -200,7 +200,6 @@ class SettingsBehaviourTests(unittest.TestCase):
 
         card = modals.SettingsModal(
             {"theme": "amber", "animate_ascii": True, "confirm_delete": True},
-            host="relay.test",
             themes=main.THEME_ORDER,
             on_apply=on_apply,
         )
@@ -218,15 +217,15 @@ class SettingsBehaviourTests(unittest.TestCase):
 
     def test_the_modal_labels_read_the_switches_and_version(self):
         card = modals.SettingsModal(
-            {"theme": "cyber", "animate_ascii": False, "confirm_delete": True},
-            host="relay.test",
+            {"theme": "cyber", "animate_ascii": False, "confirm_delete": True}
         )
         self.assertEqual(card._theme_label(), "[ theme: cyber ]")
         self.assertEqual(card._animate_label(), "[ animate ascii: off ]")
         self.assertEqual(card._confirm_label(), "[ confirm delete: on ]")
         info = card._info_text().plain
         self.assertIn("enaid v0.5.0-beta", info)
-        self.assertIn("relay.test", info)
+        # the hostname is deliberately not shown anywhere in the UI
+        self.assertNotIn("relay", info.lower())
 
 
 class SettingsCardApp(App):
@@ -243,7 +242,6 @@ class SettingsCardApp(App):
         self.push_screen(
             modals.SettingsModal(
                 {"theme": "amber", "animate_ascii": True, "confirm_delete": True},
-                host="relay.test",
                 themes=main.THEME_ORDER,
                 moderator=self.moderator,
             ),

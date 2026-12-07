@@ -37,7 +37,8 @@ confirm that you are at least 13 years old.
 | yanks: one row per operator and post | `post_yanks` | only totals and earned badges are shown; who yanked what is not exposed |
 | friendships: requester, addressee, `pending`/`accepted` | `friendships` | included in the feed snapshot |
 | direct messages: sender, recipient, body, read flag, timestamp | `direct_messages` | returned only to the sender and recipient; never in the public snapshot |
-| banned handles (only when an `[owner]` bans someone) | `banned_usernames` | handle only; outlives the banned account |
+| banned handles and their ban reason (only when an `[owner]` or `[mod]` bans someone) | `banned_usernames` | handle, reason and ban date are public in the `[ WALL OF SHAME ]`; outlives the banned account |
+| a timed suspension: expiry and reason (only when an `[owner]` or `[mod]` mutes someone) | `users.suspended_until`, `users.suspend_reason` | returned only on your own profile and in the `[mod]` console; never in the public snapshot or `[ WALL OF SHAME ]`, and it clears itself when it expires |
 
 The public `get_state` snapshot contains up to 60 posts, 100 users, 100
 replies and 400 friendship edges, and strips `passcode_hash` before anything
@@ -109,5 +110,5 @@ delete `enaid.db` to erase everything stored there. GitHub sign-in is the only
 network call in this mode, and only if you choose it.
 
 Deleting an account does not remove a handle an `[owner]` previously banned
-(`banned_usernames` holds the handle only), and it does not affect posts,
-messages or friendships belonging to other operators.
+(`banned_usernames` keeps the handle and the public ban reason), and it does not
+affect posts, messages or friendships belonging to other operators.
