@@ -93,6 +93,32 @@ class PresenceTests(unittest.TestCase):
         for word in ("ONLINE", "IDLE", "OFFLINE", "\u25cf"):
             self.assertNotIn(word, who)
 
+    def test_profile_meta_prints_no_empty_status_brackets(self):
+        user = {
+            "username": "orparton",
+            "status": "",
+            "bio": "",
+            "badges": [],
+            "last_seen_at": int(time.time()),
+            "activity": "",
+        }
+        line = widgets.profile_meta_text(user, 0, "#ffb000").plain
+        self.assertNotIn("[", line)
+        self.assertIn("\u2022 0 friends", line)
+
+    def test_profile_meta_brackets_a_real_status(self):
+        user = {
+            "username": "orparton",
+            "status": "building a bucket",
+            "bio": "",
+            "badges": [],
+            "last_seen_at": int(time.time()),
+            "activity": "",
+        }
+        line = widgets.profile_meta_text(user, 3, "#ffb000").plain
+        self.assertIn("[ building a bucket ]", line)
+        self.assertIn("\u2022 3 friends", line)
+
     def test_peer_row_shows_presence_activity_and_custom_status(self):
         now = time.time()
         peer = {
@@ -393,6 +419,23 @@ class ThemeTests(unittest.TestCase):
             palette = main.THEMES[name]
             for slot in ("background", "surface", "text", "muted", "accent"):
                 self.assertRegex(palette[slot], r"^#[0-9a-fA-F]{6}$")
+
+    def test_every_palette_stays_legible_on_its_background(self):
+        def luminance(colour: str) -> float:
+            red, green, blue = (
+                int(colour[offset : offset + 2], 16) / 255 for offset in (1, 3, 5)
+            )
+            return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+        for name in main.THEME_ORDER:
+            palette = main.THEMES[name]
+            background = luminance(palette["background"])
+            for slot in ("text", "muted", "accent"):
+                self.assertGreaterEqual(
+                    luminance(palette[slot]) - background,
+                    0.25,
+                    f"{name}.{slot} is too dark for its background",
+                )
 
     def test_cycling_wraps_after_mono(self):
         self.assertEqual(main.next_theme("amber"), "matrix")
