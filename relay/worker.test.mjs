@@ -30,7 +30,9 @@ import worker, {
   pinPost,
   resetStateCache,
   sendDm,
+  resolveAppeal,
   setMod,
+  submitAppeal,
   suspendUser,
   toggleBookmark,
   toggleFriend,
@@ -1262,6 +1264,270 @@ test("unban_username reports a handle that was never banned", async () => {
       username: "nobody",
     });
     assert.equal(response.status, 404);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ------------------------------------------------ wall opt-in & appeals
+
+test("a ban stays off the wall unless the caller opts in", async () => {
+  const stub = stubBanTarget({
+    id: 3,
+    username: "crt_kid",
+    is_owner: 0,
+    is_mod: 0,
+  });
+  try {
+    await banUser(LINK_ENV, { token: sessionToken(7), user_id: 3 });
+    let recorded = stub.writes
+      .filter((write) => write.sql.includes("INSERT INTO banned_usernames"))
+      .pop();
+    assert.equal(Number(recorded.args[3]), 0, "a quiet ban is the default");
+
+    await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+      on_wall_of_shame: 1,
+    });
+    recorded = stub.writes
+      .filter((write) => write.sql.includes("INSERT INTO banned_usernames"))
+      .pop();
+    assert.equal(Number(recorded.args[3]), 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_state publishes only wall-flagged bans", async () => {
+  const stub = tursoStub(() => ({ cols: [], rows: [] }));
+  try {
+    await getState(LINK_ENV, {});
+    const read = stub.reads.find((entry) =>
+      entry.sql.includes("FROM banned_usernames"),
+    );
+    assert.ok(read, "the public wall query is issued");
+    assert.match(read.sql, /on_wall_of_shame = 1/);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an appeal needs a locked handle", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.startsWith("SELECT username FROM banned_usernames")) {
+      return { cols: ["username"], rows: [] };
+    }
+    return null;
+  });
+  try {
+    const response = await submitAppeal(LINK_ENV, {
+      username: "crt_kid",
+      message: "let me back in",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 404);
+    assert.equal(data.error, "that handle is not banned");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a handle may appeal only once", async () => {
+  let pending = false;
+  const messages = [];
+  const stub = tursoStub((sql, args) => {
+    if (sql.startsWith("SELECT username FROM banned_usernames")) {
+      return { cols: ["username"], rows: [[textCell("badactor")]] };
+    }
+    if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
+      return pending
+        ? { cols: ["1"], rows: [[intCell(1)]] }
+        : { cols: ["1"], rows: [] };
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO ban_appeals")) {
+      messages.push(args[1]);
+      pending = true;
+      return { write: true };
+    }
+    return null;
+  });
+  try {
+    let response = await submitAppeal(LINK_ENV, {
+      username: "@BadActor",
+      message: "it was a mistake",
+    });
+    assert.equal(response.status, 200);
+
+    response = await submitAppeal(LINK_ENV, {
+      username: "badactor",
+      message: "please",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 409);
+    assert.equal(data.error, "An appeal for this handle is already pending.");
+    assert.deepEqual(messages, ["it was a mistake"]);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an appeal is sanitized, capped and filtered", async () => {
+  const stub = tursoStub((sql, args) => {
+    if (sql.startsWith("SELECT username FROM banned_usernames")) {
+      return { cols: ["username"], rows: [[textCell("badactor")]] };
+    }
+    if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
+      return { cols: ["1"], rows: [] };
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO ban_appeals")) {
+      return { write: true };
+    }
+    return null;
+  });
+  try {
+    let response = await submitAppeal(LINK_ENV, {
+      username: "badactor",
+      message: "\u001b[31mmisclicked\u001b[0m\n\tand sorry" + "x".repeat(400),
+    });
+    assert.equal(response.status, 200);
+    const recorded = stub.writes.find((write) =>
+      write.sql.includes("INTO ban_appeals"),
+    );
+    assert.match(recorded.args[1], /^misclicked and sorryx/);
+    assert.ok(recorded.args[1].length <= 280);
+    assert.ok(!recorded.args[1].includes("\u001b"));
+
+    response = await submitAppeal(
+      { ...LINK_ENV, ENAID_BLOCKED_TERMS: "badword" },
+      { username: "badactor", message: "you b4dw0rd" },
+    );
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "blocked");
+
+    response = await submitAppeal(LINK_ENV, {
+      username: "badactor",
+      message: "   ",
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, "an appeal message is required");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("resolve_appeal dismisses the appeal but keeps the ban", async () => {
+  const stub = stubModRows(
+    { "7": { id: 7, username: "hexwitch", is_mod: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
+        return { cols: ["1"], rows: [[intCell(1)]] };
+      }
+      if (sql.startsWith("DELETE FROM ban_appeals")) return { write: true };
+      return null;
+    },
+  );
+  try {
+    const response = await resolveAppeal(LINK_ENV, {
+      token: sessionToken(7),
+      username: "@badactor",
+      approve: 0,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.approved, 0);
+    assert.equal(stub.writes.length, 1);
+    assert.match(stub.writes[0].sql, /DELETE FROM ban_appeals/);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("resolve_appeal approves a mod ban and lifts it", async () => {
+  const stub = stubModRows(
+    { "7": { id: 7, username: "hexwitch", is_mod: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
+        return { cols: ["1"], rows: [[intCell(1)]] };
+      }
+      if (sql.startsWith("SELECT banned_by FROM banned_usernames")) {
+        return { cols: ["banned_by"], rows: [[textCell("mod")]] };
+      }
+      if (sql.startsWith("DELETE")) return { write: true, affected: 1 };
+      return null;
+    },
+  );
+  try {
+    const response = await resolveAppeal(LINK_ENV, {
+      token: sessionToken(7),
+      username: "badactor",
+      approve: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.approved, 1);
+    assert.deepEqual(
+      stub.writes.map((write) => write.sql.match(/^DELETE FROM (\w+)/)[1]),
+      ["banned_usernames", "ban_appeals"],
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] cannot approve an owner ban", async () => {
+  const stub = stubModRows(
+    { "7": { id: 7, username: "hexwitch", is_mod: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
+        return { cols: ["1"], rows: [[intCell(1)]] };
+      }
+      if (sql.startsWith("SELECT banned_by FROM banned_usernames")) {
+        return { cols: ["banned_by"], rows: [[textCell("owner")]] };
+      }
+      return null;
+    },
+  );
+  try {
+    const response = await resolveAppeal(LINK_ENV, {
+      token: sessionToken(7),
+      username: "badactor",
+      approve: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.error, "only an [owner] can lift an owner ban");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_state carries the appeal queue to moderators only", async () => {
+  const stub = stubModRows(
+    {
+      "1": { id: 1, username: "orparton", is_owner: 1 },
+      "2": { id: 2, username: "crt_kid" },
+    },
+    (sql) => {
+      if (sql.startsWith("SELECT username, message, created_at FROM ban_appeals")) {
+        return {
+          cols: ["username", "message", "created_at"],
+          rows: [[textCell("badactor"), textCell("sorry"), textCell("2026-01-01 10:00")]],
+        };
+      }
+      return null;
+    },
+  );
+  try {
+    let data = await (await getState(LINK_ENV, { token: sessionToken(1) })).json();
+    assert.deepEqual(data.ban_appeals, [
+      { username: "badactor", message: "sorry", created_at: "2026-01-01 10:00" },
+    ]);
+
+    data = await (await getState(LINK_ENV, { token: sessionToken(2) })).json();
+    assert.equal(data.ban_appeals, undefined);
   } finally {
     stub.restore();
   }

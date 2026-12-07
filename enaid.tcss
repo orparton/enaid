@@ -295,6 +295,24 @@ Screen {
     color: $foreground;
 }
 
+/* the banned handle's one appeal, hidden until the login is refused */
+#login-appeal {
+    display: none;
+    height: auto;
+    margin-top: 1;
+}
+
+#login-appeal .field-label {
+    height: 1;
+    color: $panel;
+}
+
+#login-appeal-go {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+}
+
 #login-github {
     width: 1fr;
     height: 1;
@@ -659,6 +677,31 @@ TextArea:focus {
 
 .mod-ban-row Input {
     width: 1fr;
+}
+
+#mod-appeals {
+    width: 1fr;
+    height: auto;
+    margin-bottom: 1;
+}
+
+.mod-appeal {
+    width: 1fr;
+    height: auto;
+    margin-bottom: 1;
+}
+
+.mod-appeal-text {
+    width: 1fr;
+    height: auto;
+    color: $foreground;
+}
+
+.mod-appeal .github-button {
+    width: auto;
+    min-width: 10;
+    height: 1;
+    margin-left: 1;
 }
 
 #shame-modal {

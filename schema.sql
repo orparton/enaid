@@ -84,12 +84,24 @@ CREATE TABLE IF NOT EXISTS post_bookmarks (
 -- operators may never register the same handle again, by passcode or github.
 -- banned_by records who issued it ('owner' or 'mod'), so a [mod] can only lift
 -- bans a [mod] issued; the safe default for legacy rows is 'owner'. `reason`
--- is the one public line the Wall of Shame (`w`) shows beside the handle.
+-- is the one line the Wall of Shame (`w`) shows beside the handle.
+-- on_wall_of_shame is opt-in per ban: 0 locks the handle quietly, 1 publishes
+-- it on the wall.
 CREATE TABLE IF NOT EXISTS banned_usernames (
     username TEXT PRIMARY KEY,
     banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
     banned_by TEXT NOT NULL DEFAULT 'owner',
-    reason TEXT DEFAULT ''
+    reason TEXT DEFAULT '',
+    on_wall_of_shame INTEGER DEFAULT 0
+);
+
+-- One unban appeal per locked handle. The handle is submitted without signing
+-- in, so this table is the only door a banned operator has: a moderator reads
+-- the message in `x:mod` and approves (unban) or dismisses it.
+CREATE TABLE IF NOT EXISTS ban_appeals (
+    username TEXT PRIMARY KEY,
+    message TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Comments on a post. A reply belongs to one post and one author, and can

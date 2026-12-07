@@ -304,7 +304,9 @@ class SuspendTests(SuspensionBase):
             accent_color="#ff5f5f",
             passcode="secret5",
         )
-        await self.backend.ban_user(self.owner["id"], bad["id"], "posted fork bomb")
+        await self.backend.ban_user(
+            self.owner["id"], bad["id"], "posted fork bomb", on_wall_of_shame=True
+        )
         await self.backend.suspend_user(self.owner["id"], "crt_kid", 60, "spam")
 
         wall = await self.backend.banned_users()

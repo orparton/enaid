@@ -171,6 +171,14 @@ BLOCKED_CONTENT_ERROR = "Submission blocked by content filter."
 BAN_REASON_LIMIT = 80
 BAN_LIST_LIMIT = 50
 DEFAULT_BAN_REASON = "violated rules"
+# An unban appeal: one short message per locked handle, submitted without
+# signing in. A handle may appeal once while its appeal is pending.
+APPEAL_MESSAGE_LIMIT = 280
+APPEAL_LIST_LIMIT = 100
+APPEAL_REQUIRED_ERROR = "an appeal message is required"
+APPEAL_NOT_BANNED_ERROR = "that handle is not banned"
+APPEAL_PENDING_ERROR = "An appeal for this handle is already pending."
+APPEAL_MISSING_ERROR = "no pending appeal for that handle"
 # A suspension is a timed mute, not a ban: it expires on its own, it never
 # locks a handle, and it never appears on the Wall of Shame.
 SUSPEND_REASON_LIMIT = BAN_REASON_LIMIT
@@ -948,6 +956,24 @@ def shame_entry(row: Any) -> dict[str, str]:
     }
 
 
+def normalize_appeal_message(value: Any) -> str:
+    """One line of why a banned handle should come back, filter-checked."""
+    message = " ".join(sanitize_body(value).split())[:APPEAL_MESSAGE_LIMIT].strip()
+    if not message:
+        raise EnaidError(APPEAL_REQUIRED_ERROR)
+    check_blocked(message)
+    return message
+
+
+def appeal_entry(row: Any) -> dict[str, str]:
+    """One pending unban appeal, as the mod console lists it."""
+    return {
+        "username": str(row.get("username") or ""),
+        "message": str(row.get("message") or ""),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
 def build_dm_conversations(
     messages: Sequence[dict[str, Any]],
     me_id: int,
@@ -1417,6 +1443,11 @@ class SQLiteBackend:
         if banned_columns and "reason" not in banned_columns:
             self.conn.execute(
                 "ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''"
+            )
+        if banned_columns and "on_wall_of_shame" not in banned_columns:
+            self.conn.execute(
+                "ALTER TABLE banned_usernames"
+                " ADD COLUMN on_wall_of_shame INTEGER DEFAULT 0"
             )
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
@@ -2373,7 +2404,11 @@ class SQLiteBackend:
         return True
 
     async def ban_user(
-        self, actor_id: int, user_id: int, reason: str = ""
+        self,
+        actor_id: int,
+        user_id: int,
+        reason: str = "",
+        on_wall_of_shame: bool = False,
     ) -> None:
         """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = self.conn.execute(
@@ -2399,13 +2434,15 @@ class SQLiteBackend:
             # the handle outlives the row: record it, and who issued the ban,
             # before the account goes
             self.conn.execute(
-                """INSERT INTO banned_usernames (username, banned_by, reason)
-                   VALUES (?, ?, ?)
+                """INSERT INTO banned_usernames
+                     (username, banned_by, reason, on_wall_of_shame)
+                   VALUES (?, ?, ?, ?)
                    ON CONFLICT(username) DO NOTHING""",
                 (
                     _normalized_handle(target["username"]),
                     "owner" if is_owner(dict(actor)) else "mod",
                     normalize_ban_reason(reason),
+                    1 if on_wall_of_shame else 0,
                 ),
             )
             self.conn.execute(
@@ -2455,6 +2492,8 @@ class SQLiteBackend:
             self.conn.execute(
                 "DELETE FROM banned_usernames WHERE username = ?", (handle,)
             )
+            # lifting the ban settles the pending appeal with it
+            self.conn.execute("DELETE FROM ban_appeals WHERE username = ?", (handle,))
         return handle
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
@@ -2473,10 +2512,71 @@ class SQLiteBackend:
         """The public Wall of Shame: newest bans first, capped at 50."""
         rows = self.conn.execute(
             """SELECT username, reason, banned_at FROM banned_usernames
+               WHERE on_wall_of_shame = 1
                ORDER BY banned_at DESC, rowid DESC LIMIT ?""",
             (BAN_LIST_LIMIT,),
         ).fetchall()
         return [shame_entry(dict(row)) for row in rows]
+
+    async def submit_appeal(self, username: str, message: str) -> str:
+        """Unauthenticated: one appeal for one locked handle."""
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        if not self._username_banned(handle):
+            raise EnaidError(APPEAL_NOT_BANNED_ERROR)
+        body = normalize_appeal_message(message)
+        pending = self.conn.execute(
+            "SELECT 1 FROM ban_appeals WHERE username = ?", (handle,)
+        ).fetchone()
+        if pending is not None:
+            raise EnaidError(APPEAL_PENDING_ERROR)
+        with self.conn:
+            cursor = self.conn.execute(
+                "INSERT OR IGNORE INTO ban_appeals (username, message) VALUES (?, ?)",
+                (handle, body),
+            )
+        if cursor.rowcount == 0:
+            raise EnaidError(APPEAL_PENDING_ERROR)
+        return handle
+
+    async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
+        """[owner]/[mod]: every pending unban appeal, oldest first."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can read ban appeals")
+        rows = self.conn.execute(
+            """SELECT username, message, created_at FROM ban_appeals
+               ORDER BY created_at ASC, username ASC LIMIT ?""",
+            (APPEAL_LIST_LIMIT,),
+        ).fetchall()
+        return [appeal_entry(dict(row)) for row in rows]
+
+    async def resolve_appeal(
+        self, actor_id: int, username: str, approve: bool = False
+    ) -> str:
+        """[owner]/[mod]: approve an appeal (unban) or dismiss it."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can resolve a ban appeal")
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        pending = self.conn.execute(
+            "SELECT 1 FROM ban_appeals WHERE username = ?", (handle,)
+        ).fetchone()
+        if pending is None:
+            raise EnaidError(APPEAL_MISSING_ERROR)
+        if approve:
+            # unban_username re-checks provenance and clears the appeal with it
+            return await self.unban_username(actor_id, handle)
+        with self.conn:
+            self.conn.execute("DELETE FROM ban_appeals WHERE username = ?", (handle,))
+        return handle
 
     def _suspend_lock(self, user_id: int) -> None:
         """Refuse a write while this operator's suspension is still running."""
@@ -2948,6 +3048,17 @@ class StateBackend:
     async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
         raise NotImplementedError
 
+    async def submit_appeal(self, username: str, message: str) -> str:
+        raise NotImplementedError
+
+    async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
+        raise NotImplementedError
+
+    async def resolve_appeal(
+        self, actor_id: int, username: str, approve: bool = False
+    ) -> str:
+        raise NotImplementedError
+
     async def unban_username(self, actor_id: int, username: str) -> str:
         raise NotImplementedError
 
@@ -3269,6 +3380,8 @@ class TursoBackend(StateBackend):
             "ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''",
             "ALTER TABLE users ADD COLUMN suspended_until INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''",
+            "ALTER TABLE banned_usernames"
+            " ADD COLUMN on_wall_of_shame INTEGER DEFAULT 0",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -3997,7 +4110,11 @@ class TursoBackend(StateBackend):
         return max(0, int(result[0]["affected"] or 0))
 
     async def ban_user(
-        self, actor_id: int, user_id: int, reason: str = ""
+        self,
+        actor_id: int,
+        user_id: int,
+        reason: str = "",
+        on_wall_of_shame: bool = False,
     ) -> None:
         """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = await self.get_user_by_id(actor_id)
@@ -4018,13 +4135,15 @@ class TursoBackend(StateBackend):
                 # the handle outlives the row: record it, and who issued the
                 # ban, before the account goes
                 (
-                    """INSERT INTO banned_usernames (username, banned_by, reason)
-                       VALUES (?, ?, ?)
+                    """INSERT INTO banned_usernames
+                         (username, banned_by, reason, on_wall_of_shame)
+                       VALUES (?, ?, ?, ?)
                        ON CONFLICT(username) DO NOTHING""",
                     (
                         _normalized_handle(target.get("username")),
                         "owner" if is_owner(actor) else "mod",
                         normalize_ban_reason(reason),
+                        1 if on_wall_of_shame else 0,
                     ),
                 ),
                 (
@@ -4078,7 +4197,11 @@ class TursoBackend(StateBackend):
         if str(entry.get("banned_by") or "owner") == "owner" and not is_owner(actor):
             raise EnaidError("only an [owner] can lift an owner ban")
         result = await self._write(
-            [("DELETE FROM banned_usernames WHERE username = ?", (handle,))]
+            [
+                ("DELETE FROM banned_usernames WHERE username = ?", (handle,)),
+                # lifting the ban settles the pending appeal with it
+                ("DELETE FROM ban_appeals WHERE username = ?", (handle,)),
+            ]
         )
         if result[0]["affected"] == 0:
             raise EnaidError("that handle is not banned")
@@ -4100,12 +4223,78 @@ class TursoBackend(StateBackend):
             [
                 (
                     """SELECT username, reason, banned_at FROM banned_usernames
+                       WHERE on_wall_of_shame = 1
                        ORDER BY banned_at DESC, rowid DESC LIMIT ?""",
                     (BAN_LIST_LIMIT,),
                 )
             ]
         )
         return [shame_entry(row) for row in found[0]["rows"]]
+
+    async def submit_appeal(self, username: str, message: str) -> str:
+        """Unauthenticated: one appeal for one locked handle."""
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        if not await self._username_banned(handle):
+            raise EnaidError(APPEAL_NOT_BANNED_ERROR)
+        body = normalize_appeal_message(message)
+        pending = await self._batch(
+            [("SELECT 1 FROM ban_appeals WHERE username = ?", (handle,))]
+        )
+        if pending[0]["rows"]:
+            raise EnaidError(APPEAL_PENDING_ERROR)
+        result = await self._write(
+            [
+                (
+                    "INSERT OR IGNORE INTO ban_appeals (username, message)"
+                    " VALUES (?, ?)",
+                    (handle, body),
+                )
+            ]
+        )
+        if not result[0].get("affected"):
+            raise EnaidError(APPEAL_PENDING_ERROR)
+        return handle
+
+    async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
+        """[owner]/[mod]: every pending unban appeal, oldest first."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can read ban appeals")
+        found = await self._batch(
+            [
+                (
+                    """SELECT username, message, created_at FROM ban_appeals
+                       ORDER BY created_at ASC, username ASC LIMIT ?""",
+                    (APPEAL_LIST_LIMIT,),
+                )
+            ]
+        )
+        return [appeal_entry(row) for row in found[0]["rows"]]
+
+    async def resolve_appeal(
+        self, actor_id: int, username: str, approve: bool = False
+    ) -> str:
+        """[owner]/[mod]: approve an appeal (unban) or dismiss it."""
+        actor = await self.get_user_by_id(actor_id)
+        if not is_moderator(actor):
+            raise EnaidError("only an [owner] or [mod] can resolve a ban appeal")
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        pending = await self._batch(
+            [("SELECT 1 FROM ban_appeals WHERE username = ?", (handle,))]
+        )
+        if not pending[0]["rows"]:
+            raise EnaidError(APPEAL_MISSING_ERROR)
+        if approve:
+            # unban_username re-checks provenance and clears the appeal with it
+            return await self.unban_username(actor_id, handle)
+        await self._write(
+            [("DELETE FROM ban_appeals WHERE username = ?", (handle,))]
+        )
+        return handle
 
     async def _suspend_lock(self, user_id: int) -> None:
         """Refuse a write while this operator's suspension is still running."""
@@ -4591,10 +4780,21 @@ class RelayBackend(StateBackend):
         await self.refresh()
         return bool(int(data.get("pinned") or 0))
 
-    async def ban_user(self, actor_id: int, user_id: int) -> None:
-        """The worker re-checks is_owner against the signed token."""
+    async def ban_user(
+        self,
+        actor_id: int,
+        user_id: int,
+        reason: str = "",
+        on_wall_of_shame: bool = False,
+    ) -> None:
+        """The worker re-checks the moderator role against the signed token."""
         self._require_self(actor_id)
-        await self._call("ban_user", user_id=int(user_id))
+        await self._call(
+            "ban_user",
+            user_id=int(user_id),
+            reason=reason,
+            on_wall_of_shame=1 if on_wall_of_shame else 0,
+        )
         await self.refresh()
 
     async def unban_username(self, actor_id: int, username: str) -> str:
@@ -4694,6 +4894,37 @@ class RelayBackend(StateBackend):
         data = await self._call("get_state")
         handles = data.get("banned_usernames")
         return [str(handle) for handle in handles] if isinstance(handles, list) else []
+
+    async def submit_appeal(self, username: str, message: str) -> str:
+        """Unauthenticated: the worker checks the handle is banned first."""
+        handle = _normalized_handle(username)
+        data = await self._call(
+            "submit_appeal", username=handle, message=message
+        )
+        return str(data.get("username") or handle)
+
+    async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
+        """The worker includes pending appeals in a moderator's get_state."""
+        self._require_self(actor_id)
+        data = await self._call("get_state")
+        entries = data.get("ban_appeals")
+        if not isinstance(entries, list):
+            return []
+        return [appeal_entry(entry) for entry in entries if isinstance(entry, dict)]
+
+    async def resolve_appeal(
+        self, actor_id: int, username: str, approve: bool = False
+    ) -> str:
+        """The worker re-checks the moderator role, then settles the appeal."""
+        self._require_self(actor_id)
+        handle = _normalized_handle(username)
+        await self._call(
+            "resolve_appeal",
+            username=handle,
+            approve=1 if approve else 0,
+        )
+        await self.refresh()
+        return handle
 
     async def suspend_user(
         self, actor_id: int, username: str, minutes: int, reason: str = ""
@@ -4837,11 +5068,30 @@ class Database:
     async def pin_post(self, actor_id: int, post_id: int) -> bool:
         return await self.backend.pin_post(actor_id, post_id)
 
-    async def ban_user(self, actor_id: int, user_id: int) -> None:
-        await self.backend.ban_user(actor_id, user_id)
+    async def ban_user(
+        self,
+        actor_id: int,
+        user_id: int,
+        reason: str = "",
+        on_wall_of_shame: bool = False,
+    ) -> None:
+        await self.backend.ban_user(
+            actor_id, user_id, reason, on_wall_of_shame=on_wall_of_shame
+        )
 
     async def unban_username(self, actor_id: int, username: str) -> str:
         return await self.backend.unban_username(actor_id, username)
+
+    async def submit_appeal(self, username: str, message: str) -> str:
+        return await self.backend.submit_appeal(username, message)
+
+    async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
+        return await self.backend.ban_appeals(actor_id)
+
+    async def resolve_appeal(
+        self, actor_id: int, username: str, approve: bool = False
+    ) -> str:
+        return await self.backend.resolve_appeal(actor_id, username, approve=approve)
 
     async def grant_badge(
         self, actor_id: int, user_id: int, badge: str, remove: bool = False
