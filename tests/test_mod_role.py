@@ -303,14 +303,15 @@ class ModScreenTests(ModRoleBase):
 
         return ModApp()
 
-    async def test_a_mod_sees_pin_and_mod_in_the_footer(self):
+    async def test_a_mod_footer_stays_clean(self):
         mod = await self.backend.get_user("hexwitch")
         app = self._app(mod)
         async with app.run_test() as pilot:
             await pilot.pause()
             bar = app.screen.query_one("#keybar").content.plain
-            self.assertIn("x:mod", bar)
-            self.assertIn("p:pin", bar)
+            self.assertIn("o:settings", bar)
+            self.assertNotIn("x:mod", bar)
+            self.assertNotIn("p:pin", bar)
 
     async def test_a_member_footer_stays_without_moderation_keys(self):
         member = await self.backend.get_user("crt_kid")

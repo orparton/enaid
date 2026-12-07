@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from textual.app import App  # noqa: E402
+
 import main  # noqa: E402
 import modals  # noqa: E402
 import widgets  # noqa: E402
@@ -225,6 +227,89 @@ class SettingsBehaviourTests(unittest.TestCase):
         info = card._info_text().plain
         self.assertIn("enaid v0.5.0-beta", info)
         self.assertIn("relay.test", info)
+
+
+class SettingsCardApp(App):
+    """A bare app that opens [ SETTINGS ] on mount, for the card's own UI."""
+
+    CSS_PATH = str(ROOT / "enaid.tcss")
+
+    def __init__(self, moderator: bool = False) -> None:
+        super().__init__()
+        self.moderator = moderator
+        self.results: list[str | None] = []
+
+    def on_mount(self) -> None:
+        self.push_screen(
+            modals.SettingsModal(
+                {"theme": "amber", "animate_ascii": True, "confirm_delete": True},
+                host="relay.test",
+                themes=main.THEME_ORDER,
+                moderator=self.moderator,
+            ),
+            self.results.append,
+        )
+
+
+class SettingsCardTests(unittest.IsolatedAsyncioTestCase):
+    """The card carries the quick actions and keys the footer gave up."""
+
+    async def test_the_card_lists_the_post_and_feed_hotkeys(self):
+        app = SettingsCardApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            hotkeys = app.screen.query_one("#settings-hotkeys").content.plain
+            for entry in (
+                "f:friend",
+                "s:save",
+                "*:bookmark",
+                "d:delete",
+                "v:run",
+                "t:theme",
+            ):
+                self.assertIn(entry, hotkeys)
+            self.assertNotIn("p:pin", hotkeys)
+
+    async def test_a_plain_member_gets_no_mod_console(self):
+        app = SettingsCardApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            self.assertEqual(len(app.screen.query("#settings-go-edit")), 1)
+            self.assertEqual(len(app.screen.query("#settings-go-mod")), 0)
+
+    async def test_a_moderator_gets_the_mod_console_and_pin(self):
+        app = SettingsCardApp(moderator=True)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            self.assertEqual(len(app.screen.query("#settings-go-mod")), 1)
+            hotkeys = app.screen.query_one("#settings-hotkeys").content.plain
+            self.assertIn("p:pin", hotkeys)
+
+    async def test_a_quick_action_closes_the_card_with_its_target(self):
+        app = SettingsCardApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("e")
+            await pilot.pause()
+            self.assertEqual(app.results, ["edit"])
+            self.assertNotIsInstance(app.screen, modals.SettingsModal)
+
+
+class QuickActionTests(unittest.TestCase):
+    def test_every_quick_action_names_a_real_screen_hotkey(self):
+        card = modals.SettingsModal({}, moderator=True)
+        for target, label in card._quick_actions():
+            self.assertIn(target, main.SETTINGS_ACTIONS)
+            method = main.SETTINGS_ACTIONS[target]
+            self.assertTrue(
+                callable(getattr(main.MainScreen, f"action_{method}", None)),
+                f"{target} -> action_{method}",
+            )
+            self.assertTrue(label.startswith("[ ") and label.endswith(" ]"))
+
+    def test_only_the_mod_console_is_role_gated(self):
+        plain = [target for target, _label in modals.SettingsModal({})._quick_actions()]
+        self.assertEqual(plain, ["edit", "badges", "users", "profile"])
 
 
 if __name__ == "__main__":

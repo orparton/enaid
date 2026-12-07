@@ -12,7 +12,7 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Static
@@ -224,8 +224,36 @@ def switch_label(value: Any) -> str:
     return "on" if bool(value) else "off"
 
 
-class SettingsModal(ModalScreen[None]):
-    """`o`: local preferences, the active relay, the build, and log out.
+# The footer keeps only the daily keys, so the card carries the rest: a row of
+# one-click shortcuts and the post/feed keys worth discovering. Each quick
+# action closes the card and presses the matching hotkey on the main screen.
+QUICK_ACTIONS = (
+    ("edit", "[ edit profile (e) ]"),
+    ("badges", "[ badges (b) ]"),
+    ("users", "[ users directory (u) ]"),
+    ("profile", "[ my profile (m) ]"),
+    ("mod", "[ mod console (x) ]"),
+)
+POST_HOTKEYS = (
+    ("f", "friend"),
+    ("s", "save"),
+    ("*", "bookmark"),
+    ("d", "delete"),
+    ("v", "run"),
+    ("t", "theme"),
+)
+# Only the [owner] and appointed [mod]s can pin.
+MOD_HOTKEYS = (("p", "pin"),)
+HOTKEYS_PER_LINE = 3
+# Two buttons per row keeps every label inside the 76-column card.
+ACTIONS_PER_ROW = 2
+
+
+class SettingsModal(ModalScreen[str | None]):
+    """`o`: quick actions, local preferences, the relay, the build, log out.
+
+    It closes with the chosen quick action's name (or ``None``) so the main
+    screen can press the matching hotkey once the card is out of the way.
 
     Every toggle is applied and written to ``config.json`` the moment it
     changes, so closing the card never loses a preference. ``on_apply`` is the
@@ -240,6 +268,12 @@ class SettingsModal(ModalScreen[None]):
         Binding("a", "toggle_animate", "animate", show=False),
         Binding("c", "toggle_confirm", "confirm", show=False),
         Binding("l", "logout", "logout", show=False),
+        # the quick actions are clickable, and their keys work here too
+        Binding("e", "go('edit')", "edit profile", show=False),
+        Binding("b", "go('badges')", "badges", show=False),
+        Binding("u", "go('users')", "users", show=False),
+        Binding("m", "go('profile')", "my profile", show=False),
+        Binding("x", "go('mod')", "mod console", show=False),
     ]
 
     def __init__(
@@ -250,6 +284,7 @@ class SettingsModal(ModalScreen[None]):
         themes: tuple[str, ...] | None = None,
         on_apply: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         on_logout: Callable[[], Any] | None = None,
+        moderator: bool = False,
         version: str = APP_VERSION,
     ) -> None:
         super().__init__()
@@ -257,6 +292,7 @@ class SettingsModal(ModalScreen[None]):
         self.host = str(host or "unknown")
         self.themes = tuple(themes or ())
         self.version = str(version)
+        self.moderator = bool(moderator)
         self._on_apply = on_apply
         self._on_logout = on_logout
 
@@ -275,6 +311,15 @@ class SettingsModal(ModalScreen[None]):
             yield ActionLabel(self._animate_label(), widget_id="settings-animate")
             yield ActionLabel(self._confirm_label(), widget_id="settings-confirm")
             yield Static(self._info_text(), id="settings-info")
+            yield Static(
+                Text("quick actions", style=widgets.MUTED), classes="settings-label"
+            )
+            actions = self._quick_actions()
+            for start in range(0, len(actions), ACTIONS_PER_ROW):
+                with Horizontal(classes="settings-actions"):
+                    for target, label in actions[start : start + ACTIONS_PER_ROW]:
+                        yield ActionLabel(label, widget_id=f"settings-go-{target}")
+            yield Static(self._hotkeys_text(), id="settings-hotkeys")
             yield ActionLabel(
                 "[ log out ]", widget_id="settings-logout", render_style=widgets.ACCENT
             )
@@ -291,6 +336,9 @@ class SettingsModal(ModalScreen[None]):
         box = self.query_one("#settings-modal", Vertical)
         box.border_title = Text("[ SETTINGS ]")
         box.styles.border_title_color = widgets.ACCENT
+        self.query_one("#settings-hotkeys", Static).border_title = (
+            "[ post & feed hotkeys ]"
+        )
         self.set_focus(None)
 
     def _theme_label(self) -> str:
@@ -301,6 +349,27 @@ class SettingsModal(ModalScreen[None]):
 
     def _confirm_label(self) -> str:
         return f"[ confirm delete: {switch_label(self.settings.get('confirm_delete', True))} ]"
+
+    def _quick_actions(self) -> tuple[tuple[str, str], ...]:
+        """The clickable shortcuts; the mod console exists only for moderators."""
+        return tuple(
+            (target, label)
+            for target, label in QUICK_ACTIONS
+            if target != "mod" or self.moderator
+        )
+
+    def _hotkeys_text(self) -> Text:
+        """The post and feed keys the footer no longer has room for."""
+        entries = list(POST_HOTKEYS)
+        if self.moderator:
+            entries.extend(MOD_HOTKEYS)
+        out = Text()
+        for index, (keys, label) in enumerate(entries):
+            if index:
+                out.append("\n" if index % HOTKEYS_PER_LINE == 0 else "  ")
+            out.append(keys, style=f"bold {widgets.ACCENT}")
+            out.append(":" + label, style=widgets.MUTED)
+        return out
 
     def _info_text(self) -> Text:
         info = Text()
@@ -339,6 +408,12 @@ class SettingsModal(ModalScreen[None]):
             logout = self.query_one("#settings-logout", ActionLabel)
             logout.render_style = widgets.ACCENT
             logout.refresh()
+        except Exception:  # pragma: no cover - the card is still mounting
+            pass
+        try:
+            keys = self.query_one("#settings-hotkeys", Static)
+            keys.styles.border_title_color = widgets.ACCENT
+            keys.update(self._hotkeys_text())
         except Exception:  # pragma: no cover - the card is still mounting
             pass
 
@@ -388,6 +463,10 @@ class SettingsModal(ModalScreen[None]):
         action = actions.get(control_id)
         if action is not None:
             action()
+            return
+        prefix = "settings-go-"
+        if control_id.startswith(prefix):
+            self.action_go(control_id[len(prefix) :])
 
     # ---------------------------------------------------------------- actions
 
@@ -397,6 +476,12 @@ class SettingsModal(ModalScreen[None]):
         self.dismiss(None)
         if callback is not None:
             self.call_later(callback)
+
+    def action_go(self, target: str) -> None:
+        """Close the card so the main screen can press that quick action's key."""
+        if target == "mod" and not self.moderator:
+            return
+        self.dismiss(target)
 
     def action_close(self) -> None:
         self.dismiss(None)

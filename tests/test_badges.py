@@ -417,9 +417,13 @@ class UiSmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("12/1000 yanks received", rendered.plain)
 
     def test_b_keybinding_is_wired(self):
-        from main import KEYBINDS, MainScreen
+        from main import SETTINGS_ACTIONS, MainScreen
+        from modals import SettingsModal
 
-        self.assertIn(("b", "badges"), KEYBINDS)
+        # `b` left the footer for the [ SETTINGS ] quick actions
+        targets = [target for target, _label in SettingsModal({})._quick_actions()]
+        self.assertIn("badges", targets)
+        self.assertEqual(SETTINGS_ACTIONS["badges"], "badges")
         actions = {binding.action for binding in MainScreen.BINDINGS}
         self.assertIn("badges", actions)
 

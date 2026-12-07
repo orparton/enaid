@@ -30,9 +30,13 @@ Screen {
 
 #keybar {
     height: 1;
+    width: 1fr;
     background: $surface;
     color: $foreground;
     padding: 0 1;
+    /* the bar is one line on every terminal: clip instead of wrapping */
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 #body {
@@ -471,6 +475,35 @@ TextArea:focus {
     height: auto;
     margin-top: 1;
     color: $foreground;
+}
+
+/* [ SETTINGS ] carries the keys the footer no longer has room for. */
+
+.settings-label {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: $panel;
+}
+
+.settings-actions {
+    width: 1fr;
+    height: 1;
+}
+
+.settings-actions ActionLabel {
+    width: 1fr;
+    height: 1;
+}
+
+#settings-hotkeys {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    padding: 0 1;
+    border: round $panel;
+    border-title-align: left;
+    border-title-color: $accent;
 }
 
 #post-code {

@@ -97,11 +97,12 @@ class SandboxLanguageTests(unittest.TestCase):
 
 
 class KeybarTests(unittest.TestCase):
-    def test_run_appears_only_for_a_runnable_selection(self):
+    def test_run_lives_in_settings_not_the_footer(self):
         from main import keybar_text
+        from modals import SettingsModal
 
-        self.assertIn("v:run", keybar_text(runnable=True).plain)
         self.assertNotIn("v:run", keybar_text().plain)
+        self.assertIn("v:run", SettingsModal({})._hotkeys_text().plain)
 
 
 class CooldownApp(App):
