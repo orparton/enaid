@@ -85,6 +85,21 @@ COMPACT_BADGES = 3
 # Presence keeps one semantic colour across every theme: green means live.
 PRESENCE_GREEN = "#4ade80"
 
+# The one shared build string: `main` prints it in the topbar, `modals` in the
+# [ SETTINGS ] card, and `pyproject.toml` carries the matching PEP 440 version.
+APP_VERSION = "0.5.0-beta"
+
+# ASCII animation is a local preference (`animate_ascii`). With it off, frame 0
+# is painted once and no animation timer runs at all -- cheap on slow devices.
+ANIMATION_ENABLED = True
+
+
+def set_animation_enabled(enabled: bool) -> bool:
+    """Turn ASCII animation timers on or off for the whole app."""
+    global ANIMATION_ENABLED
+    ANIMATION_ENABLED = bool(enabled)
+    return ANIMATION_ENABLED
+
 ENAID_EDITOR_THEME = TextAreaTheme(
     name="enaid",
     base_style=Style(color=TEXT, bgcolor=BG),
@@ -762,6 +777,10 @@ class AnimatedArtView(Static):
         animation = self.animation
         if animation is None or not animation.animated:
             return
+        if not ANIMATION_ENABLED:
+            # animate_ascii off: hold the first frame, spend nothing on ticks
+            self.show_static()
+            return
         self._phase += animation.speed
         frame = int(self._phase) % animation.frame_count
         if frame != self._frame:
@@ -1199,7 +1218,7 @@ class ProfilePanel(VerticalScroll):
         art.set_rows(self._art_rows(animation))
 
     def _sync_timer(self, animation: AsciiAnimation) -> None:
-        running = animation.animated
+        running = animation.animated and ANIMATION_ENABLED
         self._animated = running
         if running and self._timer is None:
             self._timer = self.set_interval(1 / ANIMATION_FPS, self._tick)
@@ -1226,6 +1245,18 @@ class ProfilePanel(VerticalScroll):
         self._paused = False
         if self._timer is not None:
             self._timer.resume()
+        if self._animation is not None:
+            self._sync_timer(self._animation)
+
+    def freeze_animation(self) -> None:
+        """`animate_ascii` is off: stop the timer and hold frame 0."""
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        try:
+            self.query_one("#profile-art", AnimatedArtView).show_static()
+        except NoMatches:
+            pass
 
 
 def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
@@ -1414,6 +1445,9 @@ class PostCard(Vertical):
         """Only the selected post animates; everything else stays still."""
         if not self.selected or self._art_view is None:
             return
+        if not ANIMATION_ENABLED:
+            self._art_view.show_static()
+            return
         if self.animation is None or not self.animation.animated:
             return
         if not self.visible_in_feed():
@@ -1519,6 +1553,8 @@ class FeedPanel(VerticalScroll):
         Unselected [ascii] posts keep the static frame they were mounted
         with, so a feed of twenty animations still costs one render per tick.
         """
+        if not ANIMATION_ENABLED:
+            return False
         if self._art_paused or not (self.display and self.visible):
             return False
         card = self._selected_card()
@@ -1563,6 +1599,15 @@ class FeedPanel(VerticalScroll):
     def resume_animation(self) -> None:
         self._art_paused = False
         self._sync_art_timer()
+
+    def freeze_animation(self) -> None:
+        """`animate_ascii` is off: no timer, every card on its preview frame."""
+        if self._art_timer is not None:
+            self._art_timer.stop()
+            self._art_timer = None
+        for card in self.query(PostCard):
+            if card._art_view is not None:
+                card._art_view.show_static()
 
     async def load(
         self, posts: list[dict[str, Any]], select_id: int | None = None

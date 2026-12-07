@@ -42,13 +42,11 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(db.presence_state(0, self.NOW), "offline")
         self.assertEqual(db.presence_state(None, self.NOW), "offline")
 
-    def test_glyph_and_label_per_state(self):
+    def test_glyph_per_state(self):
         self.assertEqual(db.presence_glyph("online"), "\u25cf")
         self.assertEqual(db.presence_glyph("idle"), "\u25d0")
         self.assertEqual(db.presence_glyph("offline"), "\u25cb")
-        self.assertEqual(db.presence_label("online"), "ONLINE")
-        self.assertEqual(db.presence_label("idle"), "IDLE")
-        self.assertEqual(db.presence_label("offline"), "OFFLINE")
+        self.assertFalse(hasattr(db, "presence_label"))
 
     def test_presence_text_is_a_coloured_dot_with_no_word(self):
         now = time.time()
@@ -76,8 +74,24 @@ class PresenceTests(unittest.TestCase):
         }
         row = widgets.peer_line(user).plain
         self.assertIn("\u25cf", row)
-        for word in ("[ONLINE]", "[IDLE]", "[OFFLINE]"):
+        for word in ("ONLINE", "IDLE", "OFFLINE"):
             self.assertNotIn(word, row)
+
+    def test_the_topbar_prints_handle_and_badges_only(self):
+        now = time.time()
+        user = {
+            "id": 1,
+            "username": "orparton",
+            "status": "ONLINE",
+            "badges": ["owner", "gh"],
+            "last_seen_at": int(now - 3),
+        }
+        who = main.MainScreen._who_text(None, user).plain
+        self.assertTrue(who.startswith("@orparton "), who)
+        self.assertIn("[owner]", who)
+        self.assertIn("[gh]", who)
+        for word in ("ONLINE", "IDLE", "OFFLINE", "\u25cf"):
+            self.assertNotIn(word, who)
 
     def test_peer_row_shows_presence_activity_and_custom_status(self):
         now = time.time()
