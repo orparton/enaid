@@ -92,6 +92,11 @@ _PBKDF2_MAX_ITERATIONS = 1_000_000
 FEED_LIMIT = 60
 MAX_REPLY = 500
 MAX_DM = 1000
+# A post's payload ceiling: a program or an art file can be a whole file, a
+# random note stays short. The relay enforces the same two numbers, and the
+# message is worded identically on both sides.
+MAX_PROGRAM_POST = 16_000
+MAX_RANDOM_POST = 2_000
 REPLY_LIMIT = 2000
 DM_LIMIT = 500
 
@@ -854,6 +859,25 @@ def check_code_safety(language: str, code: str) -> None:
     """Raise the clean error for a destructive or obfuscated program."""
     if unsafe_program_code(language, code):
         raise EnaidError(CODE_SAFETY_ERROR)
+
+
+def post_length_limit(language: Any) -> int:
+    """The payload ceiling for one post kind: 16k code/art, 2k random."""
+    if str(language or "").strip().lower() == "random":
+        return MAX_RANDOM_POST
+    return MAX_PROGRAM_POST
+
+
+def post_too_long_error(limit: int = MAX_PROGRAM_POST) -> str:
+    """`Post exceeds maximum length (16,000 chars)`, as the relay words it."""
+    return f"Post exceeds maximum length ({limit:,} chars)"
+
+
+def check_post_length(language: Any, code: str) -> None:
+    """Refuse an oversized paste before it can bloat a row or the feed."""
+    limit = post_length_limit(language)
+    if len(str(code or "")) > limit:
+        raise EnaidError(post_too_long_error(limit))
 
 
 def sanitize_body(value: Any) -> str:
@@ -2275,6 +2299,7 @@ class SQLiteBackend:
         self._suspend_lock(int(user_id))
         check_blocked(caption, code_snippet)
         check_code_safety(language, code_snippet)
+        check_post_length(language, code_snippet)
         with self.conn:
             cursor = self.conn.execute(
                 """INSERT INTO posts (user_id, caption, code_snippet, language, created_at)
@@ -3864,6 +3889,7 @@ class TursoBackend(StateBackend):
         await self._suspend_lock(int(user_id))
         check_blocked(caption, code_snippet)
         check_code_safety(language, code_snippet)
+        check_post_length(language, code_snippet)
         inserted = await self._write(
             [
                 (
@@ -4650,6 +4676,7 @@ class RelayBackend(StateBackend):
     ) -> int | None:
         self._require_self(user_id)
         check_code_safety(language, code_snippet)
+        check_post_length(language, code_snippet)
         data = await self._call(
             "create_post",
             caption=caption,

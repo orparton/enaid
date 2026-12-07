@@ -391,6 +391,49 @@ def reply_badge(post: dict[str, Any]) -> str:
 # The feed's filter tabs, in the order `tab` cycles through them.
 FILTERS = ("all", "program", "ascii", "random", "friends", "top", "saved")
 
+# A feed card previews a long body; `enter` opens the whole post in the
+# [ POST VIEWER ]. Both caps are generous -- most posts fit on a card -- and
+# they keep one card to about a screen, so a 16k paste cannot push the rest of
+# the feed out of sight. The stored post is never modified: `y`, `s`, `v` and
+# the viewer all read the full `code_snippet`.
+FEED_PREVIEW_LINES = 12
+FEED_PREVIEW_CHARS = 700
+FEED_PREVIEW_HINT = "... (+{count} more lines \u2014 press Enter to inspect full post)"
+
+
+def preview_post_code(code: Any) -> tuple[str, int]:
+    """The head of one post body for a feed card: (text, hidden line count).
+
+    A body is cut only when it runs past ``FEED_PREVIEW_LINES`` lines or
+    ``FEED_PREVIEW_CHARS`` characters. A hidden count of ``0`` means the card
+    already shows everything and no hint line is drawn.
+    """
+    text = str(code or "")
+    lines = text.splitlines()
+    if len(lines) <= FEED_PREVIEW_LINES and len(text) <= FEED_PREVIEW_CHARS:
+        return text, 0
+
+    kept: list[str] = []
+    width = 0
+    for line in lines[:FEED_PREVIEW_LINES]:
+        grown = width + len(line) + (1 if kept else 0)
+        if grown > FEED_PREVIEW_CHARS:
+            break
+        kept.append(line)
+        width = grown
+    if not kept:
+        # one enormous line: show its head rather than an empty card
+        return lines[0][:FEED_PREVIEW_CHARS], max(1, len(lines))
+    return "\n".join(kept), max(1, len(lines) - len(kept))
+
+
+def preview_hint(hidden: int) -> Text:
+    """The amber line under a collapsed card that points at `enter`."""
+    return Text(
+        FEED_PREVIEW_HINT.format(count=max(0, int(hidden))),
+        style=f"bold {PRIMARY}",
+    )
+
 # ------------------------------------------------------------- sandbox runner
 # The snippet goes to a remote, network-isolated Piston container. This module
 # never runs post code: there is no subprocess, shell, eval or exec here, only
@@ -725,8 +768,12 @@ def make_editor(text: str = "", *, widget_id: str, line_numbers: bool = True) ->
     return area
 
 
-def code_syntax(code: str, language: str) -> Syntax:
-    """Highlight a snippet, falling back to plain text for unknown lexers."""
+def code_syntax(code: str, language: str, *, wrap: bool = False) -> Syntax:
+    """Highlight a snippet, falling back to plain text for unknown lexers.
+
+    A feed card never wraps (a snippet reads as it was written); the full-post
+    viewer passes ``wrap=True`` so a long line is readable, not cropped.
+    """
     source = sanitize_text(code).rstrip("\n")
     lexer = sanitize_text(language).strip().lower() or "text"
     try:
@@ -735,7 +782,7 @@ def code_syntax(code: str, language: str) -> Syntax:
             lexer,
             theme="ansi_dark",
             line_numbers=True,
-            word_wrap=False,
+            word_wrap=wrap,
             background_color=BG,
             padding=0,
         )
@@ -745,7 +792,7 @@ def code_syntax(code: str, language: str) -> Syntax:
             "text",
             theme="ansi_dark",
             line_numbers=True,
-            word_wrap=False,
+            word_wrap=wrap,
             background_color=BG,
             padding=0,
         )
@@ -1474,6 +1521,8 @@ class PostCard(Vertical):
         )
         self.plain = post["language"] == RANDOM_LANGUAGE
         self._art_view: AnimatedArtView | None = None
+        # lines the card leaves out of a long post, for the hint and for tests
+        self.hidden_lines = 0
 
     def compose(self) -> ComposeResult:
         yield Static(self._header(), classes="post-head")
@@ -1482,20 +1531,27 @@ class PostCard(Vertical):
             classes="post-caption",
         )
         if self.animation is not None:
+            # a real animation previews itself: every frame is on screen
             yield AnimatedArtView(
                 self.animation,
                 rows=14,
                 classes="post-art",
                 accent=self._accent(),
             )
-        elif self.plain:
-            # random: no lexer, no line numbers, no language tag
-            yield Static(
-                Text(sanitize_text(self.post["code_snippet"]), style=TEXT),
-                classes="post-code",
-            )
         else:
-            yield Static(self._code(), classes="post-code")
+            preview, self.hidden_lines = preview_post_code(
+                self.post["code_snippet"]
+            )
+            if self.plain:
+                # random: no lexer, no line numbers, no language tag
+                yield Static(
+                    Text(sanitize_text(preview), style=TEXT),
+                    classes="post-code",
+                )
+            else:
+                yield Static(self._code(preview), classes="post-code")
+            if self.hidden_lines:
+                yield Static(preview_hint(self.hidden_lines), classes="post-more")
 
     def on_mount(self) -> None:
         if self.animation is None:
@@ -1562,8 +1618,9 @@ class PostCard(Vertical):
         except NoMatches:
             pass
 
-    def _code(self) -> Syntax:
-        return code_syntax(self.post["code_snippet"], self.post["language"])
+    def _code(self, code: str | None = None) -> Syntax:
+        source = self.post["code_snippet"] if code is None else code
+        return code_syntax(source, self.post["language"])
 
     def set_yanks(self, count: int) -> None:
         """Repaint just the header after a yank, without rebuilding the card."""
