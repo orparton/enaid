@@ -22,7 +22,6 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Input, Static
 
-import modals as modals_module
 import widgets as widgets_module
 from ascii_anim import sanitize_ansi, sanitize_text
 from db import (
@@ -35,8 +34,9 @@ from db import (
     is_moderator,
 )
 from widgets import (
-    AMBER,
+    ACCENT,
     APP_VERSION,
+    PRIMARY,
     BG,
     FILTERS,
     ActionLabel,
@@ -75,7 +75,7 @@ LOGO = r""" ___ _ __   __ _(_) __| |
 
 def brand_text() -> Text:
     """The top-left header: `enaid v<APP_VERSION>`, styled for the topbar."""
-    return Text(f"enaid v{APP_VERSION}", style=f"bold {TEXT}")
+    return Text(f"enaid v{APP_VERSION}", style=f"bold {PRIMARY}")
 
 # Below these sizes the stacked left column cannot show the whole portrait
 # next to the peer list (it is too short, or too narrow to fit the art), so
@@ -102,46 +102,48 @@ DEEP_IDLE_AFTER_SECONDS = 300
 # render with, and a rebuild repaints the whole screen in the new phosphor.
 THEME_ORDER = ("amber", "matrix", "cyber", "dracula", "mono")
 DEFAULT_THEME = "amber"
+# Every palette keeps its panels on pure black; `primary` paints panel borders
+# and cursors, `accent` paints panel titles and the secondary highlights.
 THEMES: dict[str, dict[str, str]] = {
     "amber": {
-        "background": "#0a0805",
+        "background": "#000000",
         "surface": "#1a1208",
         "text": "#ffe8c2",
         "muted": "#a87b32",
-        "accent": "#ffb000",
-        "secondary": "#ff7a1a",
+        "primary": "#ffb000",
+        "accent": "#ffd166",
     },
     "matrix": {
-        "background": "#000600",
+        "background": "#000000",
         "surface": "#03170b",
         "text": "#d8ffd8",
         "muted": "#2fd15a",
-        "accent": "#00ff66",
-        "secondary": "#39ff14",
+        "primary": "#00ff66",
+        "accent": "#80ffaa",
     },
     "cyber": {
-        "background": "#05060f",
+        "background": "#000000",
         "surface": "#0d1430",
         "text": "#e6f9ff",
         "muted": "#3f8fb0",
-        "accent": "#00f0ff",
-        "secondary": "#ff2a85",
+        "primary": "#00f0ff",
+        "accent": "#ff2a85",
     },
     "dracula": {
-        "background": "#16151f",
+        "background": "#000000",
         "surface": "#282a36",
         "text": "#f8f8f2",
         "muted": "#9aa7e0",
-        "accent": "#bd93f9",
-        "secondary": "#ff79c6",
+        "primary": "#bd93f9",
+        "accent": "#ff79c6",
     },
     "mono": {
         "background": "#000000",
         "surface": "#141414",
         "text": "#f8fafc",
         "muted": "#94a3b8",
-        "accent": "#f8fafc",
-        "secondary": "#94a3b8",
+        "primary": "#f8fafc",
+        "accent": "#94a3b8",
     },
 }
 
@@ -164,11 +166,11 @@ def build_theme(name: str) -> Theme:
     palette = THEMES[key]
     return Theme(
         name=f"enaid-{key}",
-        primary=palette["accent"],
-        secondary=palette["secondary"],
+        primary=palette["primary"],
+        secondary=palette["accent"],
         warning=palette["accent"],
         error=palette["accent"],
-        success=palette["text"],
+        success=palette["primary"],
         accent=palette["accent"],
         foreground=palette["text"],
         background=palette["background"],
@@ -455,8 +457,8 @@ def keybar_text(
         if index:
             bar.append("  ", style=MUTED)
         alert = keys in counts and counts[keys] > 0
-        bar.append(keys, style=f"bold {AMBER}" if alert else f"bold {TEXT}")
-        bar.append(":" + label, style=AMBER if alert else MUTED)
+        bar.append(keys, style=f"bold {ACCENT}" if alert else f"bold {TEXT}")
+        bar.append(":" + label, style=ACCENT if alert else MUTED)
     return bar
 
 
@@ -806,6 +808,25 @@ class MainScreen(Screen):
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_compact(self._is_compact(event.size.width, event.size.height))
+
+    def refresh_theme(self) -> None:
+        """Repaint the chrome and every panel after a live palette switch."""
+        if not self.is_mounted:
+            return
+        self.query_one("#brand", Static).update(brand_text())
+        me = self.app.operator or {}
+        if me:
+            self.query_one("#who", Static).update(self._who_text(me))
+        self._set_keybar()
+        try:
+            self.query_one(FeedTabs).refresh_theme()
+        except NoMatches:
+            pass
+        for panel in self.query(PeersPanel):
+            panel.refresh_theme()
+        self.feed.refresh_theme()
+        self.profile.refresh_theme()
+        self.refresh(repaint=True)
 
     def on_screen_suspend(self, event: events.ScreenSuspend) -> None:
         self.profile.pause_animation()
@@ -1627,22 +1648,37 @@ class EnaidApp(App[None]):
         Textual's CSS variables follow ``self.theme``; the Rich colours the
         widgets build strings with live as module globals, so both are moved.
         """
-        global AMBER, BG, MUTED, SURFACE, TEXT
+        global ACCENT, BG, MUTED, PRIMARY, SURFACE, TEXT
         key = theme_key(name)
         palette = THEMES[key]
         self.theme = f"enaid-{key}"
         self._theme_name = key
+        # widgets and main both read their own module globals at render time;
+        # modals reads `widgets.*` directly, so it follows along for free.
         widgets_module.apply_palette(palette)
-        for module in (modals_module, sys.modules[__name__]):
-            for attr, slot in (
-                ("AMBER", "accent"),
-                ("BG", "background"),
-                ("SURFACE", "surface"),
-                ("TEXT", "text"),
-                ("MUTED", "muted"),
-            ):
-                setattr(module, attr, palette[slot])
+        PRIMARY = palette["primary"]
+        ACCENT = palette["accent"]
+        BG = palette["background"]
+        SURFACE = palette["surface"]
+        TEXT = palette["text"]
+        MUTED = palette["muted"]
+        self.refresh_theme()
         return key
+
+    def refresh_theme(self) -> None:
+        """Repaint every open screen in the palette `apply_theme` installed.
+
+        Text holds the colour it was built with, so the panels have to rebuild
+        their text instead of just invalidating the cache: this is what makes
+        `t` and [ SETTINGS ] recolour an already-open [ PROFILE ], [ USERS ],
+        [ FEED ] and both bars.
+        """
+        if not getattr(self, "is_running", False):
+            return
+        for screen in self.screen_stack:
+            hook = getattr(screen, "refresh_theme", None)
+            if callable(hook):
+                hook()
 
     def cycle_theme(self) -> str:
         """Advance one palette, and remember the choice for next launch."""

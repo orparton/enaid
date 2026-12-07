@@ -417,8 +417,19 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(len(main.THEMES), 5)
         for name in main.THEME_ORDER:
             palette = main.THEMES[name]
-            for slot in ("background", "surface", "text", "muted", "accent"):
+            for slot in (
+                "background",
+                "surface",
+                "text",
+                "muted",
+                "primary",
+                "accent",
+            ):
                 self.assertRegex(palette[slot], r"^#[0-9a-fA-F]{6}$")
+            # every panel keeps a pure-black canvas in every phosphor
+            self.assertEqual(palette["background"], "#000000")
+            # borders and titles are two distinct slots
+            self.assertNotEqual(palette["primary"], palette["accent"])
 
     def test_every_palette_stays_legible_on_its_background(self):
         def luminance(colour: str) -> float:
@@ -430,7 +441,7 @@ class ThemeTests(unittest.TestCase):
         for name in main.THEME_ORDER:
             palette = main.THEMES[name]
             background = luminance(palette["background"])
-            for slot in ("text", "muted", "accent"):
+            for slot in ("text", "muted", "primary", "accent"):
                 self.assertGreaterEqual(
                     luminance(palette[slot]) - background,
                     0.25,
@@ -492,12 +503,22 @@ class ThemeTests(unittest.TestCase):
         try:
             self.assertEqual(enaid.apply_theme("cyber"), "cyber")
             self.assertEqual(enaid.theme, "enaid-cyber")
-            self.assertEqual(widgets.AMBER, main.THEMES["cyber"]["accent"])
-            self.assertEqual(modals.AMBER, main.THEMES["cyber"]["accent"])
-            self.assertEqual(main.AMBER, main.THEMES["cyber"]["accent"])
+            for slot in ("primary", "accent"):
+                self.assertEqual(
+                    getattr(widgets, slot.upper()), main.THEMES["cyber"][slot]
+                )
+                self.assertEqual(
+                    getattr(main, slot.upper()), main.THEMES["cyber"][slot]
+                )
+            # modals reads the live widgets globals, not an import snapshot
+            self.assertEqual(modals.widgets.ACCENT, main.THEMES["cyber"]["accent"])
+            # markup rendered after the switch wears the new primary
+            active = str(widgets.FeedTabs("all").render().spans[0].style)
+            self.assertIn(main.THEMES["cyber"]["primary"], active)
         finally:
             enaid.apply_theme("amber")
-        self.assertEqual(widgets.AMBER, main.THEMES["amber"]["accent"])
+        self.assertEqual(widgets.PRIMARY, main.THEMES["amber"]["primary"])
+        self.assertEqual(widgets.ACCENT, main.THEMES["amber"]["accent"])
 
     def test_cycle_theme_persists_the_next_palette(self):
         with tempfile.TemporaryDirectory() as tmp:
