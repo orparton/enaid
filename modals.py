@@ -250,7 +250,7 @@ ACTIONS_PER_ROW = 2
 
 
 class SettingsModal(ModalScreen[str | None]):
-    """`o`: quick actions, local preferences, the relay, the build, log out.
+    """`o`: quick actions, local preferences, the build, log out.
 
     It closes with the chosen quick action's name (or ``None``) so the main
     screen can press the matching hotkey once the card is out of the way.
@@ -280,7 +280,6 @@ class SettingsModal(ModalScreen[str | None]):
         self,
         settings: dict[str, Any],
         *,
-        host: str = "",
         themes: tuple[str, ...] | None = None,
         on_apply: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         on_logout: Callable[[], Any] | None = None,
@@ -289,7 +288,6 @@ class SettingsModal(ModalScreen[str | None]):
     ) -> None:
         super().__init__()
         self.settings = dict(settings or {})
-        self.host = str(host or "unknown")
         self.themes = tuple(themes or ())
         self.version = str(version)
         self.moderator = bool(moderator)
@@ -375,8 +373,6 @@ class SettingsModal(ModalScreen[str | None]):
         info = Text()
         info.append("build  ", style=widgets.MUTED)
         info.append(f"enaid v{self.version}", style=f"bold {widgets.TEXT}")
-        info.append("\nrelay  ", style=widgets.MUTED)
-        info.append(self.host, style=widgets.TEXT)
         return info
 
     def _paint(self) -> None:

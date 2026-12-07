@@ -310,6 +310,16 @@ const GITHUB_LOCK_ERROR =
 const BANNED_USERNAME_ERROR = "This username has been permanently banned.";
 const BLOCKED_CONTENT_ERROR = "Submission blocked by content filter.";
 const BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS";
+// The Wall of Shame: one public line per banned handle, newest first. A reason
+// longer than BAN_REASON_MAX is cut, a blank one falls back to the default.
+const BAN_REASON_MAX = 80;
+const BAN_LIST_LIMIT = 50;
+const DEFAULT_BAN_REASON = "violated rules";
+// A suspension is a timed mute, not a ban: it expires on its own, it never
+// locks a handle, and it never appears on the Wall of Shame.
+const SUSPEND_MAX_MINUTES = 365 * 24 * 60;
+const SUSPEND_LIST_LIMIT = 50;
+const DEFAULT_SUSPEND_REASON = "violated rules";
 
 const BLANKET_LIST_URL =
   "https://raw.githubusercontent.com/BurntRouter/filtered-word-lists/master/worldfilter_blanketbanned";
@@ -370,6 +380,10 @@ const SCHEMA = [
      token_version INTEGER NOT NULL DEFAULT 0,
      last_seen_at INTEGER NOT NULL DEFAULT 0,
      activity TEXT NOT NULL DEFAULT '',
+     -- a timed mute: the unix second it expires at (0 = not suspended) and the
+     -- public reason the muted operator sees. Never a banned_usernames row.
+     suspended_until INTEGER DEFAULT 0,
+     suspend_reason TEXT DEFAULT '',
      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
    )`,
   `CREATE TABLE IF NOT EXISTS posts (
@@ -406,7 +420,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS banned_usernames (
      username TEXT PRIMARY KEY,
      banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
-     banned_by TEXT NOT NULL DEFAULT 'owner'
+     banned_by TEXT NOT NULL DEFAULT 'owner',
+     reason TEXT DEFAULT ''
    )`,
   `CREATE TABLE IF NOT EXISTS post_replies (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -471,10 +486,13 @@ const MIGRATIONS = [
   `ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'`,
+  `ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''`,
   `ALTER TABLE state_meta ADD COLUMN pending INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE state_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN activity TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN suspended_until INTEGER DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -1155,6 +1173,10 @@ function publicUser(row) {
     github_id: _githubId,
     github_login: _githubLogin,
     github_only: _githubOnly,
+    // a suspension is private: it rides the caller's own `me` and the mod
+    // console's list, never the shared feed
+    suspended_until: _suspendedUntil,
+    suspend_reason: _suspendReason,
     ...rest
   } = row;
   return { ...rest, has_github: badgeCount(row.github_id) > 0 };
@@ -1480,6 +1502,54 @@ async function blockedSubmission(env, ...values) {
   return (await hasBlockedContent(env, ...values))
     ? fail(BLOCKED_CONTENT_ERROR, 400, "blocked")
     : null;
+}
+
+/**
+ * One line of why a handle was banned: escapes and control characters gone,
+ * whitespace collapsed, at most BAN_REASON_MAX chars. A blank reason -- or one
+ * the two-tier filter refuses -- falls back to the default, so a moderator can
+ * always finish the ban.
+ */
+async function normalizeModReason(env, value, fallback) {
+  const cleaned = text(value)
+    .replace(/\s+/g, " ")
+    .slice(0, BAN_REASON_MAX)
+    .trim();
+  if (!cleaned) return fallback;
+  return (await hasBlockedContent(env, cleaned)) ? fallback : cleaned;
+}
+
+/** Seconds left on one row's suspension; 0 once it has expired. */
+function suspensionRemaining(row, now = nowSeconds()) {
+  return Math.max(0, badgeCount(row?.suspended_until) - now);
+}
+
+/** `3d 4h`, `1h 5m`, `12m`, `40s`: the coarse time left in a 403. */
+function formatRemaining(seconds) {
+  let left = Math.max(0, Math.floor(Number(seconds) || 0));
+  const days = Math.floor(left / 86400);
+  left -= days * 86400;
+  const hours = Math.floor(left / 3600);
+  left -= hours * 3600;
+  const minutes = Math.floor(left / 60);
+  const secs = left - minutes * 60;
+  if (days) return `${days}d ${hours}h`;
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m`;
+  return `${secs}s`;
+}
+
+/** The 403 for a row whose suspension is still running, or null. */
+function suspensionResponse(row) {
+  const remaining = suspensionRemaining(row);
+  if (remaining <= 0) return null;
+  const reason =
+    String(row.suspend_reason || "").trim() || DEFAULT_SUSPEND_REASON;
+  return fail(
+    `Account suspended (${formatRemaining(remaining)} left): ${reason}`,
+    403,
+    "suspended",
+  );
 }
 
 // A program post is also screened for code that only exists to attack the
@@ -2059,6 +2129,7 @@ async function readSharedState(env) {
     friends,
     early,
     replies,
+    banned,
   ] = await runBatch(env, [
     { sql: STATE_FLUSH_SQL },
     { sql: "SELECT version FROM state_meta WHERE id = 1" },
@@ -2087,6 +2158,11 @@ async function readSharedState(env) {
               FROM post_replies r JOIN users u ON u.id = r.user_id
              ORDER BY r.created_at ASC, r.id ASC
              LIMIT ${REPLIES_LIMIT}`,
+    },
+    {
+      // the public Wall of Shame (`w`): the newest bans and their reasons
+      sql: `SELECT username, reason, banned_at FROM banned_usernames
+             ORDER BY banned_at DESC, rowid DESC LIMIT ${BAN_LIST_LIMIT}`,
     },
   ]);
 
@@ -2119,6 +2195,13 @@ async function readSharedState(env) {
       return { ...post, replies: thread, reply_count: thread.length };
     }),
     friendships: friendships.rows,
+    banned_users: banned.rows
+      .map((row) => ({
+        username: String(row.username || ""),
+        reason: String(row.reason || "") || DEFAULT_BAN_REASON,
+        banned_at: String(row.banned_at || ""),
+      }))
+      .filter((entry) => entry.username),
   };
 
   // a write that landed while these reads were in flight is not cached
@@ -2194,6 +2277,7 @@ async function getState(env, body = {}, request = null) {
     users: shared.users,
     posts: shared.posts,
     friendships: shared.friendships,
+    banned_users: shared.banned_users,
   };
 
   // the inbox and the owner's ban list need a signed-in identity; the public
@@ -2250,12 +2334,23 @@ async function getState(env, body = {}, request = null) {
     state.alerts = alerts.rows;
     state.unread_alert_count = badgeCount(alertCount.rows[0]?.total);
     if (isModeratorRow(me.row)) {
-      const [banned] = await runBatch(env, [
+      const [banned, suspended] = await runBatch(env, [
         { sql: "SELECT username FROM banned_usernames ORDER BY username" },
+        {
+          sql: `SELECT username, suspended_until, suspend_reason FROM users
+                 WHERE suspended_until > unixepoch()
+                 ORDER BY suspended_until ASC LIMIT ${SUSPEND_LIST_LIMIT}`,
+        },
       ]);
       state.banned_usernames = banned.rows.map((row) =>
         String(row.username || ""),
       );
+      state.suspended_users = suspended.rows.map((row) => ({
+        username: String(row.username || ""),
+        suspended_until: badgeCount(row.suspended_until),
+        suspend_reason:
+          String(row.suspend_reason || "") || DEFAULT_SUSPEND_REASON,
+      }));
     }
   }
 
@@ -2265,6 +2360,9 @@ async function getState(env, body = {}, request = null) {
 async function createPost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const limited = rateLimit(`post:${me.id}`, POST_LIMIT);
   if (!limited.ok) return tooMany(limited, "posts");
@@ -2310,6 +2408,9 @@ async function createPost(env, body) {
 async function updateProfile(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   let bio = null;
   let avatar = null;
@@ -2380,6 +2481,9 @@ async function updateProfile(env, body) {
 async function toggleFriend(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const limited = rateLimit(`friend:${me.id}`, FRIEND_LIMIT);
   if (!limited.ok) return tooMany(limited, "friend changes");
@@ -2668,15 +2772,22 @@ async function banUser(env, body) {
   // yank rows first (the target's own presses and every press on its posts),
   // then the posts, the friendship edges both ways, and the account: no orphan
   // rows are left pointing at a user or post id that no longer exists
+  const reason = await normalizeModReason(
+    env,
+    body.reason,
+    DEFAULT_BAN_REASON,
+  );
   await runWrite(env, [
     {
-      // the handle outlives the row: record it, and who issued the ban, before
-      // the account is removed
-      sql: `INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
+      // the handle outlives the row: record it, who issued the ban and why,
+      // before the account is removed
+      sql: `INSERT INTO banned_usernames (username, banned_by, reason)
+            VALUES (?, ?, ?)
             ON CONFLICT(username) DO NOTHING`,
       args: [
         String(target.username || "").toLowerCase(),
         isOwnerRow(me.row) ? "owner" : "mod",
+        reason,
       ],
     },
     {
@@ -2745,6 +2856,120 @@ async function unbanUsername(env, body) {
   if (!result.affected) return fail("that handle is not banned", 404);
 
   return json({ ok: true, username: handle });
+}
+
+/**
+ * [owner]/[mod]-only: mute one operator for a while instead of banning them.
+ *
+ * The row stays and keeps its handle, so the mute expires on its own; only the
+ * five write endpoints consult it. It never touches banned_usernames, so a
+ * suspended operator never appears on the Wall of Shame.
+ */
+async function suspendUser(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isModeratorRow(me.row)) {
+    return fail(
+      "only an [owner] or [mod] can suspend a user",
+      403,
+      "forbidden",
+    );
+  }
+
+  const handle = text(body.username)
+    .replace(/^@/, "")
+    .trim()
+    .toLowerCase();
+  if (!handle) return fail("a username is required");
+
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT id, username, is_owner, is_mod FROM users WHERE username = ? COLLATE NOCASE",
+      args: [handle],
+    },
+  ]);
+  const target = found.rows[0];
+  if (!target) return fail("no such user", 404);
+  const targetId = badgeCount(target.id);
+  if (targetId === me.id) {
+    return fail("you cannot suspend your own account", 403, "forbidden");
+  }
+  if (isOwnerRow(target)) {
+    return fail("cannot suspend the [owner] account", 403, "forbidden");
+  }
+  // a [mod] is a peer of the others: only the [owner] may mute one
+  if (!isOwnerRow(me.row) && isModRow(target)) {
+    return fail("a [mod] cannot suspend another [mod]", 403, "forbidden");
+  }
+
+  const minutes = Number(body.duration_minutes ?? body.minutes);
+  if (!Number.isInteger(minutes) || minutes <= 0) {
+    return fail("suspension length must be a positive number of minutes");
+  }
+  if (minutes > SUSPEND_MAX_MINUTES) {
+    return fail("a suspension may last at most 365 days");
+  }
+  const reason = await normalizeModReason(
+    env,
+    body.reason,
+    DEFAULT_SUSPEND_REASON,
+  );
+  const until = nowSeconds() + minutes * 60;
+
+  await runWrite(env, [
+    {
+      sql: "UPDATE users SET suspended_until = ?, suspend_reason = ? WHERE id = ?",
+      args: [until, reason, targetId],
+    },
+  ]);
+
+  return json({
+    ok: true,
+    username: String(target.username || "").toLowerCase(),
+    suspended_until: until,
+    suspend_reason: reason,
+    duration_minutes: minutes,
+  });
+}
+
+/** [owner]/[mod]: lift a timed suspension before it expires. */
+async function unsuspendUser(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isModeratorRow(me.row)) {
+    return fail(
+      "only an [owner] or [mod] can unsuspend a user",
+      403,
+      "forbidden",
+    );
+  }
+
+  const handle = text(body.username)
+    .replace(/^@/, "")
+    .trim()
+    .toLowerCase();
+  if (!handle) return fail("a username is required");
+
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT id, username, suspended_until FROM users WHERE username = ? COLLATE NOCASE",
+      args: [handle],
+    },
+  ]);
+  const target = found.rows[0];
+  if (!target) return fail("no such user", 404);
+  if (suspensionRemaining(target) <= 0) {
+    return fail("that operator is not suspended", 404);
+  }
+
+  await runWrite(env, [
+    {
+      sql: "UPDATE users SET suspended_until = 0, suspend_reason = '' WHERE id = ?",
+      args: [badgeCount(target.id)],
+    },
+  ]);
+
+  return json({ ok: true, username: String(target.username || "").toLowerCase() });
 }
 
 /**
@@ -2865,6 +3090,9 @@ async function createReply(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
+
   const limited = rateLimit(`reply:${me.id}`, REPLY_RATE);
   if (!limited.ok) return tooMany(limited, "replies");
 
@@ -2939,6 +3167,9 @@ async function deleteReply(env, body) {
 async function sendDm(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const limited = rateLimit(`dm:${me.id}`, DM_RATE);
   if (!limited.ok) return tooMany(limited, "messages");
@@ -3197,6 +3428,10 @@ export default {
           return await banUser(env, body);
         case "unban_username":
           return await unbanUsername(env, body);
+        case "suspend_user":
+          return await suspendUser(env, body);
+        case "unsuspend_user":
+          return await unsuspendUser(env, body);
         case "grant_badge":
           return await grantBadge(env, body);
         case "set_mod":
@@ -3260,9 +3495,11 @@ export {
   resetStateCache,
   sendDm,
   setMod,
+  suspendUser,
   toggleBookmark,
   toggleFriend,
   unbanUsername,
+  unsuspendUser,
   unsafeProgramCode,
   updateProfile,
   yankPost,

@@ -31,9 +31,11 @@ import worker, {
   resetStateCache,
   sendDm,
   setMod,
+  suspendUser,
   toggleBookmark,
   toggleFriend,
   unbanUsername,
+  unsuspendUser,
   unsafeProgramCode,
   updateProfile,
   verifyPasscode,
@@ -1775,6 +1777,49 @@ test("get_state attaches replies, conversations and the owner ban list", async (
   }
 });
 
+test("get_state publishes the public Wall of Shame, newest first", async () => {
+  const stub = tursoStub((sql) => {
+    if (
+      sql.startsWith(
+        "SELECT username, reason, banned_at FROM banned_usernames",
+      )
+    ) {
+      return {
+        cols: ["username", "reason", "banned_at"],
+        rows: [
+          [
+            textCell("badactor"),
+            textCell("posted fork bomb"),
+            textCell("2026-01-02 09:00:00"),
+          ],
+          // a legacy row from before reasons existed
+          [textCell("hexwitch"), textCell(null), textCell("2026-01-01 09:00:00")],
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await getState(LINK_ENV, {});
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(data.banned_users, [
+      {
+        username: "badactor",
+        reason: "posted fork bomb",
+        banned_at: "2026-01-02 09:00:00",
+      },
+      {
+        username: "hexwitch",
+        reason: "violated rules",
+        banned_at: "2026-01-01 09:00:00",
+      },
+    ]);
+  } finally {
+    stub.restore();
+  }
+});
+
 // ------------------------------------------------------------ red team
 
 const LEGACY_HASH =
@@ -2500,6 +2545,62 @@ test("a [mod] may ban and unban a regular user", async () => {
     );
     assert.ok(recorded);
     assert.equal(recorded.args[0], "crt_kid");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a ban stores its sanitized, one-line reason", async () => {
+  const stub = stubBanTarget({
+    id: 3,
+    username: "crt_kid",
+    is_owner: 0,
+    is_mod: 0,
+  });
+  try {
+    const response = await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+      reason: "  \u001b[31mposted fork bomb\u001b[0m\nsecond line  ",
+    });
+    assert.equal(response.status, 200);
+    const recorded = stub.writes.find((write) =>
+      write.sql.includes("INSERT INTO banned_usernames"),
+    );
+    assert.equal(recorded.args[2], "posted fork bomb second line");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a blank or filtered reason falls back to the default", async () => {
+  const stub = stubBanTarget({
+    id: 3,
+    username: "crt_kid",
+    is_owner: 0,
+    is_mod: 0,
+  });
+  try {
+    let response = await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+      reason: "   ",
+    });
+    assert.equal(response.status, 200);
+    let recorded = stub.writes.find((write) =>
+      write.sql.includes("INSERT INTO banned_usernames"),
+    );
+    assert.equal(recorded.args[2], "violated rules");
+
+    response = await banUser(
+      { ...LINK_ENV, ENAID_BLOCKED_TERMS: "badword" },
+      { token: sessionToken(7), user_id: 3, reason: "you b4dw0rd" },
+    );
+    assert.equal(response.status, 200);
+    recorded = stub.writes
+      .filter((write) => write.sql.includes("INSERT INTO banned_usernames"))
+      .pop();
+    assert.equal(recorded.args[2], "violated rules");
   } finally {
     stub.restore();
   }
@@ -3231,4 +3332,435 @@ test("early needs a linked github account", () => {
   );
   assert.ok(isReservedHandle("Admin"));
   assert.ok(!isReservedHandle("alice"));
+});
+
+// ------------------------------------------------------------- suspensions
+
+const unixNow = () => Math.floor(Date.now() / 1000);
+
+// The client row carries the mute columns the schema now defaults, so one
+// helper serves both the gated and the expired cases.
+function suspendRow({
+  id = 3,
+  username = "crt_kid",
+  is_owner = 0,
+  is_mod = 0,
+  suspended_until = 0,
+  suspend_reason = "",
+} = {}) {
+  return {
+    cols: [
+      "id",
+      "username",
+      "is_owner",
+      "is_mod",
+      "token_version",
+      "github_id",
+      "extra_badges",
+      "suspended_until",
+      "suspend_reason",
+    ],
+    rows: [
+      [
+        intCell(id),
+        textCell(username),
+        intCell(is_owner),
+        intCell(is_mod),
+        intCell(0),
+        intCell(0),
+        textCell(""),
+        intCell(suspended_until),
+        textCell(suspend_reason),
+      ],
+    ],
+  };
+}
+
+/** A stub whose caller is one suspended row and whose posts insert cleanly. */
+function stubSuspended(fields = {}, extra) {
+  return tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return suspendRow({ ...fields, id: Number(args[0]) });
+    }
+    if (extra) {
+      const result = extra(sql, args);
+      if (result) return result;
+    }
+    if (sql.startsWith("INSERT INTO posts")) return { write: true };
+    return null;
+  });
+}
+
+const SUSPENDED_ERROR = /^Account suspended \(.+ left\): spam$/;
+
+test("a suspended operator cannot post, reply, dm, or edit anything", async () => {
+  const stub = stubSuspended({
+    suspended_until: unixNow() + 3600,
+    suspend_reason: "spam",
+  });
+  try {
+    const calls = [
+      createPost(LINK_ENV, {
+        token: sessionToken(3),
+        caption: "hello",
+        code_snippet: "print(1)",
+        language: "python",
+      }),
+      createReply(LINK_ENV, {
+        token: sessionToken(3),
+        post_id: 1,
+        body: "hello",
+      }),
+      sendDm(LINK_ENV, {
+        token: sessionToken(3),
+        recipient_id: 2,
+        body: "hello",
+      }),
+      updateProfile(LINK_ENV, {
+        token: sessionToken(3),
+        bio: "new bio",
+        ascii_avatar: "",
+        accent_color: "#7bd88f",
+      }),
+      toggleFriend(LINK_ENV, { token: sessionToken(3), target_id: 2 }),
+    ];
+    for (const response of await Promise.all(calls)) {
+      const data = await response.json();
+      assert.equal(response.status, 403);
+      assert.equal(data.ok, false);
+      assert.equal(data.code, "suspended");
+      assert.match(data.error, SUSPENDED_ERROR);
+    }
+    assert.equal(
+      stub.writes.filter((entry) => entry.sql.startsWith("INSERT INTO posts"))
+        .length,
+      0,
+      "a suspended operator writes nothing",
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an expired suspension unlocks the account on its own", async () => {
+  const stub = stubSuspended({
+    suspended_until: unixNow() - 1,
+    suspend_reason: "spam",
+  });
+  try {
+    const response = await createPost(LINK_ENV, {
+      token: sessionToken(3),
+      caption: "back",
+      code_snippet: "print(1)",
+      language: "python",
+    });
+    assert.equal(response.status, 200);
+    assert.equal(
+      stub.writes.filter((entry) => entry.sql.startsWith("INSERT INTO posts"))
+        .length,
+      1,
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a moderator suspends a handle for a set number of minutes", async () => {
+  const stub = stubModRows(
+    { "1": { id: 1, username: "orparton", is_owner: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+        return {
+          cols: ["id", "username", "is_owner", "is_mod"],
+          rows: [[intCell(3), textCell("crt_kid"), intCell(0), intCell(0)]],
+        };
+      }
+      if (sql.startsWith("UPDATE users SET suspended_until")) {
+        return { write: true };
+      }
+      return null;
+    },
+  );
+  try {
+    const before = unixNow();
+    const response = await suspendUser(LINK_ENV, {
+      token: sessionToken(1),
+      username: "@Crt_Kid",
+      duration_minutes: 1440,
+      reason: "spam in the feed",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.ok, true);
+    assert.equal(data.username, "crt_kid");
+    assert.equal(data.duration_minutes, 1440);
+    assert.ok(data.suspended_until >= before + 1440 * 60);
+    assert.ok(data.suspended_until <= unixNow() + 1440 * 60);
+
+    const write = stub.writes.find((entry) =>
+      entry.sql.startsWith("UPDATE users SET suspended_until"),
+    );
+    assert.ok(write, "the suspension is written");
+    // the pipeline encodes numbers as integer cells, so compare values
+    assert.equal(write.args[1], "spam in the feed");
+    assert.equal(Number(write.args[2]), 3);
+    assert.equal(
+      Number(write.args[0]),
+      data.suspended_until,
+      "the stored expiry is the one returned",
+    );
+    assert.ok(
+      !stub.writes.some((entry) => entry.sql.includes("banned_usernames")),
+      "a suspension never reaches the Wall of Shame",
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("suspension durations are positive and capped at a year", async () => {
+  const stub = stubModRows(
+    { "1": { id: 1, username: "orparton", is_owner: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+        return {
+          cols: ["id", "username", "is_owner", "is_mod"],
+          rows: [[intCell(3), textCell("crt_kid"), intCell(0), intCell(0)]],
+        };
+      }
+      return null;
+    },
+  );
+  try {
+    for (const duration of [0, -5, 1.5, 525601, "soon"]) {
+      const response = await suspendUser(LINK_ENV, {
+        token: sessionToken(1),
+        username: "crt_kid",
+        duration_minutes: duration,
+        reason: "spam",
+      });
+      assert.equal(response.status, 400, `duration ${duration}`);
+      assert.equal(stub.writes.length, 0);
+    }
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a [mod] cannot suspend the [owner], a peer, or themselves", async () => {
+  let target = { id: 3, username: "crt_kid", is_owner: 0, is_mod: 0 };
+  const stub = stubModRows(
+    {
+      "1": { id: 1, username: "orparton", is_owner: 1 },
+      "7": { id: 7, username: "hexwitch", is_mod: 1 },
+    },
+    (sql) => {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+        return {
+          cols: ["id", "username", "is_owner", "is_mod"],
+          rows: [
+            [
+              intCell(target.id),
+              textCell(target.username),
+              intCell(target.is_owner),
+              intCell(target.is_mod),
+            ],
+          ],
+        };
+      }
+      if (sql.startsWith("UPDATE users SET suspended_until")) {
+        return { write: true };
+      }
+      return null;
+    },
+  );
+  try {
+    // a [mod] may not touch the [owner]
+    target = { id: 1, username: "orparton", is_owner: 1, is_mod: 0 };
+    let response = await suspendUser(LINK_ENV, {
+      token: sessionToken(7),
+      username: "orparton",
+      duration_minutes: 60,
+      reason: "nope",
+    });
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).error, "cannot suspend the [owner] account");
+
+    // nor another [mod]
+    target = { id: 8, username: "tty_wizard", is_owner: 0, is_mod: 1 };
+    response = await suspendUser(LINK_ENV, {
+      token: sessionToken(7),
+      username: "tty_wizard",
+      duration_minutes: 60,
+      reason: "peer pressure",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(
+      (await response.json()).error,
+      "a [mod] cannot suspend another [mod]",
+    );
+
+    // nor themselves
+    target = { id: 7, username: "hexwitch", is_owner: 0, is_mod: 1 };
+    response = await suspendUser(LINK_ENV, {
+      token: sessionToken(7),
+      username: "hexwitch",
+      duration_minutes: 60,
+      reason: "self",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an ordinary member cannot suspend anyone", async () => {
+  const stub = stubModRows({ "9": { id: 9, username: "crt_kid" } });
+  try {
+    const response = await suspendUser(LINK_ENV, {
+      token: sessionToken(9),
+      username: "hexwitch",
+      duration_minutes: 60,
+      reason: "nope",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(
+      (await response.json()).error,
+      "only an [owner] or [mod] can suspend a user",
+    );
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("unsuspend lifts the mute early and refuses a clean handle", async () => {
+  let suspended = unixNow() + 600;
+  const stub = stubModRows(
+    { "1": { id: 1, username: "orparton", is_owner: 1 } },
+    (sql) => {
+      if (sql.startsWith("SELECT id, username, suspended_until FROM users")) {
+        return {
+          cols: ["id", "username", "suspended_until"],
+          rows: [[intCell(3), textCell("crt_kid"), intCell(suspended)]],
+        };
+      }
+      if (sql.startsWith("UPDATE users SET suspended_until = 0")) {
+        suspended = 0;
+        return { write: true };
+      }
+      return null;
+    },
+  );
+  try {
+    const response = await unsuspendUser(LINK_ENV, {
+      token: sessionToken(1),
+      username: "@crt_kid",
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).username, "crt_kid");
+
+    const again = await unsuspendUser(LINK_ENV, {
+      token: sessionToken(1),
+      username: "crt_kid",
+    });
+    assert.equal(again.status, 404);
+    assert.equal((await again.json()).error, "that operator is not suspended");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_state carries the caller's suspension and a moderator's list", async () => {
+  const row = suspendRow({
+    id: 1,
+    username: "orparton",
+    is_owner: 1,
+    suspended_until: unixNow() + 600,
+    suspend_reason: "cooling off",
+  });
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return row;
+    if (sql.startsWith("SELECT version FROM state_meta")) {
+      return { cols: ["version"], rows: [[intCell(1)]] };
+    }
+    if (sql.startsWith("SELECT username FROM banned_usernames")) {
+      return { cols: ["username"], rows: [[textCell("badactor")]] };
+    }
+    if (sql.startsWith("SELECT username, suspended_until, suspend_reason FROM users")) {
+      return {
+        cols: ["username", "suspended_until", "suspend_reason"],
+        rows: [
+          [textCell("tty_wizard"), intCell(unixNow() + 60), textCell("cooling off")],
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await getState(LINK_ENV, { token: sessionToken(1) });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.ok(data.me.suspended_until > unixNow());
+    assert.equal(data.me.suspend_reason, "cooling off");
+    assert.equal(data.banned_usernames.length, 1);
+    assert.equal(data.suspended_users.length, 1);
+    assert.equal(data.suspended_users[0].username, "tty_wizard");
+    assert.equal(data.suspended_users[0].suspend_reason, "cooling off");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("an ordinary member's get_state hides other suspensions", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return suspendRow({ id: 3, username: "crt_kid" });
+    }
+    if (sql.startsWith("SELECT version FROM state_meta")) {
+      return { cols: ["version"], rows: [[intCell(1)]] };
+    }
+    return null;
+  });
+  try {
+    const data = await (await getState(LINK_ENV, { token: sessionToken(3) })).json();
+    assert.equal(data.ok, true);
+    assert.equal(data.suspended_users, undefined);
+    assert.equal(data.banned_usernames, undefined);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a public user never carries the suspension columns", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return suspendRow({
+        id: 3,
+        suspended_until: unixNow() + 600,
+        suspend_reason: "spam",
+      });
+    }
+    if (sql.startsWith("SELECT version FROM state_meta")) {
+      return { cols: ["version"], rows: [[intCell(1)]] };
+    }
+    if (sql.includes("FROM users ORDER BY")) {
+      return suspendRow({
+        id: 3,
+        suspended_until: unixNow() + 600,
+        suspend_reason: "spam",
+      });
+    }
+    return null;
+  });
+  try {
+    const data = await (await getState(LINK_ENV, { token: sessionToken(3) })).json();
+    const peer = data.users.find((user) => user.username === "crt_kid");
+    assert.ok(peer);
+    assert.equal("suspended_until" in peer, false);
+    assert.equal("suspend_reason" in peer, false);
+  } finally {
+    stub.restore();
+  }
 });

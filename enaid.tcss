@@ -634,9 +634,42 @@ TextArea:focus {
     color: $foreground;
 }
 
+#mod-suspended {
+    width: 1fr;
+    height: auto;
+    margin-bottom: 1;
+    color: $foreground;
+}
+
+.suspend-presets {
+    width: 1fr;
+    height: auto;
+}
+
 .mod-badge-actions {
     width: 1fr;
     height: auto;
+}
+
+/* the ban reason rides beside the handle, in one row */
+.mod-ban-row {
+    width: 1fr;
+    height: auto;
+}
+
+.mod-ban-row Input {
+    width: 1fr;
+}
+
+#shame-modal {
+    width: 84;
+}
+
+#shame-body {
+    width: 1fr;
+    height: auto;
+    margin-bottom: 1;
+    color: $foreground;
 }
 
 /* ---------------------------------------------------------------- alerts */
