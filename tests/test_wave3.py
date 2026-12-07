@@ -542,19 +542,28 @@ class KeybarTests(unittest.TestCase):
         self.assertEqual(
             main.keybar_text().plain,
             "j/k:scroll  tab:filter  /:search  n:post  r:reply  y:yank  "
-            "i:inbox  a:alerts  o:settings  q:quit",
+            "i:inbox  a:alerts  w:shame  o:settings  q:quit",
         )
 
     def test_the_footer_never_outgrows_a_narrow_terminal(self):
-        # 96 columns for the daily set; only the live counts can widen it
-        self.assertLessEqual(len(main.keybar_text().plain), 96)
-        self.assertLessEqual(len(main.keybar_text(9, 9).plain), main.COMPACT_WIDTH)
-        self.assertLessEqual(len(main.keybar_text(99, 99).plain), main.COMPACT_WIDTH)
+        # 105 columns for the daily set; only the live counts can widen it
+        self.assertLessEqual(len(main.keybar_text().plain), 105)
+        self.assertLessEqual(
+            len(main.keybar_text(9, 9, 9).plain), main.COMPACT_WIDTH
+        )
+        self.assertLessEqual(
+            len(main.keybar_text(99, 99, 99).plain), main.COMPACT_WIDTH
+        )
 
     def test_unread_alerts_are_highlighted(self):
         bar = main.keybar_text(alerts=3)
         self.assertIn("a:alerts (3)", bar.plain)
         self.assertNotIn("a:alerts (", main.keybar_text().plain)
+
+    def test_banned_handles_are_counted_in_the_footer(self):
+        bar = main.keybar_text(banned=2)
+        self.assertIn("w:shame (2)", bar.plain)
+        self.assertNotIn("w:shame (", main.keybar_text().plain)
 
 
 class AlertsScreenTests(AlertBase):

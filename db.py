@@ -165,6 +165,18 @@ GITHUB_LOCK_ERROR = (
 BANNED_USERNAME_ERROR = "This username has been permanently banned."
 OWNER_DELETE_ERROR = "Owner account cannot be deleted from the client."
 BLOCKED_CONTENT_ERROR = "Submission blocked by content filter."
+# The Wall of Shame: one public line per banned handle. A reason longer than
+# BAN_REASON_LIMIT is cut, a blank one falls back to the default, and only the
+# newest BAN_LIST_LIMIT rows are published.
+BAN_REASON_LIMIT = 80
+BAN_LIST_LIMIT = 50
+DEFAULT_BAN_REASON = "violated rules"
+# A suspension is a timed mute, not a ban: it expires on its own, it never
+# locks a handle, and it never appears on the Wall of Shame.
+SUSPEND_REASON_LIMIT = BAN_REASON_LIMIT
+SUSPEND_LIST_LIMIT = 50
+DEFAULT_SUSPEND_REASON = "violated rules"
+SUSPEND_MAX_MINUTES = 365 * 24 * 60
 CODE_SAFETY_ERROR = "Post rejected by code safety filter."
 NON_PROGRAM_LANGUAGES = frozenset({"ascii", "ascii-art", "random"})
 BLOCKED_TERMS_ENV = "ENAID_BLOCKED_TERMS"
@@ -388,10 +400,16 @@ def validate_passcode_strength(username: str, passcode: str) -> None:
 
 
 def _public_user(row: Any) -> dict[str, Any]:
-    """A user row as the UI sees it: no password hash, no token generation."""
+    """A user row as the UI sees it: no password hash, no token generation.
+
+    A suspension is private too: it rides the caller's own ``me`` object and
+    the moderator's list, never the shared user snapshot.
+    """
     data = dict(row)
     data.pop("passcode_hash", None)
     data.pop("token_version", None)
+    data.pop("suspended_until", None)
+    data.pop("suspend_reason", None)
     return data
 
 
@@ -845,6 +863,91 @@ def clean_body(value: Any, limit: int, label: str) -> str:
     return body
 
 
+def _one_line_reason(value: Any, default: str, limit: int = BAN_REASON_LIMIT) -> str:
+    """Escapes gone, whitespace collapsed, cut to ``limit``, filter-checked.
+
+    A blank reason, or one the two-tier content filter refuses, falls back to
+    ``default`` so a moderator can always finish the action.
+    """
+    reason = " ".join(sanitize_body(value).split())[:limit].strip()
+    if not reason or has_blocked_content([reason]):
+        return default
+    return reason
+
+
+def normalize_ban_reason(value: Any) -> str:
+    """One line of why a handle was banned: no escapes, 80 chars at most."""
+    return _one_line_reason(value, DEFAULT_BAN_REASON)
+
+
+def normalize_suspend_reason(value: Any) -> str:
+    """One line of why a handle was suspended; blank falls back to the default."""
+    return _one_line_reason(value, DEFAULT_SUSPEND_REASON)
+
+
+def normalize_suspend_minutes(value: Any) -> int:
+    """A positive whole number of minutes, no longer than a year."""
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        raise EnaidError("suspension length must be a whole number of minutes")
+    if minutes <= 0:
+        raise EnaidError("suspension length must be a positive number of minutes")
+    if minutes > SUSPEND_MAX_MINUTES:
+        raise EnaidError("a suspension may last at most 365 days")
+    return minutes
+
+
+def suspension_remaining(row: Any, now: int | None = None) -> int:
+    """Seconds left on one row's suspension; 0 once it has expired."""
+    until = int((row or {}).get("suspended_until") or 0)
+    current = int(time.time()) if now is None else int(now)
+    return max(0, until - current)
+
+
+def format_remaining(seconds: int) -> str:
+    """`3d 4h`, `1h 5m`, `12m`, `40s`: the coarse time left in a 403."""
+    left = max(0, int(seconds))
+    days, rest = divmod(left, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
+def suspension_error(row: Any, now: int | None = None) -> str | None:
+    """The refusal for a suspended row, or None when it may write again."""
+    remaining = suspension_remaining(row, now)
+    if remaining <= 0:
+        return None
+    reason = str((row or {}).get("suspend_reason") or "") or DEFAULT_SUSPEND_REASON
+    return f"Account suspended ({format_remaining(remaining)} left): {reason}"
+
+
+def suspension_entry(row: Any) -> dict[str, Any]:
+    """One still-running suspension, as the mod console lists it."""
+    return {
+        "username": str(row.get("username") or ""),
+        "suspended_until": int(row.get("suspended_until") or 0),
+        "suspend_reason": str(row.get("suspend_reason") or "")
+        or DEFAULT_SUSPEND_REASON,
+    }
+
+
+def shame_entry(row: Any) -> dict[str, str]:
+    """One Wall of Shame row, with a legacy blank reason filled in."""
+    return {
+        "username": str(row.get("username") or ""),
+        "reason": str(row.get("reason") or "") or DEFAULT_BAN_REASON,
+        "banned_at": str(row.get("banned_at") or ""),
+    }
+
+
 def build_dm_conversations(
     messages: Sequence[dict[str, Any]],
     me_id: int,
@@ -1280,6 +1383,14 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN activity TEXT NOT NULL DEFAULT ''"
             )
+        if columns and "suspended_until" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN suspended_until INTEGER DEFAULT 0"
+            )
+        if columns and "suspend_reason" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''"
+            )
         # upgrade feeds written before posts carried a yank count
         post_columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
@@ -1302,6 +1413,10 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE banned_usernames"
                 " ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'"
+            )
+        if banned_columns and "reason" not in banned_columns:
+            self.conn.execute(
+                "ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''"
             )
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
@@ -1766,6 +1881,7 @@ class SQLiteBackend:
         status: str,
         github_only: int | None = None,
     ) -> None:
+        self._suspend_lock(int(user_id))
         check_blocked(bio, status)
         accent_color = sanitize_body(accent_color).strip().lower()
         if not ACCENT_RE.fullmatch(accent_color):
@@ -2013,6 +2129,7 @@ class SQLiteBackend:
         self, user_id: int, post_id: int, body: str
     ) -> dict[str, Any]:
         """Add one comment to a post after sanitizing and filtering it."""
+        self._suspend_lock(int(user_id))
         body = clean_body(body, MAX_REPLY, "reply")
         check_blocked(body)
         found = self.conn.execute(
@@ -2066,6 +2183,7 @@ class SQLiteBackend:
         self, sender_id: int, recipient_id: int, body: str
     ) -> int:
         """Send one private message after sanitizing and filtering it."""
+        self._suspend_lock(int(sender_id))
         body = clean_body(body, MAX_DM, "message")
         check_blocked(body)
         if int(sender_id) == int(recipient_id):
@@ -2123,6 +2241,7 @@ class SQLiteBackend:
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
+        self._suspend_lock(int(user_id))
         check_blocked(caption, code_snippet)
         check_code_safety(language, code_snippet)
         with self.conn:
@@ -2254,7 +2373,8 @@ class SQLiteBackend:
         return True
 
     async def ban_user(
-        self, actor_id: int, user_id: int) -> None:
+        self, actor_id: int, user_id: int, reason: str = ""
+    ) -> None:
         """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = self.conn.execute(
             "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
@@ -2279,11 +2399,13 @@ class SQLiteBackend:
             # the handle outlives the row: record it, and who issued the ban,
             # before the account goes
             self.conn.execute(
-                """INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
+                """INSERT INTO banned_usernames (username, banned_by, reason)
+                   VALUES (?, ?, ?)
                    ON CONFLICT(username) DO NOTHING""",
                 (
                     _normalized_handle(target["username"]),
                     "owner" if is_owner(dict(actor)) else "mod",
+                    normalize_ban_reason(reason),
                 ),
             )
             self.conn.execute(
@@ -2347,6 +2469,107 @@ class SQLiteBackend:
         ).fetchall()
         return [str(row["username"]) for row in rows]
 
+    async def banned_users(self) -> list[dict[str, str]]:
+        """The public Wall of Shame: newest bans first, capped at 50."""
+        rows = self.conn.execute(
+            """SELECT username, reason, banned_at FROM banned_usernames
+               ORDER BY banned_at DESC, rowid DESC LIMIT ?""",
+            (BAN_LIST_LIMIT,),
+        ).fetchall()
+        return [shame_entry(dict(row)) for row in rows]
+
+    def _suspend_lock(self, user_id: int) -> None:
+        """Refuse a write while this operator's suspension is still running."""
+        row = self.conn.execute(
+            "SELECT suspended_until, suspend_reason FROM users WHERE id = ?",
+            (int(user_id),),
+        ).fetchone()
+        message = suspension_error(dict(row)) if row is not None else None
+        if message:
+            raise EnaidError(message)
+
+    async def suspend_user(
+        self, actor_id: int, username: str, minutes: int, reason: str = ""
+    ) -> dict[str, Any]:
+        """[owner]/[mod]: mute one operator for a while, never a permanent ban."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can suspend a user")
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        target = self.conn.execute(
+            """SELECT id, username, is_owner, is_mod FROM users
+               WHERE username = ? COLLATE NOCASE""",
+            (handle,),
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["id"]) == int(actor_id):
+            raise EnaidError("you cannot suspend your own account")
+        if int(target["is_owner"] or 0) == 1:
+            raise EnaidError("cannot suspend the [owner] account")
+        if not is_owner(dict(actor)) and int(target["is_mod"] or 0) == 1:
+            raise EnaidError("a [mod] cannot suspend another [mod]")
+
+        length = normalize_suspend_minutes(minutes)
+        clean = normalize_suspend_reason(reason)
+        until = int(time.time()) + length * 60
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users SET suspended_until = ?, suspend_reason = ?
+                   WHERE id = ?""",
+                (until, clean, int(target["id"])),
+            )
+        return {
+            "username": _normalized_handle(target["username"]),
+            "suspended_until": until,
+            "suspend_reason": clean,
+        }
+
+    async def unsuspend_user(self, actor_id: int, username: str) -> str:
+        """[owner]/[mod]: lift a timed suspension early."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can unsuspend a user")
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        target = self.conn.execute(
+            "SELECT id, suspended_until FROM users WHERE username = ? COLLATE NOCASE",
+            (handle,),
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        if int(target["suspended_until"] or 0) <= int(time.time()):
+            raise EnaidError("that operator is not suspended")
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users SET suspended_until = 0, suspend_reason = ''
+                   WHERE id = ?""",
+                (int(target["id"]),),
+            )
+        return handle
+
+    async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
+        """[owner]/[mod]: the suspensions still running, soonest expiry first."""
+        actor = self.conn.execute(
+            "SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None or not is_moderator(dict(actor)):
+            raise EnaidError("only an [owner] or [mod] can list suspensions")
+        rows = self.conn.execute(
+            """SELECT username, suspended_until, suspend_reason FROM users
+               WHERE suspended_until > ?
+               ORDER BY suspended_until ASC LIMIT ?""",
+            (int(time.time()), SUSPEND_LIST_LIMIT),
+        ).fetchall()
+        return [suspension_entry(dict(row)) for row in rows]
+
     # ------------------------------------------------------------- friendships
 
     def _link(self, user_id: int, friend_id: int) -> str | None:
@@ -2380,6 +2603,9 @@ class SQLiteBackend:
         peers: list[dict[str, Any]] = []
         for row in rows:
             peer = dict(row)
+            # a suspension is private: peers never see the mute columns
+            peer.pop("suspended_until", None)
+            peer.pop("suspend_reason", None)
             if "accepted" in (peer["outgoing"], peer["incoming"]):
                 peer["tag"] = "[=]"
             elif "pending" in (peer["outgoing"], peer["incoming"]):
@@ -2393,6 +2619,7 @@ class SQLiteBackend:
         """Send or accept a request. Returns sent/accepted/pending/already/self."""
         if me_id == other_id:
             return "self"
+        self._suspend_lock(int(me_id))
 
         outgoing = self._link(me_id, other_id)
         incoming = self._link(other_id, me_id)
@@ -2453,6 +2680,7 @@ class StateBackend:
         self._unread: int | None = None
         self._alerts: list[dict[str, Any]] = []
         self._alerts_unread: int | None = None
+        self._banned_users: list[dict[str, Any]] = []
         self._loaded = False
         self._me_id: int | None = None
         self._token: str | None = None
@@ -2485,6 +2713,7 @@ class StateBackend:
         unread: int | None = None,
         alerts: Sequence[dict[str, Any]] | None = None,
         unread_alerts: int | None = None,
+        banned_users: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         early_ids = early_member_ids(users)
         self._users = {}
@@ -2546,6 +2775,10 @@ class StateBackend:
         self._alerts_unread = (
             None if unread_alerts is None else max(0, int(unread_alerts))
         )
+        if banned_users is not None:
+            self._banned_users = [
+                dict(entry) for entry in banned_users if isinstance(entry, dict)
+            ]
         self._loaded = True
 
     async def _ensure(self) -> None:
@@ -2562,7 +2795,10 @@ class StateBackend:
         handle = username.strip().lstrip("@").casefold()
         for user in self._users.values():
             if str(user.get("username", "")).casefold() == handle:
-                return dict(user)
+                found = dict(user)
+                found.pop("suspended_until", None)
+                found.pop("suspend_reason", None)
+                return found
         return None
 
     async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
@@ -2642,7 +2878,13 @@ class StateBackend:
 
     async def list_users(self, me_id: int) -> list[dict[str, Any]]:
         await self._ensure()
-        return tag_peers(list(self._users.values()), self._links, int(me_id))
+        peers = []
+        for user in self._users.values():
+            peer = dict(user)
+            peer.pop("suspended_until", None)
+            peer.pop("suspend_reason", None)
+            peers.append(peer)
+        return tag_peers(peers, self._links, int(me_id))
 
     def _set_yanks(self, post_id: int, count: int) -> None:
         """Keep the local snapshot honest without rebuilding the whole feed."""
@@ -2688,6 +2930,22 @@ class StateBackend:
         raise NotImplementedError
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
+        raise NotImplementedError
+
+    async def banned_users(self) -> list[dict[str, str]]:
+        """The public Wall of Shame, straight from the shared snapshot."""
+        await self._ensure()
+        return [shame_entry(entry) for entry in self._banned_users]
+
+    async def suspend_user(
+        self, actor_id: int, username: str, minutes: int, reason: str = ""
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def unsuspend_user(self, actor_id: int, username: str) -> str:
+        raise NotImplementedError
+
+    async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
         raise NotImplementedError
 
     async def unban_username(self, actor_id: int, username: str) -> str:
@@ -3008,6 +3266,9 @@ class TursoBackend(StateBackend):
             "ALTER TABLE posts ADD COLUMN is_pinned INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'",
+            "ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN suspended_until INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -3404,6 +3665,7 @@ class TursoBackend(StateBackend):
         status: str,
         github_only: int | None = None,
     ) -> None:
+        await self._suspend_lock(int(user_id))
         check_blocked(bio, status)
         accent_color = sanitize_body(accent_color).strip().lower()
         if not ACCENT_RE.fullmatch(accent_color):
@@ -3486,6 +3748,7 @@ class TursoBackend(StateBackend):
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
+        await self._suspend_lock(int(user_id))
         check_blocked(caption, code_snippet)
         check_code_safety(language, code_snippet)
         inserted = await self._write(
@@ -3638,6 +3901,7 @@ class TursoBackend(StateBackend):
         self, user_id: int, post_id: int, body: str
     ) -> dict[str, Any]:
         """Add one comment to a post after sanitizing and filtering it."""
+        await self._suspend_lock(int(user_id))
         body = clean_body(body, MAX_REPLY, "reply")
         check_blocked(body)
         found = await self._batch(
@@ -3695,6 +3959,7 @@ class TursoBackend(StateBackend):
         self, sender_id: int, recipient_id: int, body: str
     ) -> int:
         """Send one private message after sanitizing and filtering it."""
+        await self._suspend_lock(int(sender_id))
         body = clean_body(body, MAX_DM, "message")
         check_blocked(body)
         if int(sender_id) == int(recipient_id):
@@ -3731,7 +3996,9 @@ class TursoBackend(StateBackend):
         await self.refresh()
         return max(0, int(result[0]["affected"] or 0))
 
-    async def ban_user(self, actor_id: int, user_id: int) -> None:
+    async def ban_user(
+        self, actor_id: int, user_id: int, reason: str = ""
+    ) -> None:
         """[owner]/[mod] moderation: drop one account and everything it wrote."""
         actor = await self.get_user_by_id(actor_id)
         if not is_moderator(actor):
@@ -3751,11 +4018,13 @@ class TursoBackend(StateBackend):
                 # the handle outlives the row: record it, and who issued the
                 # ban, before the account goes
                 (
-                    """INSERT INTO banned_usernames (username, banned_by) VALUES (?, ?)
+                    """INSERT INTO banned_usernames (username, banned_by, reason)
+                       VALUES (?, ?, ?)
                        ON CONFLICT(username) DO NOTHING""",
                     (
                         _normalized_handle(target.get("username")),
                         "owner" if is_owner(actor) else "mod",
+                        normalize_ban_reason(reason),
                     ),
                 ),
                 (
@@ -3825,9 +4094,148 @@ class TursoBackend(StateBackend):
         )
         return [str(row.get("username") or "") for row in found[0]["rows"]]
 
+    async def banned_users(self) -> list[dict[str, str]]:
+        """The public Wall of Shame: newest bans first, capped at 50."""
+        found = await self._batch(
+            [
+                (
+                    """SELECT username, reason, banned_at FROM banned_usernames
+                       ORDER BY banned_at DESC, rowid DESC LIMIT ?""",
+                    (BAN_LIST_LIMIT,),
+                )
+            ]
+        )
+        return [shame_entry(row) for row in found[0]["rows"]]
+
+    async def _suspend_lock(self, user_id: int) -> None:
+        """Refuse a write while this operator's suspension is still running."""
+        found = await self._batch(
+            [
+                (
+                    "SELECT suspended_until, suspend_reason FROM users WHERE id = ?",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        message = suspension_error(rows[0]) if rows else None
+        if message:
+            raise EnaidError(message)
+
+    async def suspend_user(
+        self, actor_id: int, username: str, minutes: int, reason: str = ""
+    ) -> dict[str, Any]:
+        """[owner]/[mod]: mute one operator for a while, never a permanent ban."""
+        actor = await self._batch(
+            [("SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),))]
+        )
+        actor_rows = actor[0]["rows"]
+        if not actor_rows or not is_moderator(actor_rows[0]):
+            raise EnaidError("only an [owner] or [mod] can suspend a user")
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        target = await self._batch(
+            [
+                (
+                    """SELECT id, username, is_owner, is_mod FROM users
+                       WHERE username = ? COLLATE NOCASE""",
+                    (handle,),
+                )
+            ]
+        )
+        rows = target[0]["rows"]
+        if not rows:
+            raise EnaidError("no such user")
+        row = rows[0]
+        target_id = int(row.get("id") or 0)
+        if target_id == int(actor_id):
+            raise EnaidError("you cannot suspend your own account")
+        if is_owner(row):
+            raise EnaidError("cannot suspend the [owner] account")
+        if not is_owner(actor_rows[0]) and int(row.get("is_mod") or 0) == 1:
+            raise EnaidError("a [mod] cannot suspend another [mod]")
+
+        length = normalize_suspend_minutes(minutes)
+        clean = normalize_suspend_reason(reason)
+        until = int(time.time()) + length * 60
+        await self._write(
+            [
+                (
+                    """UPDATE users SET suspended_until = ?, suspend_reason = ?
+                       WHERE id = ?""",
+                    (until, clean, target_id),
+                )
+            ]
+        )
+        await self.refresh()
+        return {
+            "username": _normalized_handle(row.get("username")),
+            "suspended_until": until,
+            "suspend_reason": clean,
+        }
+
+    async def unsuspend_user(self, actor_id: int, username: str) -> str:
+        """[owner]/[mod]: lift a timed suspension early."""
+        actor = await self._batch(
+            [("SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),))]
+        )
+        actor_rows = actor[0]["rows"]
+        if not actor_rows or not is_moderator(actor_rows[0]):
+            raise EnaidError("only an [owner] or [mod] can unsuspend a user")
+        handle = _normalized_handle(username)
+        if not handle:
+            raise EnaidError("a username is required")
+        target = await self._batch(
+            [
+                (
+                    "SELECT id, suspended_until FROM users"
+                    " WHERE username = ? COLLATE NOCASE",
+                    (handle,),
+                )
+            ]
+        )
+        rows = target[0]["rows"]
+        if not rows:
+            raise EnaidError("no such user")
+        if int(rows[0].get("suspended_until") or 0) <= int(time.time()):
+            raise EnaidError("that operator is not suspended")
+        await self._write(
+            [
+                (
+                    """UPDATE users SET suspended_until = 0, suspend_reason = ''
+                       WHERE id = ?""",
+                    (int(rows[0].get("id") or 0),),
+                )
+            ]
+        )
+        await self.refresh()
+        return handle
+
+    async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
+        """[owner]/[mod]: the suspensions still running, soonest expiry first."""
+        actor = await self._batch(
+            [("SELECT is_owner, is_mod FROM users WHERE id = ?", (int(actor_id),))]
+        )
+        actor_rows = actor[0]["rows"]
+        if not actor_rows or not is_moderator(actor_rows[0]):
+            raise EnaidError("only an [owner] or [mod] can list suspensions")
+        found = await self._batch(
+            [
+                (
+                    """SELECT username, suspended_until, suspend_reason FROM users
+                       WHERE suspended_until > ?
+                       ORDER BY suspended_until ASC LIMIT ?""",
+                    (int(time.time()), SUSPEND_LIST_LIMIT),
+                )
+            ]
+        )
+        return [suspension_entry(row) for row in found[0]["rows"]]
+
     # ------------------------------------------------------------- friendships
 
     async def _accept_friend(self, me_id: int, other_id: int) -> None:
+        await self._suspend_lock(int(me_id))
         await self._write(
             [
                 (
@@ -3849,6 +4257,7 @@ class TursoBackend(StateBackend):
         await self.refresh()
 
     async def _request_friend(self, me_id: int, other_id: int) -> None:
+        await self._suspend_lock(int(me_id))
         await self._write(
             [
                 (
@@ -3994,6 +4403,7 @@ class RelayBackend(StateBackend):
             unread=int(data.get("unread_dm_count") or 0),
             alerts=data.get("alerts") or [],
             unread_alerts=int(data.get("unread_alert_count") or 0),
+            banned_users=data.get("banned_users") or [],
         )
 
     async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
@@ -4285,6 +4695,42 @@ class RelayBackend(StateBackend):
         handles = data.get("banned_usernames")
         return [str(handle) for handle in handles] if isinstance(handles, list) else []
 
+    async def suspend_user(
+        self, actor_id: int, username: str, minutes: int, reason: str = ""
+    ) -> dict[str, Any]:
+        """The worker re-checks the moderator role against the live row."""
+        self._require_self(actor_id)
+        data = await self._call(
+            "suspend_user",
+            username=_normalized_handle(username),
+            duration_minutes=int(minutes),
+            reason=reason,
+        )
+        await self.refresh()
+        return {
+            "username": str(data.get("username") or _normalized_handle(username)),
+            "suspended_until": int(data.get("suspended_until") or 0),
+            "suspend_reason": str(data.get("suspend_reason") or ""),
+        }
+
+    async def unsuspend_user(self, actor_id: int, username: str) -> str:
+        """The worker lifts the suspension; the client adopts the new snapshot."""
+        self._require_self(actor_id)
+        data = await self._call(
+            "unsuspend_user", username=_normalized_handle(username)
+        )
+        await self.refresh()
+        return str(data.get("username") or _normalized_handle(username))
+
+    async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
+        """The worker includes active suspensions in a moderator's get_state."""
+        self._require_self(actor_id)
+        data = await self._call("get_state")
+        rows = data.get("suspended_users")
+        if not isinstance(rows, list):
+            return []
+        return [suspension_entry(row) for row in rows if isinstance(row, dict)]
+
     async def _accept_friend(self, me_id: int, other_id: int) -> None:
         self._require_self(me_id)
         await self._call("toggle_friend", target_id=int(other_id))
@@ -4411,6 +4857,20 @@ class Database:
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
         return await self.backend.banned_usernames(actor_id)
+
+    async def banned_users(self) -> list[dict[str, str]]:
+        return await self.backend.banned_users()
+
+    async def suspend_user(
+        self, actor_id: int, username: str, minutes: int, reason: str = ""
+    ) -> dict[str, Any]:
+        return await self.backend.suspend_user(actor_id, username, minutes, reason)
+
+    async def unsuspend_user(self, actor_id: int, username: str) -> str:
+        return await self.backend.unsuspend_user(actor_id, username)
+
+    async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
+        return await self.backend.suspended_users(actor_id)
 
     # replies
     async def list_replies(self, post_id: int) -> list[dict[str, Any]]:

@@ -6,6 +6,7 @@ import re
 import sqlite3
 import webbrowser
 from collections import OrderedDict
+from datetime import datetime
 from typing import Any, Callable
 
 import httpx
@@ -25,6 +26,7 @@ from textual.widgets.text_area import TextAreaTheme
 from db import (
     BADGE_ORDER,
     BADGE_PRIORITY,
+    DEFAULT_BAN_REASON,
     GITHUB_VERIFY_URL,
     MAX_DM,
     MAX_REPLY,
@@ -61,6 +63,19 @@ ACCENT = "#ffd166"
 # older imports keep pointing at the colour that is live now.
 AMBER = PRIMARY
 DANGER = "#ff5f5f"
+# The Wall of Shame keeps one colour whatever the theme: a ban is not chrome.
+CRIMSON = "#ff3b5c"
+# Timed suspensions the mod console offers, in minutes and as a short label.
+SUSPEND_PRESETS = ((60, "1h"), (1440, "24h"), (10080, "7d"), (43200, "30d"))
+SUSPEND_LABELS = {minutes: label for minutes, label in SUSPEND_PRESETS}
+
+
+def _until_text(until: Any) -> str:
+    """`2026-12-06 21:40`: when a suspension lifts, in local time."""
+    try:
+        return datetime.fromtimestamp(int(until)).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, TypeError, ValueError):
+        return "unknown"
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 # Every badge has its own hue, so a feed of tiered operators reads at a glance.
@@ -2451,6 +2466,7 @@ class ModerationModal(ModalScreen[bool]):
         self.me = dict(me)
         self.changed = False
         self._pending_ban = ""
+        self._suspend_minutes = SUSPEND_PRESETS[0][0]
 
     @property
     def _me_id(self) -> int:
@@ -2465,12 +2481,19 @@ class ModerationModal(ModalScreen[bool]):
             yield Static(
                 Text("ban & permanently lock", style=MUTED), classes="field-label"
             )
-            yield Input(
-                placeholder="@username",
-                max_length=17,
-                id="mod-ban",
-                classes="compact-input",
-            )
+            with Horizontal(classes="mod-ban-row"):
+                yield Input(
+                    placeholder="@username",
+                    max_length=17,
+                    id="mod-ban",
+                    classes="compact-input",
+                )
+                yield Input(
+                    placeholder="reason (optional)",
+                    max_length=80,
+                    id="mod-ban-reason",
+                    classes="compact-input",
+                )
             yield ActionLabel(
                 "[ BAN & LOCK USER ]",
                 widget_id="mod-ban-go",
@@ -2491,6 +2514,46 @@ class ModerationModal(ModalScreen[bool]):
                 widget_id="mod-unban-go",
                 classes="github-button",
             )
+            yield Static(
+                Text("timed suspension  //  mute, never erase", style=MUTED),
+                classes="field-label",
+            )
+            with Horizontal(classes="mod-ban-row"):
+                yield Input(
+                    placeholder="@username",
+                    max_length=17,
+                    id="mod-suspend",
+                    classes="compact-input",
+                )
+                yield Input(
+                    placeholder="reason (optional)",
+                    max_length=80,
+                    id="mod-suspend-reason",
+                    classes="compact-input",
+                )
+            with Horizontal(classes="suspend-presets"):
+                for minutes, label in SUSPEND_PRESETS:
+                    yield ActionLabel(
+                        f"[ {label} ]",
+                        widget_id=f"mod-suspend-{minutes}",
+                        classes="suspend-preset",
+                        render_style=MUTED,
+                    )
+            with Horizontal(classes="mod-badge-actions"):
+                yield ActionLabel(
+                    "[ SUSPEND ]",
+                    widget_id="mod-suspend-go",
+                    classes="github-button",
+                )
+                yield ActionLabel(
+                    "[ UNSUSPEND ]",
+                    widget_id="mod-unsuspend-go",
+                    classes="github-button",
+                )
+            yield Static(
+                Text("active suspensions", style=MUTED), classes="field-label"
+            )
+            yield Static(Text("loading...", style=MUTED), id="mod-suspended")
             if self._is_owner:
                 yield Static(
                     Text("custom badge  //  grant or remove", style=MUTED),
@@ -2550,7 +2613,22 @@ class ModerationModal(ModalScreen[bool]):
         )
         box.styles.border_title_color = ACCENT
         self.query_one("#mod-ban", Input).focus()
-        self.run_worker(self._reload_banned(), group="mod")
+        self._paint_presets()
+        self.run_worker(self._reload_mod_lists(), group="mod")
+
+    async def _reload_mod_lists(self) -> None:
+        await self._reload_banned()
+        await self._reload_suspended()
+
+    def _paint_presets(self) -> None:
+        """Mark the selected duration: the label text itself never moves."""
+        for minutes, _label in SUSPEND_PRESETS:
+            try:
+                button = self.query_one(f"#mod-suspend-{minutes}", ActionLabel)
+            except NoMatches:
+                continue
+            button.render_style = ACCENT if minutes == self._suspend_minutes else MUTED
+            button.refresh()
 
     def _handle(self, widget_id: str) -> str:
         return (
@@ -2581,6 +2659,30 @@ class ModerationModal(ModalScreen[bool]):
             body.append("none", style=MUTED)
         self.query_one("#mod-banned", Static).update(body)
 
+    async def _reload_suspended(self) -> None:
+        try:
+            entries = await self.app.db.suspended_users(self._me_id)
+        except EnaidError as exc:
+            self._note(str(exc))
+            entries = []
+        if not self.is_mounted:
+            return
+        body = Text()
+        if not entries:
+            body.append("none", style=MUTED)
+        else:
+            for index, entry in enumerate(entries):
+                if index:
+                    body.append("\n")
+                body.append(f"@{entry['username']}", style=f"bold {DANGER}")
+                body.append(" until ", style=MUTED)
+                body.append(_until_text(entry.get("suspended_until")), style=MUTED)
+                body.append(" \u2014 ", style=MUTED)
+                body.append(
+                    str(entry.get("suspend_reason") or ""), style=TEXT
+                )
+        self.query_one("#mod-suspended", Static).update(body)
+
     @on(ActionLabel.Pressed, "#mod-ban-go")
     async def ban_pressed(self, event: ActionLabel.Pressed) -> None:
         event.stop()
@@ -2588,6 +2690,8 @@ class ModerationModal(ModalScreen[bool]):
         if not handle:
             self._note("enter a @username")
             return
+        # the reason rides beside the handle, and is cleaned in the backend
+        reason = self.query_one("#mod-ban-reason", Input).value
         if self._pending_ban != handle:
             # a permanent ban is destructive: the second press is the consent
             self._pending_ban = handle
@@ -2603,12 +2707,13 @@ class ModerationModal(ModalScreen[bool]):
             self._note("no such operator")
             return
         try:
-            await self.app.db.ban_user(self._me_id, int(user["id"]))
+            await self.app.db.ban_user(self._me_id, int(user["id"]), reason)
         except EnaidError as exc:
             self._note(str(exc))
             return
         self.changed = True
         self.query_one("#mod-ban", Input).value = ""
+        self.query_one("#mod-ban-reason", Input).value = ""
         self._note(f"banned @{handle} // handle locked for good", ok=True)
         await self._reload_banned()
 
@@ -2628,6 +2733,62 @@ class ModerationModal(ModalScreen[bool]):
         self.query_one("#mod-unban", Input).value = ""
         self._note(f"@{lifted} is no longer banned", ok=True)
         await self._reload_banned()
+
+    @on(ActionLabel.Pressed, ".suspend-preset")
+    def preset_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        widget_id = event.control.id or ""
+        try:
+            minutes = int(widget_id.rsplit("-", 1)[-1])
+        except ValueError:
+            return
+        if minutes not in SUSPEND_LABELS:
+            return
+        self._suspend_minutes = minutes
+        self._paint_presets()
+        self._note(f"suspension length: {SUSPEND_LABELS[minutes]}")
+
+    @on(ActionLabel.Pressed, "#mod-suspend-go")
+    async def suspend_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        handle = self._handle("#mod-suspend")
+        if not handle:
+            self._note("enter a @username")
+            return
+        reason = self.query_one("#mod-suspend-reason", Input).value
+        try:
+            entry = await self.app.db.suspend_user(
+                self._me_id, handle, self._suspend_minutes, reason
+            )
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self.query_one("#mod-suspend", Input).value = ""
+        self.query_one("#mod-suspend-reason", Input).value = ""
+        self._note(
+            f"@{entry['username']} suspended for "
+            f"{SUSPEND_LABELS[self._suspend_minutes]}",
+            ok=True,
+        )
+        await self._reload_suspended()
+
+    @on(ActionLabel.Pressed, "#mod-unsuspend-go")
+    async def unsuspend_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        handle = self._handle("#mod-suspend")
+        if not handle:
+            self._note("enter a @username")
+            return
+        try:
+            lifted = await self.app.db.unsuspend_user(self._me_id, handle)
+        except EnaidError as exc:
+            self._note(str(exc))
+            return
+        self.changed = True
+        self.query_one("#mod-suspend", Input).value = ""
+        self._note(f"@{lifted} is no longer suspended", ok=True)
+        await self._reload_suspended()
 
     @on(ActionLabel.Pressed, "#mod-badge-grant")
     async def grant_pressed(self, event: ActionLabel.Pressed) -> None:
@@ -2707,6 +2868,59 @@ class ModerationModal(ModalScreen[bool]):
 
     def action_close(self) -> None:
         self.dismiss(self.changed)
+
+
+class WallOfShameModal(ModalScreen[None]):
+    """`w`: the public [ WALL OF SHAME ] -- locked handles and their reasons."""
+
+    BINDINGS = [Binding("escape", "close", "close", show=False)]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="shame-modal", classes="modal"):
+            yield Static(Text("loading...", style=MUTED), id="shame-body")
+            yield ActionLabel(
+                "[ CLOSE ]", widget_id="shame-close", classes="github-button"
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#shame-modal", VerticalScroll)
+        box.border_title = Text("[ WALL OF SHAME ]")
+        box.styles.border_title_color = CRIMSON
+        box.styles.border = ("round", CRIMSON)
+        self.run_worker(self._load(), group="shame")
+
+    async def _load(self) -> None:
+        try:
+            entries = await self.app.db.banned_users()
+        except EnaidError as exc:
+            if self.is_mounted:
+                self.query_one("#shame-body", Static).update(
+                    Text(f"[!] {exc}", style=DANGER)
+                )
+            return
+        if not self.is_mounted:
+            return
+        body = Text()
+        if not entries:
+            body.append("no banned users yet \u2014 keep it clean", style=MUTED)
+        else:
+            for index, entry in enumerate(entries):
+                if index:
+                    body.append("\n")
+                body.append(f"@{entry['username']}", style=f"bold {CRIMSON}")
+                body.append(" \u2014 ", style=MUTED)
+                body.append(
+                    str(entry.get("reason") or DEFAULT_BAN_REASON), style=TEXT
+                )
+        self.query_one("#shame-body", Static).update(body)
+
+    @on(ActionLabel.Pressed, "#shame-close")
+    def close_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self.dismiss(None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 
 class NewPostModal(ModalScreen[dict[str, Any] | None]):
