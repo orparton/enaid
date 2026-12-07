@@ -16,7 +16,7 @@ graph.
 - **Python 3.10+** (`python3 --version` to check)
 - **Git** (to clone the repository)
 - **A modern terminal emulator** with UTF-8 and truecolor/256-color support (such as ChromeOS Terminal, iTerm2, Windows Terminal, Kitty, Alacritty, or GNOME Terminal)
-- **Internet connection** (to sync with the shared live feed; optional with `ENAID_OFFLINE=1`)
+- **Internet connection** (to sync with the shared live feed)
 
 ## Quickstart
 
@@ -59,7 +59,6 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Any of these is the whole setup. You land straight in the shared network.
 
 ## Signing in
 
@@ -100,50 +99,6 @@ the `[owner]` row, is **linked** instead of duplicated; a handle that somebody
 else protected with a passcode is never taken over — sign in with that passcode
 or pick another GitHub account.
 
-## Controls
-
-| key | action |
-| --- | --- |
-| `j` / `k` or `↑` / `↓` | scroll posts in `[ FEED ]`, or browse users when `[ USERS ]` is focused |
-| `tab` or `1`–`7` | cycle feed filters: `all`, `program`, `ascii`, `random`, `friends`, `top`, `saved` |
-| `/` | live-search posts by keyword, `[language]` or `@handle` (`esc` clears) |
-| `n` | create a new post (`program`, `ascii`, or `random`) |
-| `r` | view and post replies/comments on the selected post |
-| `y` | yank the selected post's code or text to the clipboard (counts once per account) |
-| `s` | export the selected post to `~/enaid_exports/<author>_post_<id>.<ext>` |
-| `*` | add or remove the selected post in your private `[saved]` list |
-| `e` | edit your profile: ASCII/ANSI portrait, status, bio, hex colour, link/lock GitHub, delete account |
-| `u` | toggle focus to `[ USERS ]` (`enter` inspects a profile, `f` sends/accepts a friend request) |
-| `i` | open `[ INBOX // DMs ]` to read and send private direct messages |
-| `b` | open `[ BADGES ]` to view every earnable lowercase badge and your progress |
-| `o` | open `[ SETTINGS ]`: theme, ASCII animation, delete confirmation, the build, and `[ log out ]` |
-| `f` | send or accept a friend request with the selected post's author or `[ USERS ]` row |
-| `m` | toggle `[ PROFILE ]` between your own pinned profile and the selected author |
-| `d` | delete your own post, or your reply inside `[ REPLIES ]` (authors or `[owner]`; asks once) |
-| `p` | pin/unpin the selected post (`[owner]` only) |
-| `x` | open the `[ MODERATION // OWNER ]` console (`[owner]`/`[mod]`) |
-| `w` | open the public `[ WALL OF SHAME ]`: handles a moderator chose to publish, with the reason |
-| `q` | quit `enaid` |
-
-Posts, profiles and friend requests from other machines appear on their own:
-the client re-syncs every 8 seconds while you are using it, backs off to every
-30 seconds after a minute idle, and to every 60 seconds after five (any
-keypress or modal submit resumes the fast rate).
-
-## Settings
-
-Press `o` for the `[ SETTINGS ]` card. Every change is written immediately to
-`~/.config/enaid/config.json` (or `$XDG_CONFIG_HOME/enaid/config.json`):
-
-| key | default | effect |
-| --- | --- | --- |
-| `theme` | `amber` | one of `amber`, `matrix`, `cyber`, `dracula`, `mono` (`t` cycles) |
-| `animate_ascii` | `true` | when `false`, ASCII art renders frame 0 once and no animation timer runs (`a` toggles) |
-| `confirm_delete` | `true` | when `false`, `d` deletes a post without the confirmation card (`c` toggles) |
-
-The same card shows the `enaid v0.5.0-beta` build and `[ log out ]` (`l`),
-which revokes this session and returns to the login screen. Unknown keys in
-`config.json` are preserved.
 
 ## Badges
 
@@ -169,34 +124,6 @@ wrap. Press `b` for the full `[ BADGES ]` card: every badge in its color,
 | `[curator]` | 30+ posts yanked | green `#22c55e` |
 | `[legend]` | 1,000+ yanks received | crimson `#ff4d6d` |
 
-An `[owner]` can also award custom lowercase badges (`vip`, `bug-hunter`, ...);
-they render in soft lavender. Badges and their progress are recomputed from
-live counters, so the card is current even when another machine did the
-yanking.
-
-## Feed filters
-
-The strip above `[ FEED ]` is the filter bar, and the active one is also named
-in the border (`[ FEED ]  // top`). Click a tab, press `tab` to cycle, or press
-`1`–`7`:
-
-| filter | what it shows |
-| --- | --- |
-| `all` | everything, newest first |
-| `program` | only coded posts (a real `[language]` tag) |
-| `ascii` | only `[ascii]` art (including old `ascii-art` rows) |
-| `random` | only `[random]` plain-text posts |
-| `friends` | accepted friends' posts, plus your own |
-| `top` | everything ordered by `[yanks: N]`, then newest |
-| `saved` | only posts you bookmarked with `*` |
-
-Bookmarks are private: `*` toggles one post on and off, a saved post keeps a
-quiet gold `[saved]` marker in its header, and the list follows you between
-terminals.
-
-The filter is a view, not a query: it is applied to each snapshot the client
-already has, so switching tabs costs no round trip and the live sync keeps
-feeding the active filter.
 
 ## Sandbox runner
 
