@@ -498,6 +498,10 @@ def _fingerprint(
     )
 
 
+# the login preview stays a compact teaser: six freshest rows, then a count
+LOGIN_PREVIEW = 6
+
+
 class LoginScreen(Screen):
     """Handle + passcode login; unknown handles register on first use.
 
@@ -573,14 +577,18 @@ class LoginScreen(Screen):
         await self._show_operators()
 
     async def _show_operators(self) -> None:
+        """Preview the newest registrations; the directory has the full list."""
         seeds = Text()
-        seeds.append("registered users", style=MUTED)
+        seeds.append("newest users", style=MUTED)
         try:
             users = await self.app.db.all_users()
         except EnaidError as exc:
             users = []
             seeds.append(f"\n  [!] {exc}", style=TEXT)
-        for user in users:
+        else:
+            users.sort(key=lambda user: int(user.get("id") or 0), reverse=True)
+        newest = users[:LOGIN_PREVIEW]
+        for user in newest:
             accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else TEXT
             custom = sanitize_text(user["status"])
             seeds.append("\n  ")
@@ -588,6 +596,9 @@ class LoginScreen(Screen):
             seeds.append(f" @{sanitize_text(user['username'])}", style=accent)
             if custom:
                 seeds.append(f"  {custom}", style=MUTED)
+        hidden = len(users) - len(newest)
+        if hidden > 0:
+            seeds.append(f"\n  ...and {hidden} more", style=MUTED)
         self.query_one("#login-seeds", Static).update(seeds)
 
     def _error(self, message: str) -> None:
