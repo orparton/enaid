@@ -54,9 +54,9 @@ Screen {
 #profile {
     width: 1fr;
     height: 62%;
-    border: solid $panel;
+    border: solid $primary;
     border-title-align: left;
-    border-title-color: $foreground;
+    border-title-color: $accent;
     background: $surface;
     padding: 0 1;
     overflow-x: hidden;
@@ -87,9 +87,9 @@ Screen {
 #peers {
     width: 1fr;
     height: 38%;
-    border: solid $panel;
+    border: solid $primary;
     border-title-align: left;
-    border-title-color: $foreground;
+    border-title-color: $accent;
     background: $background;
     padding: 0 1;
     scrollbar-size-vertical: 1;
@@ -104,9 +104,9 @@ Screen {
     width: 1fr;
     height: 8;
     display: none;
-    border: solid $panel;
+    border: solid $primary;
     border-title-align: left;
-    border-title-color: $foreground;
+    border-title-color: $accent;
     background: $background;
     padding: 0 1;
     scrollbar-size-vertical: 1;
@@ -191,9 +191,9 @@ Screen {
 #feed {
     width: 1fr;
     height: 1fr;
-    border: solid $panel;
+    border: solid $primary;
     border-title-align: left;
-    border-title-color: $foreground;
+    border-title-color: $accent;
     background: $background;
     padding: 0 1;
     scrollbar-size-vertical: 1;
@@ -265,9 +265,9 @@ Screen {
     width: 68;
     max-width: 94%;
     height: auto;
-    border: solid $panel;
+    border: solid $primary;
     border-title-align: left;
-    border-title-color: $foreground;
+    border-title-color: $accent;
     background: $background;
     padding: 0 1;
 }
@@ -378,9 +378,9 @@ ModalScreen {
     max-width: 96%;
     height: auto;
     max-height: 96%;
-    border: solid $panel;
+    border: solid $primary;
     border-title-align: left;
-    border-title-color: $foreground;
+    border-title-color: $accent;
     background: $background;
     padding: 0 1;
 }

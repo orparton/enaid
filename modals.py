@@ -328,6 +328,18 @@ class SettingsModal(ModalScreen[None]):
             self.query_one("#settings-info", Static).update(self._info_text())
         except Exception:  # pragma: no cover - the card is still mounting
             pass
+        # a live theme change repaints the card's own frame and accent
+        try:
+            box = self.query_one("#settings-modal", Vertical)
+            box.styles.border_title_color = AMBER
+        except Exception:  # pragma: no cover - the card is still mounting
+            pass
+        try:
+            logout = self.query_one("#settings-logout", ActionLabel)
+            logout.render_style = AMBER
+            logout.refresh()
+        except Exception:  # pragma: no cover - the card is still mounting
+            pass
 
     # --------------------------------------------------------------- toggles
 

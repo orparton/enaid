@@ -1118,6 +1118,36 @@ class SandboxRunnerModal(ModalScreen[None]):
         self.dismiss(None)
 
 
+def profile_meta_text(
+    user: dict[str, Any], friend_count: int, accent: str
+) -> Text:
+    """The identity card under the portrait: handle, presence, status, friends.
+
+    The custom status is bracketed only when there is one, so an account with
+    no status renders `● • 0 friends` instead of an empty `[  ]` slot.
+    """
+    handle = sanitize_text(user["username"])
+    meta = Text()
+    meta.append(f"@{handle}", style=f"bold {accent}")
+    meta.append("\n")
+    meta.append_text(presence_text(user))
+    activity = activity_label(user)
+    if activity:
+        meta.append(" ")
+        meta.append(activity, style=AMBER)
+    custom = short_status(sanitize_text(user.get("status")), limit=24)
+    if custom:
+        meta.append(f" [ {custom} ]", style=MUTED)
+    meta.append(f" \u2022 {friend_count} friends", style=TEXT)
+    meta.append("\n")
+    if badge_names(user):
+        # every earned badge, in full, each in its own tier colour
+        meta.append_text(badges_text(user))
+        meta.append("\n")
+    meta.append(display_bio(user.get("bio")), style=TEXT)
+    return meta
+
+
 class ProfilePanel(VerticalScroll):
     """Large ASCII portrait + identity card for the inspected operator.
 
@@ -1145,12 +1175,9 @@ class ProfilePanel(VerticalScroll):
     def show(self, user: dict[str, Any], friend_count: int) -> None:
         accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else MUTED
         handle = sanitize_text(user["username"])
-        status = sanitize_text(user["status"]) or "offline"
         title = Text(f"[ PROFILE // @{handle} ]")
         title.append_text(badges_text(user, limit=COMPACT_BADGES))
         self.border_title = title
-        self.styles.border = ("solid", accent)
-        self.styles.border_title_color = accent
 
         art = self.query_one("#profile-art", AnimatedArtView)
         animation = parse_animation(user["ascii_avatar"])
@@ -1162,28 +1189,9 @@ class ProfilePanel(VerticalScroll):
         art.set_animation(animation, rows=self._art_rows(animation), accent=accent)
         self._sync_timer(animation)
 
-        meta = Text()
-        meta.append(f"@{handle}", style=f"bold {accent}")
-        meta.append("\n")
-        meta.append_text(presence_text(user))
-        activity = activity_label(user)
-        if activity:
-            meta.append(" ")
-            meta.append(activity, style=AMBER)
-        custom = short_status(status, limit=24)
-        if custom:
-            meta.append("  ")
-            meta.append(custom, style=MUTED)
-        meta.append("   ")
-        meta.append("[=]", style=MUTED)
-        meta.append(f" {friend_count} friends", style=TEXT)
-        meta.append("\n")
-        if badge_names(user):
-            # every earned badge, in full, each in its own tier colour
-            meta.append_text(badges_text(user))
-            meta.append("\n")
-        meta.append(display_bio(user["bio"]), style=TEXT)
-        self.query_one("#profile-meta", Static).update(meta)
+        self.query_one("#profile-meta", Static).update(
+            profile_meta_text(user, friend_count, accent)
+        )
         self.scroll_home(animate=False)
 
     # ----------------------------------------------------------- animation
