@@ -122,7 +122,7 @@ or pick another GitHub account.
 | `d` | delete your own post, or your reply inside `[ REPLIES ]` (authors or `[owner]`; asks once) |
 | `p` | pin/unpin the selected post (`[owner]` only) |
 | `x` | open the `[ MODERATION // OWNER ]` console (`[owner]`/`[mod]`) |
-| `w` | open the public `[ WALL OF SHAME ]`: every banned handle and the reason it was locked |
+| `w` | open the public `[ WALL OF SHAME ]`: handles a moderator chose to publish, with the reason |
 | `q` | quit `enaid` |
 
 Posts, profiles and friend requests from other machines appear on their own:
@@ -220,6 +220,12 @@ treated as programs.
 
 ## Notes
 
+- A permanent ban is **quiet** unless the moderator ticks `[ ] include on
+  wall of shame` in `x:mod`: the handle is locked either way, but only the
+  ticked ones appear in `w`.
+- A locked handle may submit **one appeal** from the login screen, with a short
+  reason. It shows up in `x:mod` under **pending unban appeals**, where a
+  moderator can `[ unban ]` or `[ dismiss ]` it.
 - Only the selected `[ascii]` post animates. Unselected posts render a single
   static preview frame, so scrolling the feed stays cheap.
 - `n` opens one modal with three types: `program` (syntax-highlighted with a
