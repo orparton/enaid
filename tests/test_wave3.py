@@ -536,20 +536,25 @@ class ThemeTests(unittest.TestCase):
 
 
 class KeybarTests(unittest.TestCase):
-    def test_the_footer_advertises_alerts_and_theme(self):
-        bar = main.keybar_text()
-        self.assertIn("a:alerts", bar.plain)
-        self.assertIn("t:theme", bar.plain)
-        self.assertNotIn("a:alerts (", bar.plain)
+    """The footer keeps the daily keys; the rest live inside [ SETTINGS ]."""
+
+    def test_the_footer_shows_only_the_daily_shortcuts(self):
+        self.assertEqual(
+            main.keybar_text().plain,
+            "j/k:scroll  tab:filter  /:search  n:post  r:reply  y:yank  "
+            "i:inbox  a:alerts  o:settings  q:quit",
+        )
+
+    def test_the_footer_never_outgrows_a_narrow_terminal(self):
+        # 96 columns for the daily set; only the live counts can widen it
+        self.assertLessEqual(len(main.keybar_text().plain), 96)
+        self.assertLessEqual(len(main.keybar_text(9, 9).plain), main.COMPACT_WIDTH)
+        self.assertLessEqual(len(main.keybar_text(99, 99).plain), main.COMPACT_WIDTH)
 
     def test_unread_alerts_are_highlighted(self):
         bar = main.keybar_text(alerts=3)
         self.assertIn("a:alerts (3)", bar.plain)
-
-    def test_moderator_keys_stay_before_the_filter_tab(self):
-        bar = main.keybar_text(moderator=True, alerts=1)
-        self.assertLess(bar.plain.index("x:mod"), bar.plain.index("tab:filter"))
-        self.assertIn("a:alerts (1)", bar.plain)
+        self.assertNotIn("a:alerts (", main.keybar_text().plain)
 
 
 class AlertsScreenTests(AlertBase):
