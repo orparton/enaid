@@ -51,11 +51,15 @@ from ascii_anim import (
     spec_error,
 )
 
-BG = "#0c0c0c"
+BG = "#000000"
 SURFACE = "#141414"
 TEXT = "#d4d4d4"
 MUTED = "#4a4a4a"
-AMBER = "#ffb000"
+PRIMARY = "#ffb000"
+ACCENT = "#ffd166"
+# `AMBER` was the pre-0.5 name for the primary phosphor; it stays an alias so
+# older imports keep pointing at the colour that is live now.
+AMBER = PRIMARY
 DANGER = "#ff5f5f"
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -77,8 +81,6 @@ BADGE_COLORS = {
     "legend": "#ff4d6d",
 }
 CUSTOM_BADGE_COLOR = "#a78bfa"
-# A saved post keeps a quiet gold marker; it is a private note, not a badge.
-SAVED_GOLD = "#d7af5f"
 BOLD_BADGES = frozenset({"owner", "legend", "polymath"})
 # Compact rows keep this many; [ PROFILE ] and [ BADGES ] show them all.
 COMPACT_BADGES = 3
@@ -100,26 +102,36 @@ def set_animation_enabled(enabled: bool) -> bool:
     ANIMATION_ENABLED = bool(enabled)
     return ANIMATION_ENABLED
 
-ENAID_EDITOR_THEME = TextAreaTheme(
-    name="enaid",
-    base_style=Style(color=TEXT, bgcolor=BG),
-    gutter_style=Style(color=MUTED, bgcolor=BG),
-    cursor_style=Style(color=BG, bgcolor=AMBER),
-    cursor_line_style=Style(bgcolor=SURFACE),
-    cursor_line_gutter_style=Style(color=TEXT, bgcolor=SURFACE),
-    selection_style=Style(color=BG, bgcolor=TEXT),
-    bracket_matching_style=Style(color=AMBER, underline=True),
-    syntax_styles={
-        "keyword": Style(color="#d7af5f"),
-        "string": Style(color="#87af87"),
-        "comment": Style(color=MUTED, italic=True),
-        "function": Style(color="#87afd7"),
-        "type": Style(color="#afaf87"),
-        "number": Style(color="#d78787"),
-        "operator": Style(color=TEXT),
-        "variable": Style(color=TEXT),
-    },
-)
+
+def build_editor_theme() -> TextAreaTheme:
+    """The TextArea palette for whichever phosphor is active right now.
+
+    Built from the same globals as the rest of the chrome, so the [ NEW POST ]
+    and [ EDIT PROFILE ] editors never fall back to an amber/blue default.
+    """
+    return TextAreaTheme(
+        name="enaid",
+        base_style=Style(color=TEXT, bgcolor=BG),
+        gutter_style=Style(color=MUTED, bgcolor=BG),
+        cursor_style=Style(color=BG, bgcolor=PRIMARY),
+        cursor_line_style=Style(bgcolor=SURFACE),
+        cursor_line_gutter_style=Style(color=TEXT, bgcolor=SURFACE),
+        selection_style=Style(color=BG, bgcolor=TEXT),
+        bracket_matching_style=Style(color=PRIMARY, underline=True),
+        syntax_styles={
+            "keyword": Style(color=ACCENT),
+            "string": Style(color=PRIMARY),
+            "comment": Style(color=MUTED, italic=True),
+            "function": Style(color=PRIMARY),
+            "type": Style(color=ACCENT),
+            "number": Style(color=ACCENT),
+            "operator": Style(color=TEXT),
+            "variable": Style(color=TEXT),
+        },
+    )
+
+
+ENAID_EDITOR_THEME = build_editor_theme()
 
 
 FRAMES_PLACEHOLDER = "./frames.js  //  enter to load window.frames"
@@ -145,7 +157,7 @@ def status_tag(status: str) -> str:
 
 def presence_color(state: str) -> str:
     """Green dot, amber half dot, dim hollow dot."""
-    return {"online": PRESENCE_GREEN, "idle": AMBER}.get(str(state), MUTED)
+    return {"online": PRESENCE_GREEN, "idle": PRIMARY}.get(str(state), MUTED)
 
 
 def presence_state_of(
@@ -190,12 +202,15 @@ def apply_palette(palette: dict[str, str]) -> None:
     repaints everything built afterwards without threading a palette object
     through fifty call sites.
     """
-    global BG, SURFACE, TEXT, MUTED, AMBER
+    global BG, SURFACE, TEXT, MUTED, PRIMARY, ACCENT, AMBER, ENAID_EDITOR_THEME
     BG = palette.get("background", BG)
     SURFACE = palette.get("surface", SURFACE)
     TEXT = palette.get("text", TEXT)
     MUTED = palette.get("muted", MUTED)
-    AMBER = palette.get("accent", AMBER)
+    PRIMARY = palette.get("primary", palette.get("accent", PRIMARY))
+    ACCENT = palette.get("accent", PRIMARY)
+    AMBER = PRIMARY
+    ENAID_EDITOR_THEME = build_editor_theme()
 
 
 def display_bio(bio: str | None) -> str:
@@ -944,7 +959,7 @@ class FeedTabs(Static):
                 line.append("  ", style=MUTED)
             active = name == self.value
             start = len(line.plain)
-            line.append(f"[{name}]", style=f"bold {AMBER}" if active else MUTED)
+            line.append(f"[{name}]", style=f"bold {PRIMARY}" if active else MUTED)
             self._spans.append((start, len(line.plain), name))
         return line
 
@@ -954,6 +969,10 @@ class FeedTabs(Static):
         if value == self.value:
             return
         self.value = value
+        self.refresh()
+
+    def refresh_theme(self) -> None:
+        """Re-render the strip so the active tab wears the new primary."""
         self.refresh()
 
     def tab_at(self, x: int) -> str | None:
@@ -1039,7 +1058,7 @@ class SandboxRunnerModal(ModalScreen[None]):
     def on_mount(self) -> None:
         box = self.query_one("#sandbox-modal", VerticalScroll)
         box.border_title = Text("[ SANDBOX RUNNER ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
         language = sanitize_text(str(self.post.get("language") or "unknown"))
         if sandbox_language(language) is None:
             self._show(
@@ -1134,7 +1153,7 @@ def profile_meta_text(
     activity = activity_label(user)
     if activity:
         meta.append(" ")
-        meta.append(activity, style=AMBER)
+        meta.append(activity, style=PRIMARY)
     custom = short_status(sanitize_text(user.get("status")), limit=24)
     if custom:
         meta.append(f" [ {custom} ]", style=MUTED)
@@ -1164,6 +1183,8 @@ class ProfilePanel(VerticalScroll):
         self._paused = False
         self._animated = False
         self._animation: AsciiAnimation | None = None
+        self._user: dict[str, Any] | None = None
+        self._friends = 0
 
     def compose(self) -> ComposeResult:
         yield AnimatedArtView(widget_id="profile-art", classes="profile-art", rows=14)
@@ -1173,6 +1194,8 @@ class ProfilePanel(VerticalScroll):
         self.border_title = Text("[ PROFILE ]")
 
     def show(self, user: dict[str, Any], friend_count: int) -> None:
+        self._user = user
+        self._friends = int(friend_count)
         accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else MUTED
         handle = sanitize_text(user["username"])
         title = Text(f"[ PROFILE // @{handle} ]")
@@ -1193,6 +1216,13 @@ class ProfilePanel(VerticalScroll):
             profile_meta_text(user, friend_count, accent)
         )
         self.scroll_home(animate=False)
+
+    def refresh_theme(self) -> None:
+        """Repaint the portrait and identity card in the live palette."""
+        if self._user is None:
+            self.refresh(repaint=True)
+            return
+        self.show(self._user, self._friends)
 
     # ----------------------------------------------------------- animation
 
@@ -1271,14 +1301,14 @@ def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
     """One directory row: cursor, presence dot, handle, activity, state, tag."""
     state = presence_state_of(peer)
     line = Text()
-    line.append("> " if selected else "  ", style=AMBER)
+    line.append("> " if selected else "  ", style=PRIMARY)
     line.append(presence_glyph(state), style=presence_color(state))
     line.append(f" @{sanitize_text(peer['username'])}", style=TEXT)
     line.append_text(badges_text(peer, limit=COMPACT_BADGES))
     activity = activity_label(peer)
     if activity:
         line.append("  ")
-        line.append(activity, style=AMBER)
+        line.append(activity, style=PRIMARY)
     status_text = short_status(peer["status"])
     if status_text:
         line.append("  ")
@@ -1341,6 +1371,9 @@ class PeersPanel(VerticalScroll):
         self._index = 0
 
     def on_mount(self) -> None:
+        self._paint_title()
+
+    def _paint_title(self) -> None:
         title = Text("[ USERS ]")
         title.append("  \u25cf online  \u25d0 idle  \u25cb offline", style=MUTED)
         self.border_title = title
@@ -1367,6 +1400,13 @@ class PeersPanel(VerticalScroll):
             for index, peer in enumerate(self._peers)
         ]
         await self.mount_all(self._rows)
+
+    def refresh_theme(self) -> None:
+        """Repaint the title and every row in the palette that is live now."""
+        self._paint_title()
+        for row in self._rows:
+            row.update(peer_line(row.peer, row.selected))
+        self.refresh(repaint=True)
 
     def select(self, index: int) -> None:
         """Move the row cursor without leaving the panel."""
@@ -1476,7 +1516,7 @@ class PostCard(Vertical):
 
     def _header(self) -> Text:
         header = Text()
-        header.append("> " if self.selected else "  ", style=AMBER)
+        header.append("> " if self.selected else "  ", style=PRIMARY)
         header.append(
             f"@{sanitize_text(self.post['username'])}",
             style=f"bold {self._accent()}",
@@ -1488,14 +1528,24 @@ class PostCard(Vertical):
             )
         )
         if pinned(self.post):
-            header.append("  [pinned]", style=f"bold {AMBER}")
+            header.append("  [pinned]", style=f"bold {PRIMARY}")
         if int(self.post.get("bookmarked") or 0):
-            header.append("  [saved]", style=f"bold {SAVED_GOLD}")
+            header.append("  [saved]", style=f"bold {ACCENT}")
         header.append(f"  [{post_tag(self.post)}]", style=TEXT)
         header.append(f"  {yank_badge(self.post)}", style=MUTED)
         header.append(f"  {reply_badge(self.post)}", style=MUTED)
         header.append(f"  {sanitize_text(self.post['created_at'])[:16]}", style=MUTED)
         return header
+
+    def refresh_theme(self) -> None:
+        """Re-render the baked header and caption with the live colours."""
+        try:
+            self.query_one(".post-head", Static).update(self._header())
+            self.query_one(".post-caption", Static).update(
+                Text("  " + sanitize_text(self.post["caption"]), style=TEXT)
+            )
+        except NoMatches:
+            pass
 
     def _code(self) -> Syntax:
         return code_syntax(self.post["code_snippet"], self.post["language"])
@@ -1546,6 +1596,13 @@ class FeedPanel(VerticalScroll):
         title = Text("[ FEED ]")
         title.append(f"  // {name}", style=MUTED)
         self.border_title = title
+
+    def refresh_theme(self) -> None:
+        """Repaint the border title and every card after a palette switch."""
+        self.set_filter(self.filter)
+        for card in self.query(PostCard):
+            card.refresh_theme()
+        self.refresh(repaint=True)
 
     # ------------------------------------------------------------- animation
 
@@ -1710,7 +1767,7 @@ class GitHubLoginModal(ModalScreen[str | None]):
     def on_mount(self) -> None:
         box = self.query_one("#github-login", Vertical)
         box.border_title = Text("[ LOGIN WITH GITHUB ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
         self.run_worker(self._run(), group="github", exclusive=True)
 
     def _waiting(self, user_code: str, uri: str) -> Text:
@@ -1718,7 +1775,7 @@ class GitHubLoginModal(ModalScreen[str | None]):
         body.append("1. open  ", style=MUTED)
         body.append(uri, style=f"bold {TEXT}")
         body.append("\n2. enter code  ", style=MUTED)
-        body.append(user_code, style=f"bold {AMBER}")
+        body.append(user_code, style=f"bold {PRIMARY}")
         body.append("\n\nwaiting for github to approve this device", style=MUTED)
         return body
 
@@ -1852,7 +1909,7 @@ class ConfirmDeleteModal(ModalScreen[bool]):
     def on_mount(self) -> None:
         box = self.query_one("#confirm-delete", Vertical)
         box.border_title = Text("[ DELETE POST ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
 
     def action_confirm(self) -> None:
         self.dismiss(True)
@@ -1883,7 +1940,7 @@ class BadgesModal(ModalScreen[None]):
     def on_mount(self) -> None:
         box = self.query_one("#badges-modal", VerticalScroll)
         box.border_title = Text("[ BADGES ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -1895,7 +1952,7 @@ DM_POLL_SECONDS = 5
 def reply_body(reply: dict[str, Any], selected: bool = False) -> Text:
     """One comment row: cursor, author, timestamp, then the body."""
     line = Text()
-    line.append("> " if selected else "  ", style=AMBER)
+    line.append("> " if selected else "  ", style=PRIMARY)
     line.append(
         f"@{sanitize_text(reply.get('username') or 'unknown')}",
         style=f"bold {TEXT}",
@@ -2058,7 +2115,7 @@ class RepliesModal(ModalScreen[bool]):
     def on_mount(self) -> None:
         box = self.query_one("#replies-modal", Vertical)
         box.border_title = Text("[ REPLIES ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
         self.run_worker(self._load(), group="replies")
 
     async def _load(self) -> None:
@@ -2119,7 +2176,7 @@ def conversation_line(
 ) -> Text:
     """One conversation row: cursor, handle, unread count."""
     line = Text()
-    line.append("> " if selected else "  ", style=AMBER)
+    line.append("> " if selected else "  ", style=PRIMARY)
     line.append(
         f"@{sanitize_text(conversation.get('username') or 'unknown')}",
         style=f"bold {TEXT}",
@@ -2129,7 +2186,7 @@ def conversation_line(
     except (TypeError, ValueError):
         unread = 0
     if unread:
-        line.append(f"  ({unread})", style=f"bold {AMBER}")
+        line.append(f"  ({unread})", style=f"bold {PRIMARY}")
     return line
 
 
@@ -2206,7 +2263,7 @@ class InboxModal(ModalScreen[bool]):
     def on_mount(self) -> None:
         box = self.query_one("#inbox-modal", Vertical)
         box.border_title = Text("[ INBOX // DMs ]")
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
         self.query_one("#dm-to", Input).focus()
         self.run_worker(self._load(), group="inbox")
         self._timer = self.set_interval(DM_POLL_SECONDS, self._poll)
@@ -2290,7 +2347,7 @@ class InboxModal(ModalScreen[bool]):
         for message in messages:
             outgoing = int(message.get("sender_id") or 0) == self._me_id
             out.append("\n\n")
-            out.append("me" if outgoing else f"@{username}", style=AMBER if outgoing else TEXT)
+            out.append("me" if outgoing else f"@{username}", style=PRIMARY if outgoing else TEXT)
             out.append(
                 f"  {sanitize_text(str(message.get('created_at') or ''))[:16]}",
                 style=MUTED,
@@ -2491,7 +2548,7 @@ class ModerationModal(ModalScreen[bool]):
         box.border_title = Text(
             "[ MODERATION // OWNER ]" if self._is_owner else "[ MODERATION // MOD ]"
         )
-        box.styles.border_title_color = AMBER
+        box.styles.border_title_color = ACCENT
         self.query_one("#mod-ban", Input).focus()
         self.run_worker(self._reload_banned(), group="mod")
 
