@@ -86,16 +86,15 @@ With GitHub linked, the same card offers
 passcode sign-in; untick it to restore the passcode door. A row with no linked
 GitHub account can never set the lock, so nobody locks themselves out.
 
-Deleting an account is self-serve: **`[ delete account ]`** at the bottom of
+Deleting an account is easy: **`[ delete account ]`** at the bottom of
 `[ EDIT PROFILE ]` asks you to type your exact handle (or `DELETE`), then erases
 your posts, replies, messages, yanks and friendships along with the row, takes
 you back to the login screen, and shows `your account has been deleted`. The
-handle is **not** banned, so you can register it again later. The `[owner]`
-account cannot be deleted this way and the button is hidden for it.
+handle is **not** banned, so you can register it again later.
 
 ## Badges
 
-Every operator row carries a lowercase, color-coded `badges` list derived from
+Every user row carries a `badges` list derived from
 live activity. `[ PROFILE ]` shows all of them; `[ FEED ]` headers and
 `[ USERS ]` keep the three highest-priority ones so rows stay compact and never
 wrap. Press `b` for the full `[ BADGES ]` card: every badge in its color,
