@@ -102,7 +102,6 @@ wrap. Press `b` for the full `[ BADGES ]` card: every badge in its color,
 
 | badge | earned by | color |
 | --- | --- | --- |
-| `[owner]` | the instance owner | amber `#ffb000` |
 | `[gh]` | a linked GitHub account | silver `#c9d1d9` |
 | `[early]` | one of the first 25 non-owner accounts | peach `#ff8c69` |
 | `[coder]` | 3+ `program` posts | cyan `#38bdf8` |
