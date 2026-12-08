@@ -6,6 +6,8 @@ the alerts screen lives here and is imported by ``main.py`` alongside the rest.
 
 from __future__ import annotations
 
+import re
+import sqlite3
 from typing import Any, Callable
 
 from rich.text import Text
@@ -15,7 +17,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Static
+from textual.widgets import Input, Static
 
 from ascii_anim import sanitize_ansi, sanitize_text
 from db import EnaidError
@@ -613,4 +615,234 @@ class SettingsModal(ModalScreen[str | None]):
         self.dismiss(target)
 
     def action_close(self) -> None:
+        self.dismiss(None)
+
+
+# --------------------------------------------------------------- two-factor
+
+BACKUP_HINT = (
+    "each backup code signs you in once, and they are never shown again"
+)
+
+
+def grouped_secret(secret: str, size: int = 4) -> str:
+    """The base32 key in readable groups, so a hand can type it into an app."""
+    clean = re.sub(r"[^A-Z2-7]", "", sanitize_text(str(secret or "")).upper())
+    return " ".join(clean[i : i + size] for i in range(0, len(clean), size))
+
+
+def backup_codes_text(codes: list[str]) -> Text:
+    """The five codes, numbered, with the one line that makes them matter."""
+    out = Text()
+    out.append("backup codes\n", style=f"bold {widgets.ACCENT}")
+    for index, code in enumerate(codes, start=1):
+        out.append(f"  {index}. {code}", style=widgets.TEXT)
+        if index < len(codes):
+            out.append("\n")
+    out.append(f"\n\n{BACKUP_HINT}", style=widgets.MUTED)
+    return out
+
+
+class SetupTotpModal(ModalScreen[dict[str, Any] | None]):
+    """[ SETUP 2FA ]: prove the secret with one code, then keep five backups.
+
+    The secret is shown as a grouped base32 key plus the otpauth:// URI any
+    authenticator can import. No QR bitmap is drawn: a terminal has no camera,
+    and a block-art QR is unusable at 80 columns.
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "close", show=False),
+        Binding("ctrl+s", "confirm", "activate", show=False),
+    ]
+
+    def __init__(self, user_id: int, secret: str, uri: str = "") -> None:
+        super().__init__()
+        self.user_id = int(user_id)
+        self.secret = secret
+        self.uri = uri
+        self._codes: list[str] = []
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="totp-modal", classes="modal"):
+            yield Static(
+                Text(
+                    "add this key to any authenticator app, then type the code it shows",
+                    style=widgets.MUTED,
+                ),
+                id="totp-lead",
+            )
+            yield Static(
+                Text(grouped_secret(self.secret), style=f"bold {widgets.TEXT}"),
+                id="totp-key",
+            )
+            yield Static(Text(self.uri, style=widgets.MUTED), id="totp-uri")
+            yield Static(Text("2fa code", style=widgets.MUTED), classes="field-label")
+            yield Input(
+                placeholder="123456",
+                max_length=12,
+                id="totp-code",
+                classes="compact-input",
+            )
+            with Horizontal(id="totp-actions"):
+                yield ActionLabel("[ activate 2fa ]", widget_id="totp-confirm")
+                yield ActionLabel("[ copy backup codes ]", widget_id="totp-copy")
+            yield Static("", id="totp-backup")
+            yield Static(
+                Text("enter: activate   esc: close", style=widgets.MUTED),
+                id="totp-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#totp-modal", Vertical)
+        box.border_title = Text("[ SETUP 2FA ]")
+        box.styles.border_title_color = widgets.ACCENT
+        self.query_one("#totp-code", Input).focus()
+
+    def _notice(self, message: str, *, error: bool = False) -> None:
+        prefix = "[!] " if error else "[+] "
+        self.query_one("#totp-hint", Static).update(
+            Text(prefix + message, style=widgets.ACCENT if error else widgets.MUTED)
+        )
+
+    @on(Input.Submitted, "#totp-code")
+    def code_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.action_confirm()
+
+    @on(ActionLabel.Pressed, "#totp-confirm")
+    def confirm_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self.action_confirm()
+
+    @on(ActionLabel.Pressed, "#totp-copy")
+    def copy_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self._copy_codes()
+
+    def action_confirm(self) -> None:
+        """First press activates, the next one closes the card."""
+        if self._codes:
+            self.dismiss({"totp_enabled": 1, "backup_codes": self._codes})
+            return
+        self.run_worker(self._confirm(), group="totp")
+
+    async def _confirm(self) -> None:
+        if self._busy:
+            return
+        code = self.query_one("#totp-code", Input).value.strip()
+        if not code:
+            self._notice("type the 6-digit code your app shows", error=True)
+            return
+
+        self._busy = True
+        try:
+            result = await self.app.db.confirm_totp_setup(self.user_id, code)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._notice(str(exc), error=True)
+            return
+        finally:
+            self._busy = False
+
+        codes = [str(item) for item in result.get("backup_codes") or []]
+        self._codes = codes
+        self.query_one("#totp-backup", Static).update(backup_codes_text(codes))
+        self.query_one("#totp-code", Input).disabled = True
+        self._notice("2fa is on // press enter to close")
+        self._copy_codes()
+
+    def _copy_codes(self) -> None:
+        """Codes shown once are worth one clipboard press."""
+        if not self._codes:
+            self._notice("activate 2fa first: there are no codes yet", error=True)
+            return
+        try:
+            self.app.copy_to_clipboard("\n".join(self._codes))
+        except Exception:  # pragma: no cover - a terminal without a clipboard
+            self._notice("no clipboard here // copy the codes by hand", error=True)
+            return
+        self._notice("backup codes copied to the clipboard")
+
+    def action_cancel(self) -> None:
+        # closing after activation still reports it, so the card behind updates
+        if self._codes:
+            self.dismiss({"totp_enabled": 1, "backup_codes": self._codes})
+        else:
+            self.dismiss(None)
+
+
+class DisableTotpModal(ModalScreen[dict[str, Any] | None]):
+    """[ DISABLE 2FA ]: one current code, or one backup code, turns it off."""
+
+    BINDINGS = [Binding("escape", "cancel", "close", show=False)]
+
+    def __init__(self, user_id: int) -> None:
+        super().__init__()
+        self.user_id = int(user_id)
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="totp-modal", classes="modal"):
+            yield Static(
+                Text(
+                    "2fa is on for this handle: a current code (or a backup code) turns it off",
+                    style=widgets.MUTED,
+                ),
+                id="totp-lead",
+            )
+            yield Static(Text("2fa code", style=widgets.MUTED), classes="field-label")
+            yield Input(
+                placeholder="123456 or a backup code",
+                max_length=12,
+                id="totp-code",
+                classes="compact-input",
+            )
+            with Horizontal(id="totp-actions"):
+                yield ActionLabel("[ disable 2fa ]", widget_id="totp-confirm")
+            yield Static(
+                Text("enter: disable   esc: close", style=widgets.MUTED),
+                id="totp-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#totp-modal", Vertical)
+        box.border_title = Text("[ DISABLE 2FA ]")
+        box.styles.border_title_color = widgets.ACCENT
+        self.query_one("#totp-code", Input).focus()
+
+    def _notice(self, message: str) -> None:
+        self.query_one("#totp-hint", Static).update(
+            Text("[!] " + message, style=widgets.ACCENT)
+        )
+
+    @on(Input.Submitted, "#totp-code")
+    def code_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.run_worker(self._disable(), group="totp")
+
+    @on(ActionLabel.Pressed, "#totp-confirm")
+    def confirm_pressed(self, event: ActionLabel.Pressed) -> None:
+        event.stop()
+        self.run_worker(self._disable(), group="totp")
+
+    async def _disable(self) -> None:
+        if self._busy:
+            return
+        code = self.query_one("#totp-code", Input).value.strip()
+        if not code:
+            self._notice("a current code is required to turn 2fa off")
+            return
+
+        self._busy = True
+        try:
+            await self.app.db.disable_totp(self.user_id, code)
+        except (EnaidError, sqlite3.Error) as exc:
+            self._notice(str(exc))
+            return
+        finally:
+            self._busy = False
+        self.dismiss({"totp_enabled": 0})
+
+    def action_cancel(self) -> None:
         self.dismiss(None)

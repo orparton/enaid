@@ -336,8 +336,10 @@ class LoginAppealTests(AppealBase):
             async def all_users(self):
                 return []
 
-            async def login_or_register(self, username, passcode):
-                return await backend.login_or_register(username, passcode)
+            async def login_or_register(self, username, passcode, *, totp_code=None):
+                return await backend.login_or_register(
+                    username, passcode, totp_code=totp_code
+                )
 
             async def submit_appeal(self, username, message):
                 return await backend.submit_appeal(username, message)
