@@ -93,13 +93,6 @@ you back to the login screen, and shows `your account has been deleted`. The
 handle is **not** banned, so you can register it again later. The `[owner]`
 account cannot be deleted this way and the button is hidden for it.
 
-Linking is deliberate rather than greedy: an account is matched by GitHub id
-first, so renaming it on GitHub keeps every post. A handle with no passcode, or
-the `[owner]` row, is **linked** instead of duplicated; a handle that somebody
-else protected with a passcode is never taken over — sign in with that passcode
-or pick another GitHub account.
-
-
 ## Badges
 
 Every operator row carries a lowercase, color-coded `badges` list derived from
