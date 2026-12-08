@@ -27,7 +27,9 @@
  * create at most three accounts a day, so [early] slots cannot be farmed.
  *
  * Actions:
- *   login_or_register {username, passcode}          -> {token, user}
+ *   login_or_register {username, passcode, totp_code?}
+ *                                                   -> {token, user}, or
+ *                                                      {requires_2fa: true}
  *   github_login      {access_token}                -> {token, user}
  *   link_github       {token, access_token}         -> {user}, adds [gh]
  *   get_state         [token]                       -> {users, posts, friendships}
@@ -52,6 +54,13 @@
  *   set_mod           {token, user_id, is_mod}      [owner] only, appoints a [mod]
  *   logout            {token}                       revokes every live session token
  *   bootstrap_owner   {token, bootstrap}            grants [owner] via the env secret
+ *   begin_totp_setup  {token}                       -> {secret, otpauth_uri}
+ *   confirm_totp_setup {token, code}                -> {backup_codes}, 2fa on
+ *   disable_totp      {token, code}                 2fa off, one current code
+ *
+ * Optional 2FA: with totp_enabled set, login_or_register verifies the passcode
+ * and then answers {requires_2fa: true}; the same call with {totp_code} (or a
+ * backup code) completes it. Codes are RFC 6238 HMAC-SHA1, 30s, 6 digits.
  *
  * Every write is scoped to the caller's own row: the token is the identity, so
  * a request can never edit someone else's profile, or post as someone else.
@@ -91,6 +100,9 @@ const ACTIONS = new Set([
   "mark_alerts_read",
   "logout",
   "bootstrap_owner",
+  "begin_totp_setup",
+  "confirm_totp_setup",
+  "disable_totp",
 ]);
 
 const HANDLE_RE = /^[a-z0-9_-]{3,16}$/;
@@ -114,6 +126,19 @@ const MAX_RANDOM_CODE = 2000;
 const MAX_BIO = 240;
 const MAX_STATUS = 40;
 const MAX_AVATAR = 25000;
+
+// Optional RFC 6238 two-factor: 30-second steps, six digits, one step of
+// drift either way, a 20-byte (32-character base32) secret and five
+// single-use 8-character backup codes.
+const TOTP_STEP_SECONDS = 30;
+const TOTP_DIGITS = 6;
+const TOTP_DRIFT_STEPS = 1;
+const TOTP_SECRET_BYTES = 20;
+const TOTP_BACKUP_CODES = 5;
+const TOTP_BACKUP_CODE_LENGTH = 8;
+// no 0/1/i/l/o: a backup code is typed by hand off a screen
+const TOTP_BACKUP_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
+const TOTP_INVALID_ERROR = "invalid 2fa code";
 // get_state is pulled on every client sync tick, so its caps stay shallow:
 // 60 posts, 100 users, 100 replies and 100 DMs is far more than one screen
 // shows and keeps Turso row reads per refresh predictable.
@@ -268,6 +293,8 @@ const DM_RATE = { max: 30, window: 300 };
 const MARK_READ_LIMIT = { max: 30, window: 60 };
 const FRIEND_LIMIT = { max: 60, window: 60 };
 const BOOTSTRAP_LIMIT = { max: 5, window: 300 };
+// a wrong code is an online guess at six digits: ten tries a minute is plenty
+const TWO_FACTOR_LIMIT = { max: 10, window: 60 };
 // a client only needs one read every 10s; 20 a minute still leaves room for
 // retries while stopping a refresh flood from draining the daily quota
 const STATE_LIMIT = { max: 20, window: 60 };
@@ -400,6 +427,13 @@ const SCHEMA = [
      github_only INTEGER DEFAULT 0,
      extra_badges TEXT NOT NULL DEFAULT '',
      token_version INTEGER NOT NULL DEFAULT 0,
+     -- optional 2fa: the base32 secret, whether setup was confirmed, the
+     -- SHA-256 of five single-use backup codes, and the last counter step a
+     -- code was accepted for (a replay of it must fail)
+     totp_secret TEXT DEFAULT '',
+     totp_enabled INTEGER DEFAULT 0,
+     totp_backup_hashes TEXT DEFAULT '',
+     totp_last_step INTEGER DEFAULT 0,
      last_seen_at INTEGER NOT NULL DEFAULT 0,
      activity TEXT NOT NULL DEFAULT '',
      -- a timed mute: the unix second it expires at (0 = not suspended) and the
@@ -524,6 +558,10 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN activity TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN suspended_until INTEGER DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN totp_backup_hashes TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN totp_last_step INTEGER DEFAULT 0`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -1187,7 +1225,16 @@ function ensureSchema(env) {
 /** The caller's own row: everything except the passcode hash. */
 function privateUser(row) {
   if (!row) return null;
-  const { passcode_hash: _ignored, token_version: _version, ...rest } = row;
+  const {
+    passcode_hash: _ignored,
+    token_version: _version,
+    // the 2fa secret, the backup hashes and the spent step never leave the
+    // database; the caller only needs to know whether 2fa is on
+    totp_secret: _totpSecret,
+    totp_backup_hashes: _totpBackup,
+    totp_last_step: _totpStep,
+    ...rest
+  } = row;
   return { ...rest, has_github: badgeCount(row.github_id) > 0 };
 }
 
@@ -1208,6 +1255,11 @@ function publicUser(row) {
     // console's list, never the shared feed
     suspended_until: _suspendedUntil,
     suspend_reason: _suspendReason,
+    // whether somebody else has 2fa on is theirs to know, not the feed's
+    totp_secret: _totpSecret,
+    totp_enabled: _totpEnabled,
+    totp_backup_hashes: _totpBackup,
+    totp_last_step: _totpStep,
     ...rest
   } = row;
   return { ...rest, has_github: badgeCount(row.github_id) > 0 };
@@ -1667,6 +1719,245 @@ async function currentUser(env, token) {
   return { id: session.id, row };
 }
 
+// ------------------------------------------------------- two-factor (TOTP)
+//
+// Optional RFC 6238 2FA for passcode accounts: HMAC-SHA1 over a 30-second
+// counter, six digits, one step of drift either way. `totp_last_step` is the
+// last step already spent, so a code that signed in once can never sign in
+// again. The five backup codes are stored only as SHA-256 hashes.
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes) {
+  let bits = 0;
+  let value = 0;
+  let output = "";
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+    value &= (1 << bits) - 1;
+  }
+  if (bits > 0) output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return output;
+}
+
+function base32Decode(secret) {
+  const clean = String(secret || "")
+    .toUpperCase()
+    .replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const char of clean) {
+    value = (value << 5) | BASE32_ALPHABET.indexOf(char);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+    value &= (1 << bits) - 1;
+  }
+  return new Uint8Array(bytes);
+}
+
+function newTotpSecret() {
+  return base32Encode(crypto.getRandomValues(new Uint8Array(TOTP_SECRET_BYTES)));
+}
+
+/** The six digits RFC 6238 derives for one counter step. */
+async function totpCode(secret, step) {
+  const keyBytes = base32Decode(secret);
+  if (!keyBytes.length) return "";
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-1" },
+    false,
+    ["sign"],
+  );
+  const counter = new ArrayBuffer(8);
+  const view = new DataView(counter);
+  view.setUint32(0, Math.floor(step / 4294967296));
+  view.setUint32(4, step >>> 0);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, counter));
+  const offset = mac[mac.length - 1] & 15;
+  const binary =
+    ((mac[offset] & 127) << 24) |
+    (mac[offset + 1] << 16) |
+    (mac[offset + 2] << 8) |
+    mac[offset + 3];
+  return String(binary % 10 ** TOTP_DIGITS).padStart(TOTP_DIGITS, "0");
+}
+
+function normalizeTotpCode(code) {
+  return String(code || "").replace(/[\s-]/g, "");
+}
+
+/**
+ * The step a code matched, or null. A step at or before `lastStep` is spent:
+ * replaying a code that already signed in must fail.
+ */
+async function verifyTotp(secret, code, lastStep = 0, atStep = null) {
+  const offered = normalizeTotpCode(code);
+  if (!/^\d{6}$/.test(offered) || !secret) return null;
+  const current =
+    atStep === null ? Math.floor(nowSeconds() / TOTP_STEP_SECONDS) : Number(atStep);
+  const spent = badgeCount(lastStep);
+  for (const drift of [0, -TOTP_DRIFT_STEPS, TOTP_DRIFT_STEPS]) {
+    const step = current + drift;
+    if (step <= 0 || step <= spent) continue;
+    if (constantTimeEqual(await totpCode(secret, step), offered)) return step;
+  }
+  return null;
+}
+
+function totpUri(username, secret) {
+  const handle = String(username || "").replace(/^@/, "") || "operator";
+  return `otpauth://totp/enaid:@${encodeURIComponent(handle)}?secret=${secret}&issuer=enaid`;
+}
+
+function normalizeBackupCode(code) {
+  return String(code || "")
+    .replace(/[\s-]/g, "")
+    .toLowerCase();
+}
+
+function totpBackupCodes(count = TOTP_BACKUP_CODES) {
+  const codes = [];
+  for (let index = 0; index < count; index += 1) {
+    const bytes = crypto.getRandomValues(new Uint8Array(TOTP_BACKUP_CODE_LENGTH));
+    let code = "";
+    for (const byte of bytes) code += TOTP_BACKUP_ALPHABET[byte % 32];
+    codes.push(code);
+  }
+  return codes;
+}
+
+async function hashBackupCode(code) {
+  const normal = normalizeBackupCode(code);
+  if (!normal) return "";
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(normal));
+  return hex(new Uint8Array(digest));
+}
+
+function parseBackupHashes(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((piece) => piece.trim())
+    .filter(Boolean);
+}
+
+/** The hashes left after spending one code, or null when it never matched. */
+async function consumeBackupCode(stored, code) {
+  const given = await hashBackupCode(code);
+  if (!given) return null;
+  const kept = [];
+  let matched = false;
+  for (const item of parseBackupHashes(stored)) {
+    if (!matched && constantTimeEqual(item, given)) {
+      matched = true;
+      continue;
+    }
+    kept.push(item);
+  }
+  return matched ? kept.join(",") : null;
+}
+
+async function beginTotpSetup(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (badgeCount(me.row.totp_enabled) === 1) {
+    return fail("2fa is already enabled -- disable it first", 409, "conflict");
+  }
+
+  const secret = newTotpSecret();
+  await runWrite(env, [
+    {
+      sql: `UPDATE users
+              SET totp_secret = ?, totp_enabled = 0,
+                  totp_backup_hashes = '', totp_last_step = 0
+            WHERE id = ?`,
+      args: [secret, me.id],
+    },
+  ]);
+  return json({
+    ok: true,
+    secret,
+    otpauth_uri: totpUri(me.row.username, secret),
+  });
+}
+
+async function confirmTotpSetup(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (badgeCount(me.row.totp_enabled) === 1) {
+    return fail("2fa is already enabled -- disable it first", 409, "conflict");
+  }
+  const secret = String(me.row.totp_secret || "");
+  if (!secret) return fail("start 2fa setup first", 409, "conflict");
+
+  const limited = rateLimit(`2fa:${me.id}`, TWO_FACTOR_LIMIT);
+  if (!limited.ok) return tooMany(limited, "2fa codes");
+
+  const step = await verifyTotp(
+    secret,
+    body.code,
+    badgeCount(me.row.totp_last_step),
+  );
+  if (step === null) return fail(TOTP_INVALID_ERROR, 401, "auth");
+
+  const codes = totpBackupCodes();
+  const hashes = [];
+  for (const item of codes) hashes.push(await hashBackupCode(item));
+  // the confirming code is not recorded as spent: a fresh 2fa account may
+  // sign in with the same code inside the same 30-second window
+  await runWrite(env, [
+    {
+      sql: `UPDATE users
+              SET totp_enabled = 1, totp_last_step = 0, totp_backup_hashes = ?
+            WHERE id = ?`,
+      args: [hashes.join(","), me.id],
+    },
+  ]);
+  return json({ ok: true, totp_enabled: 1, backup_codes: codes });
+}
+
+async function disableTotp(env, body) {
+  const me = await currentUser(env, body.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (badgeCount(me.row.totp_enabled) !== 1) {
+    return fail("2fa is not enabled", 409, "conflict");
+  }
+
+  const limited = rateLimit(`2fa:${me.id}`, TWO_FACTOR_LIMIT);
+  if (!limited.ok) return tooMany(limited, "2fa codes");
+
+  const step = await verifyTotp(
+    String(me.row.totp_secret || ""),
+    body.code,
+    badgeCount(me.row.totp_last_step),
+  );
+  if (step === null) {
+    // a lost phone still turns it off with one of the five printed codes
+    const remaining = await consumeBackupCode(me.row.totp_backup_hashes, body.code);
+    if (remaining === null) return fail(TOTP_INVALID_ERROR, 401, "auth");
+  }
+
+  await runWrite(env, [
+    {
+      sql: `UPDATE users
+              SET totp_secret = '', totp_enabled = 0,
+                  totp_backup_hashes = '', totp_last_step = 0
+            WHERE id = ?`,
+      args: [me.id],
+    },
+  ]);
+  return json({ ok: true, totp_enabled: 0 });
+}
+
 async function loginOrRegister(env, body, request) {
   // reject rather than slice: a long handle must never be quietly trimmed
   // into a different, existing account
@@ -1759,6 +2050,35 @@ async function loginOrRegister(env, body, request) {
   const writes = [
     { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
   ];
+
+  if (badgeCount(row.totp_enabled) === 1) {
+    // the passcode was right, but it is only the first factor: no session is
+    // issued until a code (or one of the five backup codes) proves the app
+    const offered = normalizeTotpCode(body.totp_code);
+    if (!offered) return json({ ok: true, requires_2fa: true });
+
+    const limited = rateLimit(`2fa:${ip}:${row.id}`, TWO_FACTOR_LIMIT);
+    if (!limited.ok) return tooMany(limited, "2fa codes");
+
+    const step = await verifyTotp(
+      String(row.totp_secret || ""),
+      offered,
+      badgeCount(row.totp_last_step),
+    );
+    if (step !== null) {
+      writes.push({
+        sql: "UPDATE users SET totp_last_step = ? WHERE id = ?",
+        args: [step, row.id],
+      });
+    } else {
+      const remaining = await consumeBackupCode(row.totp_backup_hashes, offered);
+      if (remaining === null) return fail(TOTP_INVALID_ERROR, 401, "auth");
+      writes.push({
+        sql: "UPDATE users SET totp_backup_hashes = ? WHERE id = ?",
+        args: [remaining, row.id],
+      });
+    }
+  }
   if (upgradedHash) {
     writes.push({
       sql: "UPDATE users SET passcode_hash = ? WHERE id = ?",
@@ -3612,6 +3932,12 @@ export default {
           return await logout(env, body);
         case "bootstrap_owner":
           return await bootstrapOwner(env, body, request);
+        case "begin_totp_setup":
+          return await beginTotpSetup(env, body);
+        case "confirm_totp_setup":
+          return await confirmTotpSetup(env, body);
+        case "disable_totp":
+          return await disableTotp(env, body);
         default:
           return fail("unknown action", 404);
       }
@@ -3628,7 +3954,18 @@ export default {
 export {
   BADGE_ORDER,
   BADGE_PRIORITY,
+  base32Decode,
+  base32Encode,
+  beginTotpSetup,
   computeBadges,
+  confirmTotpSetup,
+  consumeBackupCode,
+  disableTotp,
+  hashBackupCode,
+  totpBackupCodes,
+  totpCode,
+  totpUri,
+  verifyTotp,
   createPost,
   createReply,
   deleteAccount,

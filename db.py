@@ -29,7 +29,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 try:  # the offline backend works even without httpx installed
     import httpx
@@ -97,6 +97,33 @@ MAX_DM = 1000
 # message is worded identically on both sides.
 MAX_PROGRAM_POST = 16_000
 MAX_RANDOM_POST = 2_000
+# Optional RFC 6238 two-factor for passcode accounts: HMAC-SHA1 over a
+# 30-second counter, six digits, one step of drift either way. The `users`
+# columns hold the base32 secret, whether setup was confirmed, the SHA-256 of
+# five single-use backup codes (comma separated), and the last counter step a
+# code was accepted for, which is what blocks a replayed code.
+TOTP_STEP_SECONDS = 30
+TOTP_DIGITS = 6
+TOTP_DRIFT_STEPS = 1
+TOTP_SECRET_BYTES = 20
+TOTP_BACKUP_CODES = 5
+TOTP_BACKUP_CODE_LENGTH = 8
+# no 0/1/i/l/o: a backup code is read off a screen and typed by hand
+TOTP_BACKUP_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
+TOTP_ISSUER = "enaid"
+TOTP_REQUIRED_ERROR = (
+    "2fa is enabled for that handle: enter the code from your authenticator"
+)
+TOTP_INVALID_ERROR = "invalid 2fa code"
+TOTP_ALREADY_ON_ERROR = "2fa is already enabled -- disable it first"
+TOTP_SETUP_FIRST_ERROR = "start 2fa setup first"
+TOTP_NOT_ON_ERROR = "2fa is not enabled"
+# A wrong code is an online guess at six digits, so the local backend keeps a
+# speed bump close to the relay's: a few misses, then a wait.
+TWO_FACTOR_ATTEMPT_LIMIT = 5
+TWO_FACTOR_ATTEMPT_WINDOW = 60
+_TOTP_RE = re.compile(r"^\d{6}$")
+_two_factor_attempts: dict[str, list[float]] = {}
 REPLY_LIMIT = 2000
 DM_LIMIT = 500
 
@@ -390,6 +417,138 @@ def passcode_needs_rehash(stored: str) -> bool:
         return True
 
 
+def normalize_totp_code(code: Any) -> str:
+    """Digits only: an authenticator may show ``123 456`` or ``123-456``."""
+    return re.sub(r"[\s-]", "", str(code or ""))
+
+
+def normalize_backup_code(code: Any) -> str:
+    """Backup codes are stored and compared lowercase, without separators."""
+    return re.sub(r"[\s-]", "", str(code or "")).lower()
+
+
+def totp_now_step() -> int:
+    """The counter step the wall clock is in right now."""
+    return int(time.time()) // TOTP_STEP_SECONDS
+
+
+def generate_totp_secret() -> str:
+    """A fresh 20-byte secret, base32 without padding (what authenticators want)."""
+    return base64.b32encode(os.urandom(TOTP_SECRET_BYTES)).decode("ascii").rstrip("=")
+
+
+def _totp_key(secret: str) -> bytes:
+    raw = re.sub(r"[\s-]", "", str(secret or "")).upper()
+    if not raw:
+        return b""
+    try:
+        return base64.b32decode(raw + "=" * (-len(raw) % 8))
+    except ValueError:
+        return b""
+
+
+def totp_code_at(secret: str, step: int) -> str:
+    """The six digits RFC 6238 derives for one counter step."""
+    key = _totp_key(secret)
+    if not key:
+        return ""
+    digest = hmac.new(key, int(step).to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = int.from_bytes(digest[offset : offset + 4], "big") & 0x7FFFFFFF
+    return str(binary % (10**TOTP_DIGITS)).zfill(TOTP_DIGITS)
+
+
+def verify_totp(
+    secret: str,
+    code: Any,
+    *,
+    last_step: int = 0,
+    step: int | None = None,
+) -> int | None:
+    """The step a code matched, or None.
+
+    ``last_step`` is the last step already spent: a code is only accepted from
+    a later step, so replaying one that already signed in fails. The window is
+    the current step plus one either side, for clock drift.
+    """
+    offered = normalize_totp_code(code)
+    if not _TOTP_RE.fullmatch(offered) or not str(secret or ""):
+        return None
+    current = totp_now_step() if step is None else int(step)
+    spent = int(last_step or 0)
+    for drift in (0, -TOTP_DRIFT_STEPS, TOTP_DRIFT_STEPS):
+        at = current + drift
+        if at <= 0 or at <= spent:
+            continue
+        if hmac.compare_digest(totp_code_at(secret, at), offered):
+            return at
+    return None
+
+
+def totp_otpauth_uri(username: str, secret: str) -> str:
+    """The provisioning URI an authenticator imports, for the setup card."""
+    handle = str(username or "").strip().lstrip("@") or "operator"
+    label = quote(f"{TOTP_ISSUER}:@{handle}", safe=":@")
+    return (
+        f"otpauth://totp/{label}?secret={secret}"
+        f"&issuer={TOTP_ISSUER}&algorithm=SHA1"
+        f"&digits={TOTP_DIGITS}&period={TOTP_STEP_SECONDS}"
+    )
+
+
+def generate_backup_codes(count: int = TOTP_BACKUP_CODES) -> list[str]:
+    """Single-use recovery codes, uniformly drawn from an unambiguous alphabet."""
+    alphabet = TOTP_BACKUP_ALPHABET
+    codes: list[str] = []
+    for _ in range(max(1, int(count))):
+        raw = os.urandom(TOTP_BACKUP_CODE_LENGTH)
+        codes.append(
+            "".join(alphabet[byte % len(alphabet)] for byte in raw)
+        )
+    return codes
+
+
+def hash_backup_code(code: Any) -> str:
+    """Only the hash is stored, so a database leak hands over no live codes."""
+    normal = normalize_backup_code(code)
+    if not normal:
+        return ""
+    return hashlib.sha256(normal.encode("utf-8")).hexdigest()
+
+
+def parse_backup_hashes(stored: Any) -> list[str]:
+    return [piece.strip() for piece in str(stored or "").split(",") if piece.strip()]
+
+
+def consume_backup_code(stored: Any, code: Any) -> str | None:
+    """The hashes left after spending one code, or None when it never matched."""
+    given = hash_backup_code(code)
+    if not given:
+        return None
+    kept: list[str] = []
+    matched = False
+    for item in parse_backup_hashes(stored):
+        if not matched and hmac.compare_digest(item, given):
+            matched = True
+            continue
+        kept.append(item)
+    return ",".join(kept) if matched else None
+
+
+def _two_factor_throttle(key: str) -> None:
+    """Count one attempt, refusing once a short window is used up."""
+    now = time.monotonic()
+    hits = [
+        at
+        for at in _two_factor_attempts.get(key, [])
+        if now - at < TWO_FACTOR_ATTEMPT_WINDOW
+    ]
+    if len(hits) >= TWO_FACTOR_ATTEMPT_LIMIT:
+        wait = int(TWO_FACTOR_ATTEMPT_WINDOW - (now - hits[0])) + 1
+        raise EnaidError(f"too many 2fa attempts: try again in {wait}s")
+    _two_factor_attempts[key] = hits + [now]
+
+
 def validate_new_user(username: str, passcode: str) -> None:
     if not HANDLE_RE.fullmatch(username):
         raise EnaidError(HANDLE_RULE)
@@ -423,6 +582,11 @@ def _public_user(row: Any) -> dict[str, Any]:
     data.pop("token_version", None)
     data.pop("suspended_until", None)
     data.pop("suspend_reason", None)
+    # the secret and the backup hashes never leave the database; the UI only
+    # needs to know whether 2fa is on, to offer the right button
+    data.pop("totp_secret", None)
+    data.pop("totp_backup_hashes", None)
+    data.pop("totp_last_step", None)
     return data
 
 
@@ -1441,6 +1605,23 @@ class SQLiteBackend:
             self.conn.execute(
                 "ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''"
             )
+        # the optional two-factor columns, added to a feed written before them
+        if columns and "totp_secret" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''"
+            )
+        if columns and "totp_enabled" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0"
+            )
+        if columns and "totp_backup_hashes" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN totp_backup_hashes TEXT DEFAULT ''"
+            )
+        if columns and "totp_last_step" not in columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN totp_last_step INTEGER DEFAULT 0"
+            )
         # upgrade feeds written before posts carried a yank count
         post_columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(posts)")
@@ -1695,9 +1876,15 @@ class SQLiteBackend:
         username: str,
         passcode: str,
         *,
+        totp_code: str | None = None,
         client_ip: str | None = None,
     ) -> dict[str, Any]:
-        """Verify an existing handle, or register an unknown one."""
+        """Verify an existing handle, or register an unknown one.
+
+        When the row has 2fa on, the passcode alone is not a session: without
+        ``totp_code`` this returns ``{"requires_2fa": True}``, and a wrong
+        code raises ``AuthError`` without touching ``totp_last_step``.
+        """
         username = username.strip().lstrip("@")
         # a banned handle is refused before shape checks, so casing never slips
         if self._username_banned(username):
@@ -1756,6 +1943,11 @@ class SQLiteBackend:
                     (hash_passcode(passcode), row["id"]),
                 )
 
+        if row is not None and int(row["totp_enabled"] or 0) == 1:
+            # the passcode was right, but it is only the first factor
+            if self._second_factor(dict(row), totp_code) is None:
+                return {"requires_2fa": True}
+
         with self.conn:
             self.conn.execute(
                 "UPDATE users SET status = 'online' WHERE username = ? COLLATE NOCASE",
@@ -1767,6 +1959,132 @@ class SQLiteBackend:
         if user is None:
             raise EnaidError("could not open that operator")
         return user
+
+    def _second_factor(self, row: dict[str, Any], code: str | None) -> str | None:
+        """Gate a 2fa login: None means the code is still owed.
+
+        A TOTP match records its step so the same code can never be replayed; a
+        backup code is deleted from the row as it is spent.
+        """
+        offered = normalize_totp_code(code or "")
+        if not offered:
+            return None
+        user_id = int(row["id"])
+        _two_factor_throttle(f"login:{user_id}")
+        step = verify_totp(
+            str(row.get("totp_secret") or ""),
+            offered,
+            last_step=int(row.get("totp_last_step") or 0),
+        )
+        if step is not None:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE users SET totp_last_step = ? WHERE id = ?",
+                    (step, user_id),
+                )
+            return "totp"
+
+        remaining = consume_backup_code(row.get("totp_backup_hashes"), offered)
+        if remaining is None:
+            raise AuthError(TOTP_INVALID_ERROR)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET totp_backup_hashes = ? WHERE id = ?",
+                (remaining, user_id),
+            )
+        return "backup"
+
+    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
+        """Mint a fresh secret; 2fa stays off until a code proves the app."""
+        row = self.conn.execute(
+            "SELECT username, totp_enabled FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if row is None:
+            raise EnaidError("no such user")
+        if int(row["totp_enabled"] or 0) == 1:
+            raise EnaidError(TOTP_ALREADY_ON_ERROR)
+
+        secret = generate_totp_secret()
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users
+                   SET totp_secret = ?, totp_enabled = 0,
+                       totp_backup_hashes = '', totp_last_step = 0
+                   WHERE id = ?""",
+                (secret, int(user_id)),
+            )
+        return {
+            "secret": secret,
+            "otpauth_uri": totp_otpauth_uri(str(row["username"]), secret),
+        }
+
+    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+        """Prove the secret with one code, then hand over the backup codes once."""
+        row = self.conn.execute(
+            """SELECT totp_secret, totp_enabled, totp_last_step
+               FROM users WHERE id = ?""",
+            (int(user_id),),
+        ).fetchone()
+        if row is None:
+            raise EnaidError("no such user")
+        if int(row["totp_enabled"] or 0) == 1:
+            raise EnaidError(TOTP_ALREADY_ON_ERROR)
+        secret = str(row["totp_secret"] or "")
+        if not secret:
+            raise EnaidError(TOTP_SETUP_FIRST_ERROR)
+
+        _two_factor_throttle(f"setup:{int(user_id)}")
+        step = verify_totp(
+            secret, code, last_step=int(row["totp_last_step"] or 0)
+        )
+        if step is None:
+            raise AuthError(TOTP_INVALID_ERROR)
+
+        codes = generate_backup_codes()
+        hashes = ",".join(hash_backup_code(item) for item in codes)
+        # the confirming code is not recorded as spent: a fresh 2fa account may
+        # sign in with the same code inside the same 30-second window
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users
+                   SET totp_enabled = 1, totp_last_step = 0,
+                       totp_backup_hashes = ?
+                   WHERE id = ?""",
+                (hashes, int(user_id)),
+            )
+        return {"totp_enabled": 1, "backup_codes": codes}
+
+    async def disable_totp(self, user_id: int, code: str) -> dict[str, Any]:
+        """One current code (or one backup code) turns the second factor off."""
+        row = self.conn.execute(
+            """SELECT totp_secret, totp_enabled, totp_last_step, totp_backup_hashes
+               FROM users WHERE id = ?""",
+            (int(user_id),),
+        ).fetchone()
+        if row is None:
+            raise EnaidError("no such user")
+        if int(row["totp_enabled"] or 0) != 1:
+            raise EnaidError(TOTP_NOT_ON_ERROR)
+
+        _two_factor_throttle(f"disable:{int(user_id)}")
+        step = verify_totp(
+            str(row["totp_secret"] or ""),
+            code,
+            last_step=int(row["totp_last_step"] or 0),
+        )
+        if step is None:
+            if consume_backup_code(row["totp_backup_hashes"], code) is None:
+                raise AuthError(TOTP_INVALID_ERROR)
+
+        with self.conn:
+            self.conn.execute(
+                """UPDATE users
+                   SET totp_secret = '', totp_enabled = 0,
+                       totp_backup_hashes = '', totp_last_step = 0
+                   WHERE id = ?""",
+                (int(user_id),),
+            )
+        return {"totp_enabled": 0}
 
     async def github_login(
         self, access_token: str, *, client_ip: str | None = None
@@ -3407,6 +3725,10 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''",
             "ALTER TABLE banned_usernames"
             " ADD COLUMN on_wall_of_shame INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN totp_backup_hashes TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN totp_last_step INTEGER DEFAULT 0",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -3494,7 +3816,13 @@ class TursoBackend(StateBackend):
         )
         return bool(found[0]["rows"])
 
-    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+    async def login_or_register(
+        self,
+        username: str,
+        passcode: str,
+        *,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         username = username.strip().lstrip("@")
         # a banned handle is refused before shape checks, so casing never slips
         if await self._username_banned(username):
@@ -3566,6 +3894,41 @@ class TursoBackend(StateBackend):
         if not user_id:
             raise EnaidError("could not open that operator")
 
+        if row is not None and int(row.get("totp_enabled") or 0) == 1:
+            # the passcode was right, but 2fa still owes a second factor
+            offered = normalize_totp_code(totp_code or "")
+            if not offered:
+                return {"requires_2fa": True}
+            _two_factor_throttle(f"login:{user_id}")
+            step = verify_totp(
+                str(row.get("totp_secret") or ""),
+                offered,
+                last_step=int(row.get("totp_last_step") or 0),
+            )
+            if step is not None:
+                await self._write(
+                    [
+                        (
+                            "UPDATE users SET totp_last_step = ? WHERE id = ?",
+                            (step, user_id),
+                        )
+                    ]
+                )
+            else:
+                remaining = consume_backup_code(
+                    row.get("totp_backup_hashes"), offered
+                )
+                if remaining is None:
+                    raise AuthError(TOTP_INVALID_ERROR)
+                await self._write(
+                    [
+                        (
+                            "UPDATE users SET totp_backup_hashes = ? WHERE id = ?",
+                            (remaining, user_id),
+                        )
+                    ]
+                )
+
         # matching the official handle never grants is_owner: the role is only
         # kept by a row that already stored it, or granted by github id/bootstrap
         updates: list[tuple[str, Sequence[Any]]] = [
@@ -3579,6 +3942,134 @@ class TursoBackend(StateBackend):
         if user is None:
             raise EnaidError("could not open that operator")
         return dict(user)
+
+    def _own_row(self, user_id: int) -> None:
+        """2fa lives on the caller's own row and is never edited for another."""
+        if self._me_id is None or int(user_id) != int(self._me_id):
+            raise EnaidError("sign in again: session token rejected")
+
+    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
+        """Mint a fresh secret; 2fa stays off until a code proves the app."""
+        self._own_row(user_id)
+        found = await self._batch(
+            [
+                (
+                    "SELECT username, totp_enabled FROM users WHERE id = ?",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("no such user")
+        if int(rows[0].get("totp_enabled") or 0) == 1:
+            raise EnaidError(TOTP_ALREADY_ON_ERROR)
+
+        secret = generate_totp_secret()
+        await self._write(
+            [
+                (
+                    """UPDATE users
+                       SET totp_secret = ?, totp_enabled = 0,
+                           totp_backup_hashes = '', totp_last_step = 0
+                       WHERE id = ?""",
+                    (secret, int(user_id)),
+                )
+            ]
+        )
+        return {
+            "secret": secret,
+            "otpauth_uri": totp_otpauth_uri(str(rows[0].get("username") or ""), secret),
+        }
+
+    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+        """Prove the secret with one code, then hand over the backup codes once."""
+        self._own_row(user_id)
+        found = await self._batch(
+            [
+                (
+                    """SELECT totp_secret, totp_enabled, totp_last_step
+                       FROM users WHERE id = ?""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("no such user")
+        row = dict(rows[0])
+        if int(row.get("totp_enabled") or 0) == 1:
+            raise EnaidError(TOTP_ALREADY_ON_ERROR)
+        secret = str(row.get("totp_secret") or "")
+        if not secret:
+            raise EnaidError(TOTP_SETUP_FIRST_ERROR)
+
+        _two_factor_throttle(f"setup:{int(user_id)}")
+        step = verify_totp(
+            secret, code, last_step=int(row.get("totp_last_step") or 0)
+        )
+        if step is None:
+            raise AuthError(TOTP_INVALID_ERROR)
+
+        codes = generate_backup_codes()
+        hashes = ",".join(hash_backup_code(item) for item in codes)
+        # the confirming code is not recorded as spent: a fresh 2fa account may
+        # sign in with the same code inside the same 30-second window
+        await self._write(
+            [
+                (
+                    """UPDATE users
+                       SET totp_enabled = 1, totp_last_step = 0,
+                           totp_backup_hashes = ?
+                       WHERE id = ?""",
+                    (hashes, int(user_id)),
+                )
+            ]
+        )
+        return {"totp_enabled": 1, "backup_codes": codes}
+
+    async def disable_totp(self, user_id: int, code: str) -> dict[str, Any]:
+        """One current code (or one backup code) turns the second factor off."""
+        self._own_row(user_id)
+        found = await self._batch(
+            [
+                (
+                    """SELECT totp_secret, totp_enabled, totp_last_step,
+                              totp_backup_hashes
+                       FROM users WHERE id = ?""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("no such user")
+        row = dict(rows[0])
+        if int(row.get("totp_enabled") or 0) != 1:
+            raise EnaidError(TOTP_NOT_ON_ERROR)
+
+        _two_factor_throttle(f"disable:{int(user_id)}")
+        step = verify_totp(
+            str(row.get("totp_secret") or ""),
+            code,
+            last_step=int(row.get("totp_last_step") or 0),
+        )
+        if step is None:
+            if consume_backup_code(row.get("totp_backup_hashes"), code) is None:
+                raise AuthError(TOTP_INVALID_ERROR)
+
+        await self._write(
+            [
+                (
+                    """UPDATE users
+                       SET totp_secret = '', totp_enabled = 0,
+                           totp_backup_hashes = '', totp_last_step = 0
+                       WHERE id = ?""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        return {"totp_enabled": 0}
 
     async def github_login(self, access_token: str) -> dict[str, Any]:
         """Verify the github token here, then link or create the row in Turso."""
@@ -4621,14 +5112,51 @@ class RelayBackend(StateBackend):
             banned_users=data.get("banned_users") or [],
         )
 
-    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
+    async def login_or_register(
+        self,
+        username: str,
+        passcode: str,
+        *,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         username = username.strip().lstrip("@")
         validate_new_user(username, passcode)
 
-        data = await self._call(
-            "login_or_register", username=username, passcode=passcode
-        )
+        payload: dict[str, Any] = {"username": username, "passcode": passcode}
+        offered = normalize_totp_code(totp_code or "")
+        if offered:
+            payload["totp_code"] = offered
+        data = await self._call("login_or_register", **payload)
+        if data.get("requires_2fa"):
+            # the passcode was right, but no session is issued until a code
+            return {"requires_2fa": True}
         return await self._adopt_session(data)
+
+    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
+        """The worker mints the secret and returns the provisioning URI once."""
+        self._require_self(user_id)
+        data = await self._call("begin_totp_setup")
+        return {
+            "secret": str(data.get("secret") or ""),
+            "otpauth_uri": str(data.get("otpauth_uri") or ""),
+        }
+
+    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+        """Confirm the secret; the backup codes come back exactly once."""
+        self._require_self(user_id)
+        data = await self._call(
+            "confirm_totp_setup", code=normalize_totp_code(code)
+        )
+        codes = [str(item) for item in (data.get("backup_codes") or [])]
+        await self.refresh()
+        return {"totp_enabled": 1, "backup_codes": codes}
+
+    async def disable_totp(self, user_id: int, code: str) -> dict[str, Any]:
+        """One current code (or one backup code) turns the second factor off."""
+        self._require_self(user_id)
+        await self._call("disable_totp", code=normalize_totp_code(code))
+        await self.refresh()
+        return {"totp_enabled": 0}
 
     async def github_login(self, access_token: str) -> dict[str, Any]:
         """The worker verifies the github token and issues the usual session."""
@@ -5031,8 +5559,25 @@ class Database:
         await self.backend.close()
 
     # users
-    async def login_or_register(self, username: str, passcode: str) -> dict[str, Any]:
-        return await self.backend.login_or_register(username, passcode)
+    async def login_or_register(
+        self,
+        username: str,
+        passcode: str,
+        *,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.backend.login_or_register(
+            username, passcode, totp_code=totp_code
+        )
+
+    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
+        return await self.backend.begin_totp_setup(user_id)
+
+    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+        return await self.backend.confirm_totp_setup(user_id, code)
+
+    async def disable_totp(self, user_id: int, code: str) -> dict[str, Any]:
+        return await self.backend.disable_totp(user_id, code)
 
     async def github_login(self, access_token: str) -> dict[str, Any]:
         return await self.backend.github_login(access_token)

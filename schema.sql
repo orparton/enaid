@@ -31,6 +31,14 @@ CREATE TABLE IF NOT EXISTS users (
     github_login TEXT NOT NULL DEFAULT '',
     -- 1 closes passcode login: only the linked github account may sign in
     github_only INTEGER DEFAULT 0,
+    -- optional RFC 6238 two-factor for passcode accounts: the base32 secret,
+    -- whether setup was confirmed, the SHA-256 of five single-use backup
+    -- codes (comma separated), and the last counter step a code was accepted
+    -- for -- a code from that step or earlier can never sign in again
+    totp_secret TEXT DEFAULT '',
+    totp_enabled INTEGER DEFAULT 0,
+    totp_backup_hashes TEXT DEFAULT '',
+    totp_last_step INTEGER DEFAULT 0,
     -- comma-separated lowercase badges an [owner] has granted ("vip,bug-hunter");
     -- earned badges are derived from activity and never stored here
     extra_badges TEXT NOT NULL DEFAULT '',

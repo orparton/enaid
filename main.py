@@ -549,6 +549,15 @@ class LoginScreen(Screen):
                     id="login-passcode",
                     classes="compact-input",
                 )
+                # only revealed once the relay says this handle has 2fa on
+                with Vertical(id="login-2fa"):
+                    yield Static(Text("2fa code", style=MUTED), classes="field-label")
+                    yield Input(
+                        placeholder="6-digit code, or a backup code",
+                        max_length=12,
+                        id="login-2fa-code",
+                        classes="compact-input",
+                    )
                 yield Static("", id="login-error")
                 with Vertical(id="login-appeal"):
                     yield Static(
@@ -597,6 +606,7 @@ class LoginScreen(Screen):
             )
 
         self.query_one("#login-appeal", Vertical).styles.display = "none"
+        self.query_one("#login-2fa", Vertical).styles.display = "none"
         self.query_one("#login-handle", Input).focus()
         await self._show_operators()
 
@@ -650,6 +660,23 @@ class LoginScreen(Screen):
             self.query_one("#login-appeal", Vertical).styles.display = "none"
         except NoMatches:
             return
+
+    def _show_2fa(self, handle: str) -> None:
+        """2fa is on for that handle: the passcode was only the first factor."""
+        try:
+            box = self.query_one("#login-2fa", Vertical)
+        except NoMatches:
+            return
+        box.styles.display = "block"
+        code = self.query_one("#login-2fa-code", Input)
+        code.value = ""
+        code.focus()
+        self.query_one("#login-error", Static).update(
+            Text(
+                f"[!] 2fa is on for @{handle.lower()} \u2014 enter the code",
+                style=TEXT,
+            )
+        )
 
     @on(ActionLabel.Pressed, "#login-appeal-go")
     async def appeal_pressed(self, event: ActionLabel.Pressed) -> None:
@@ -733,6 +760,7 @@ class LoginScreen(Screen):
 
         handle = self.query_one("#login-handle", Input).value.strip().lstrip("@")
         passcode = self.query_one("#login-passcode", Input).value
+        totp_code = self.query_one("#login-2fa-code", Input).value.strip()
 
         if not HANDLE_RE.fullmatch(handle):
             self._error(HANDLE_RULE)
@@ -747,7 +775,9 @@ class LoginScreen(Screen):
         self._busy = True
         self.query_one("#login-error", Static).update(Text(""))
         try:
-            user = await self.app.db.login_or_register(handle, passcode)
+            user = await self.app.db.login_or_register(
+                handle, passcode, totp_code=totp_code or None
+            )
         except (EnaidError, sqlite3.Error) as exc:
             message = str(exc)
             if message == BANNED_USERNAME_ERROR:
@@ -757,6 +787,11 @@ class LoginScreen(Screen):
             return
         finally:
             self._busy = False
+
+        if user.get("requires_2fa"):
+            # no session yet: the same card asks for the second factor
+            self._show_2fa(handle)
+            return
 
         self.app.set_operator(user)
         self.app.switch_screen(MainScreen())
