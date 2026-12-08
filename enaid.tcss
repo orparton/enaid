@@ -310,6 +310,18 @@ Screen {
     margin-top: 1;
 }
 
+/* revealed only when the relay says the handle has 2fa on */
+#login-2fa {
+    display: none;
+    height: auto;
+    margin-top: 1;
+}
+
+#login-2fa .field-label {
+    height: 1;
+    color: $panel;
+}
+
 #login-appeal .field-label {
     height: 1;
     color: $panel;
@@ -594,6 +606,69 @@ TextArea:focus {
     width: auto;
     height: 1;
     margin-right: 1;
+}
+
+/* ------------------------------------------------------------- two-factor */
+
+#totp-modal {
+    width: 72;
+    max-width: 94%;
+    height: auto;
+}
+
+#totp-lead {
+    width: 1fr;
+    height: auto;
+    margin-bottom: 1;
+    color: $foreground;
+}
+
+#totp-key {
+    width: 1fr;
+    height: auto;
+    padding: 0 1;
+    border: round $panel;
+    background: $background;
+    text-align: center;
+}
+
+#totp-uri {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: $panel;
+}
+
+#totp-actions {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+}
+
+#totp-actions ActionLabel {
+    width: auto;
+    height: 1;
+    margin-right: 1;
+}
+
+#totp-backup {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    padding: 0 1;
+    border: round $panel;
+    color: $foreground;
+}
+
+#totp-backup:empty {
+    display: none;
+}
+
+#totp-hint {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: $panel;
 }
 
 /* ------------------------------------------------------ replies / inbox / mod */

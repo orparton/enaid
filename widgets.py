@@ -301,6 +301,25 @@ def github_status_text(user: dict[str, Any]) -> Text:
     return body
 
 
+def two_factor_status_text(user: dict[str, Any]) -> Text:
+    """The `2fa on/off` line under the [ EDIT PROFILE ] card's buttons."""
+    on = int(user.get("totp_enabled") or 0) == 1
+    body = Text()
+    body.append("2fa ", style=MUTED)
+    body.append("on" if on else "off", style=ACCENT if on else TEXT)
+    body.append(
+        "  //  one-time codes from an authenticator app"
+        if on
+        else "  //  optional second factor for passcode sign-in",
+        style=MUTED,
+    )
+    return body
+
+
+def two_factor_button_label(enabled: bool) -> str:
+    return "[ disable 2fa ]" if enabled else "[ enable 2fa ]"
+
+
 def _progress_line(badge: str, user: dict[str, Any], stats: dict[str, Any]) -> str:
     """Plain-text progress behind one badge, e.g. ``12/1000 yanks received``."""
     current, target, label = badge_progress(user, stats).get(badge, (0, 1, ""))
@@ -3246,6 +3265,7 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         self.on_linked = on_linked
         self.on_delete = on_delete
         self._github_only = int(user.get("github_only") or 0) == 1
+        self._totp = int(user.get("totp_enabled") or 0) == 1
         parsed = parse_animation(user["ascii_avatar"])
         self.preset = (
             parsed.preset if parsed is not None and parsed.kind == "preset" else "custom"
@@ -3318,6 +3338,14 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                     widget_id="edit-github",
                     classes="github-button",
                 )
+            # optional second factor for passcode sign-in; the setup card owns
+            # the secret, this card only flips between enable and disable
+            yield Static(two_factor_status_text(self.user), id="edit-totp-status")
+            yield ActionLabel(
+                two_factor_button_label(self._totp),
+                widget_id="edit-totp",
+                classes="github-button",
+            )
             yield Static(
                 Text("ctrl+s: save   esc: cancel   enter in frames: load"),
                 classes="modal-hint",
@@ -3417,6 +3445,59 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                 ),
                 before=hint,
             )
+
+    @on(ActionLabel.Pressed, "#edit-totp")
+    def totp_button_pressed(self, event: ActionLabel.Pressed) -> None:
+        """Enable opens [ SETUP 2FA ]; disable asks for one current code."""
+        event.stop()
+        # imported here: modals.py imports this module, so a top-level import
+        # would be a cycle
+        from modals import DisableTotpModal, SetupTotpModal
+
+        if self._totp:
+            self.app.push_screen(
+                DisableTotpModal(int(self.user["id"])), self._after_totp
+            )
+        else:
+            self.run_worker(self._begin_totp(SetupTotpModal), group="totp")
+
+    async def _begin_totp(self, modal: Any) -> None:
+        """Ask the backend for a fresh secret, then show it with its URI."""
+        try:
+            setup = await self.app.db.begin_totp_setup(int(self.user["id"]))
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+
+        self.app.push_screen(
+            modal(
+                int(self.user["id"]),
+                str(setup.get("secret") or ""),
+                str(setup.get("otpauth_uri") or ""),
+            ),
+            self._after_totp,
+        )
+
+    def _after_totp(self, result: dict[str, Any] | None) -> None:
+        """Repaint the card once the second factor changed."""
+        if not result:
+            return
+        self._totp = int(result.get("totp_enabled") or 0) == 1
+        self.user = dict(self.user, totp_enabled=1 if self._totp else 0)
+        try:
+            self.query_one("#edit-totp", ActionLabel).label = two_factor_button_label(
+                self._totp
+            )
+            self.query_one("#edit-totp", ActionLabel).refresh()
+            self.query_one("#edit-totp-status", Static).update(
+                two_factor_status_text(self.user)
+            )
+        except NoMatches:  # pragma: no cover - the card closed first
+            return
+        if self._totp:
+            self._notice("2fa enabled // save your backup codes")
+        else:
+            self._notice("2fa disabled")
 
     @on(ActionLabel.Pressed, "#edit-github-only")
     def github_only_pressed(self, event: ActionLabel.Pressed) -> None:

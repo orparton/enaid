@@ -41,6 +41,11 @@ import worker, {
   unsafeProgramCode,
   updateProfile,
   verifyPasscode,
+  verifyTotp,
+  totpBackupCodes,
+  totpCode,
+  hashBackupCode,
+  consumeBackupCode,
   yankPost,
 } from "./worker.js";
 
@@ -4106,6 +4111,240 @@ test("a public user never carries the suspension columns", async () => {
     assert.ok(peer);
     assert.equal("suspended_until" in peer, false);
     assert.equal("suspend_reason" in peer, false);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ---------------------------------------------------------------- two-factor
+// RFC 6238's Appendix B seed, base32 without padding.
+const TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+const TOTP_COLUMNS = [
+  "id",
+  "username",
+  "passcode_hash",
+  "is_owner",
+  "github_id",
+  "github_login",
+  "github_only",
+  "extra_badges",
+  "is_mod",
+  "token_version",
+  "totp_secret",
+  "totp_enabled",
+  "totp_backup_hashes",
+  "totp_last_step",
+];
+
+function totpCells(state = {}) {
+  return [
+    intCell(7),
+    textCell("hexwitch"),
+    textCell(state.passcodeHash || ""),
+    intCell(0),
+    nullCell(),
+    textCell(""),
+    intCell(0),
+    textCell(""),
+    intCell(0),
+    intCell(0),
+    textCell(state.secret || TOTP_SECRET),
+    intCell(state.enabled ?? 1),
+    textCell(state.backupHashes || ""),
+    intCell(state.lastStep || 0),
+  ];
+}
+
+/** Stub Turso for one 2fa account, recording the writes it makes. */
+function stubTwoFactor(state) {
+  return tursoStub((sql, args) => {
+    if (sql.includes("FROM banned_usernames")) {
+      return { cols: ["username"], rows: [] };
+    }
+    if (sql.includes("FROM users WHERE username = ? COLLATE NOCASE")) {
+      return { cols: TOTP_COLUMNS, rows: [totpCells(state)] };
+    }
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return { cols: TOTP_COLUMNS, rows: [totpCells(state)] };
+    }
+    if (sql.startsWith("UPDATE users SET totp_last_step")) {
+      state.lastStep = Number(args[0]);
+      return { write: true };
+    }
+    if (sql.startsWith("UPDATE users SET totp_backup_hashes")) {
+      state.backupHashes = String(args[0] ?? "");
+      return { write: true };
+    }
+    if (sql.startsWith("UPDATE users SET totp_enabled = 1")) {
+      state.enabled = 1;
+      state.backupHashes = String(args[0] ?? "");
+      return { write: true };
+    }
+    if (sql.includes("SET totp_secret = ''")) {
+      state.enabled = 0;
+      state.backupHashes = "";
+      state.lastStep = 0;
+      return { write: true };
+    }
+    if (sql.startsWith("UPDATE users")) return { write: true };
+    return null;
+  });
+}
+
+/** One login attempt from a single client IP. */
+function twoFactorLogin(ip, extra = {}) {
+  return worker.fetch(
+    new Request("https://relay.test/", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify({
+        action: "login_or_register",
+        username: "hexwitch",
+        passcode: "secret1",
+        ...extra,
+      }),
+    }),
+    LINK_ENV,
+  );
+}
+
+/** One authenticated 2fa action from the signed-in row. */
+function twoFactorAction(ip, action, extra = {}) {
+  return worker.fetch(
+    new Request("https://relay.test/", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify({ action, token: sessionToken(7), ...extra }),
+    }),
+    LINK_ENV,
+  );
+}
+
+test("totp codes match the RFC 6238 vectors", async () => {
+  const vectors = [
+    [59, "287082"],
+    [1111111109, "081804"],
+    [1111111111, "050471"],
+    [1234567890, "005924"],
+    [2000000000, "279037"],
+    [20000000000, "353130"],
+  ];
+  for (const [moment, expected] of vectors) {
+    assert.equal(await totpCode(TOTP_SECRET, Math.floor(moment / 30)), expected);
+  }
+});
+
+test("a used totp step can never be replayed, and one drift step still works", async () => {
+  const current = await totpCode(TOTP_SECRET, 700);
+  assert.equal(await verifyTotp(TOTP_SECRET, current, 0, 700), 700);
+  assert.equal(await verifyTotp(TOTP_SECRET, current, 700, 700), null);
+  assert.equal(await verifyTotp(TOTP_SECRET, await totpCode(TOTP_SECRET, 699), 0, 700), 699);
+  assert.equal(await verifyTotp(TOTP_SECRET, await totpCode(TOTP_SECRET, 698), 0, 700), null);
+});
+
+test("backup codes are eight characters and are spent exactly once", async () => {
+  const codes = totpBackupCodes(2);
+  assert.equal(codes.length, 2);
+  for (const code of codes) {
+    assert.match(code, /^[23456789abcdefghjkmnpqrstuvwxyz]{8}$/);
+  }
+  const stored = `${await hashBackupCode(codes[0])},${await hashBackupCode(codes[1])}`;
+  const left = await consumeBackupCode(stored, codes[0].toUpperCase());
+  assert.equal(left, await hashBackupCode(codes[1]));
+  assert.equal(await consumeBackupCode(left, codes[0]), null);
+});
+
+test("2fa login holds the session until a code proves the app", async () => {
+  const state = { passcodeHash: await hashPasscode("secret1"), lastStep: 0 };
+  const stub = stubTwoFactor(state);
+  const step = Math.floor(Date.now() / 1000 / 30);
+  const current = await totpCode(TOTP_SECRET, step);
+  const wrong = current === "000000" ? "111111" : "000000";
+  const ip = "203.0.113.41";
+  try {
+    const gated = await twoFactorLogin(ip);
+    assert.equal(gated.status, 200);
+    const gatedBody = await gated.json();
+    assert.equal(gatedBody.requires_2fa, true);
+    assert.equal(gatedBody.token, undefined);
+
+    const rejected = await twoFactorLogin(ip, { totp_code: wrong });
+    assert.equal(rejected.status, 401);
+    assert.equal((await rejected.json()).code, "auth");
+    assert.equal(state.lastStep, 0);
+
+    const signed = await twoFactorLogin(ip, { totp_code: current });
+    assert.equal(signed.status, 200);
+    const body = await signed.json();
+    assert.equal(typeof body.token, "string");
+    assert.equal(body.user.totp_enabled, 1);
+    assert.equal("totp_secret" in body.user, false);
+    assert.equal("totp_backup_hashes" in body.user, false);
+    assert.ok(state.lastStep >= step);
+
+    // the same code is spent: it cannot sign in a second time
+    const replay = await twoFactorLogin(ip, { totp_code: current });
+    assert.equal(replay.status, 401);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a backup code signs in once and is deleted from the row", async () => {
+  const backup = totpBackupCodes(1)[0];
+  const state = {
+    passcodeHash: await hashPasscode("secret1"),
+    lastStep: 0,
+    backupHashes: await hashBackupCode(backup),
+  };
+  const stub = stubTwoFactor(state);
+  const ip = "203.0.113.42";
+  try {
+    const signed = await twoFactorLogin(ip, { totp_code: backup.toUpperCase() });
+    assert.equal(signed.status, 200);
+    assert.equal(state.backupHashes, "");
+
+    const again = await twoFactorLogin(ip, { totp_code: backup });
+    assert.equal(again.status, 401);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("begin_totp_setup mints a 32-character base32 secret and its uri", async () => {
+  const state = { passcodeHash: "x", enabled: 0, secret: "" };
+  const stub = stubTwoFactor(state);
+  try {
+    const response = await twoFactorAction("203.0.113.43", "begin_totp_setup");
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.match(body.secret, /^[A-Z2-7]{32}$/);
+    assert.equal(
+      body.otpauth_uri,
+      `otpauth://totp/enaid:@hexwitch?secret=${body.secret}&issuer=enaid`,
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("disable_totp refuses a wrong code and clears the row with a right one", async () => {
+  const state = { passcodeHash: "x", enabled: 1, lastStep: 0, backupHashes: "deadbeef" };
+  const stub = stubTwoFactor(state);
+  const step = Math.floor(Date.now() / 1000 / 30);
+  const current = await totpCode(TOTP_SECRET, step);
+  const ip = "203.0.113.44";
+  try {
+    const rejected = await twoFactorAction(ip, "disable_totp", { code: "000000" });
+    assert.equal(rejected.status, 401);
+    assert.equal(state.enabled, 1);
+
+    const disabled = await twoFactorAction(ip, "disable_totp", { code: current });
+    assert.equal(disabled.status, 200);
+    assert.equal((await disabled.json()).totp_enabled, 0);
+    assert.equal(state.enabled, 0);
+    assert.equal(state.backupHashes, "");
   } finally {
     stub.restore();
   }
