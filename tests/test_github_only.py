@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -41,11 +42,13 @@ class GithubOnlyLockTests(unittest.IsolatedAsyncioTestCase):
         await self.backend.close()
         self._tmp.cleanup()
 
-    async def _link(self, user, github_id, handle="hexwitch"):
+    async def _link(self, user, github_id, handle="hexwitch", passcode="secret1"):
         with patch.object(
             db, "github_profile", AsyncMock(return_value=(github_id, handle))
         ):
-            return await self.backend.link_github(user["id"], "gho_token")
+            return await self.backend.link_github(
+                user["id"], "gho_token", passcode=passcode
+            )
 
     async def _save(self, user_id, github_only=None, **fields):
         payload = {
@@ -122,12 +125,51 @@ class GithubOnlyLockTests(unittest.IsolatedAsyncioTestCase):
             accent_color="#ffb000",
             passcode="secret3",
         )
-        linked = await self._link(official, 777, handle="orparton")
+        linked = await self._link(
+            official, 777, handle="orparton", passcode="secret3"
+        )
         self.assertEqual(int(linked["github_only"]), 1)
 
         with self.assertRaises(db.EnaidError) as caught:
             await self.backend.login_or_register("orparton", "secret3")
         self.assertEqual(str(caught.exception), GITHUB_LOCK_ERROR)
+
+    async def test_linking_needs_the_current_passcode(self):
+        other = await self.backend.create_user(
+            "crt_kid",
+            bio="",
+            ascii_avatar="",
+            accent_color="#a78bfa",
+            passcode="secret2",
+        )
+        with patch.object(
+            db, "github_profile", AsyncMock(return_value=(99, "crt_kid"))
+        ):
+            # a bare session (or a wrong guess) must not bind an identity
+            with self.assertRaises(db.AuthError):
+                await self.backend.link_github(other["id"], "gho_token")
+            with self.assertRaises(db.AuthError):
+                await self.backend.link_github(
+                    other["id"], "gho_token", passcode="nope-nope"
+                )
+
+        untouched = await self.backend.get_user_by_id(other["id"])
+        self.assertIsNone(untouched.get("github_id"))
+
+    async def test_a_linked_login_still_owes_the_2fa_code(self):
+        secret = (await self.backend.begin_totp_setup(self.linked["id"]))["secret"]
+        code = db.totp_code_at(secret, int(time.time()) // db.TOTP_STEP_SECONDS)
+        await self.backend.confirm_totp_setup(self.linked["id"], code)
+
+        with patch.object(
+            db, "github_profile", AsyncMock(return_value=(4242, "hexwitch"))
+        ):
+            # github proves one factor; with 2fa on it is not a session yet
+            gate = await self.backend.github_login("gho_token")
+            self.assertEqual(gate, {"requires_2fa": True})
+            signed = await self.backend.github_login("gho_token", totp_code=code)
+
+        self.assertEqual(int(signed["id"]), self.linked["id"])
 
     async def test_owner_with_github_id_is_locked_even_without_the_flag(self):
         # a row from before the column existed: is_owner + github_id, flag 0

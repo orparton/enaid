@@ -100,11 +100,18 @@ CREATE TABLE IF NOT EXISTS banned_usernames (
     banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
     banned_by TEXT NOT NULL DEFAULT 'owner',
     reason TEXT DEFAULT '',
-    on_wall_of_shame INTEGER DEFAULT 0
+    on_wall_of_shame INTEGER DEFAULT 0,
+    -- The credential the banned operator proves ownership with when it
+    -- appeals: the passcode hash it was banned under, and/or the github id it
+    -- was linked to. Either may be empty; a legacy row with neither can only
+    -- be settled by a moderator directly.
+    passcode_hash TEXT DEFAULT '',
+    github_id INTEGER
 );
 
 -- One unban appeal per locked handle. The handle is submitted without signing
--- in, so this table is the only door a banned operator has: a moderator reads
+-- in, but only its real owner may do it: the passcode (or linked github
+-- account) recorded on banned_usernames has to match first. A moderator reads
 -- the message in `x:mod` and approves (unban) or dismisses it.
 CREATE TABLE IF NOT EXISTS ban_appeals (
     username TEXT PRIMARY KEY,
