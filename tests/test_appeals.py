@@ -19,6 +19,7 @@ from db import (  # noqa: E402
     APPEAL_MESSAGE_LIMIT,
     APPEAL_MISSING_ERROR,
     APPEAL_NOT_BANNED_ERROR,
+    APPEAL_OWNER_ERROR,
     APPEAL_PENDING_ERROR,
     APPEAL_REQUIRED_ERROR,
     BANNED_USERNAME_ERROR,
@@ -137,12 +138,43 @@ class AppealTests(AppealBase):
             await self.backend.submit_appeal("nobody", "hello")
         self.assertEqual(str(caught.exception), APPEAL_NOT_BANNED_ERROR)
 
+    async def test_an_appeal_must_come_from_the_handles_owner(self):
+        await self._ban()
+
+        # a stranger with no credential cannot speak for somebody else
+        with self.assertRaises(db.AuthError) as caught:
+            await self.backend.submit_appeal("badactor", "let me back in")
+        self.assertEqual(str(caught.exception), APPEAL_OWNER_ERROR)
+
+        # nor can somebody who guesses wrong, so the slot stays free
+        with self.assertRaises(db.AuthError):
+            await self.backend.submit_appeal(
+                "badactor", "let me back in", passcode="not-it"
+            )
+        self.assertEqual(
+            self.backend.conn.execute("SELECT COUNT(*) FROM ban_appeals").fetchone()[0],
+            0,
+        )
+
+        # the real owner gets through with the passcode it was banned under
+        await self.backend.submit_appeal(
+            "badactor", "let me back in", passcode="secret4"
+        )
+        self.assertEqual(
+            [entry["username"] for entry in await self.backend.ban_appeals(self.owner["id"])],
+            ["badactor"],
+        )
+
     async def test_a_handle_may_appeal_only_once(self):
         await self._ban()
-        await self.backend.submit_appeal("badactor", "it was a mistake")
+        await self.backend.submit_appeal(
+            "badactor", "it was a mistake", passcode="secret4"
+        )
 
         with self.assertRaises(EnaidError) as caught:
-            await self.backend.submit_appeal("badactor", "please")
+            await self.backend.submit_appeal(
+                "badactor", "please", passcode="secret4"
+            )
         self.assertEqual(str(caught.exception), APPEAL_PENDING_ERROR)
 
         stored = self.backend.conn.execute(
@@ -154,16 +186,19 @@ class AppealTests(AppealBase):
         await self._ban()
 
         with self.assertRaises(EnaidError) as caught:
-            await self.backend.submit_appeal("badactor", "   ")
+            await self.backend.submit_appeal("badactor", "   ", passcode="secret4")
         self.assertEqual(str(caught.exception), APPEAL_REQUIRED_ERROR)
 
         with patch.dict(os.environ, {"ENAID_BLOCKED_TERMS": "badword"}, clear=False):
             with self.assertRaises(EnaidError):
-                await self.backend.submit_appeal("badactor", "you b4dw0rd")
+                await self.backend.submit_appeal(
+                    "badactor", "you b4dw0rd", passcode="secret4"
+                )
 
         await self.backend.submit_appeal(
             "badactor",
             "\x1b[31mmisclicked\x1b[0m\n\tand\r\nsorry" + "x" * 400,
+            passcode="secret4",
         )
         message = self.backend.conn.execute(
             "SELECT message FROM ban_appeals"
@@ -175,7 +210,7 @@ class AppealTests(AppealBase):
 
     async def test_only_moderators_read_the_queue(self):
         await self._ban()
-        await self.backend.submit_appeal("badactor", "please")
+        await self.backend.submit_appeal("badactor", "please", passcode="secret4")
 
         for actor in (self.owner, self.mod):
             appeals = await self.backend.ban_appeals(actor["id"])
@@ -187,7 +222,7 @@ class AppealTests(AppealBase):
 
     async def test_dismiss_keeps_the_handle_banned(self):
         await self._ban()
-        await self.backend.submit_appeal("badactor", "please")
+        await self.backend.submit_appeal("badactor", "please", passcode="secret4")
 
         handle = await self.backend.resolve_appeal(
             self.mod["id"], "@BadActor", approve=False
@@ -200,7 +235,7 @@ class AppealTests(AppealBase):
 
     async def test_approve_unbans_and_clears_the_appeal(self):
         await self._ban(by=self.mod)
-        await self.backend.submit_appeal("badactor", "please")
+        await self.backend.submit_appeal("badactor", "please", passcode="secret4")
 
         await self.backend.resolve_appeal(self.mod["id"], "badactor", approve=True)
         self.assertEqual(await self.backend.ban_appeals(self.mod["id"]), [])
@@ -211,7 +246,7 @@ class AppealTests(AppealBase):
 
     async def test_a_mod_cannot_approve_an_owner_ban(self):
         await self._ban()
-        await self.backend.submit_appeal("badactor", "please")
+        await self.backend.submit_appeal("badactor", "please", passcode="secret4")
 
         with self.assertRaises(EnaidError) as caught:
             await self.backend.resolve_appeal(self.mod["id"], "badactor", approve=True)
@@ -233,7 +268,7 @@ class AppealTests(AppealBase):
 
     async def test_a_manual_unban_clears_the_pending_appeal(self):
         await self._ban()
-        await self.backend.submit_appeal("badactor", "please")
+        await self.backend.submit_appeal("badactor", "please", passcode="secret4")
         await self.backend.unban_username(self.owner["id"], "badactor")
         self.assertEqual(await self.backend.ban_appeals(self.owner["id"]), [])
 
@@ -298,7 +333,9 @@ class AppealScreenTests(AppealBase):
             )
 
             # the banned handle appeals; the console lists it with both buttons
-            await self.backend.submit_appeal("badactor", "i misclicked")
+            await self.backend.submit_appeal(
+                "badactor", "i misclicked", passcode="secret4"
+            )
             await app.screen._reload_appeals()
             await pilot.pause()
             self.assertEqual(
@@ -341,8 +378,8 @@ class LoginAppealTests(AppealBase):
                     username, passcode, totp_code=totp_code
                 )
 
-            async def submit_appeal(self, username, message):
-                return await backend.submit_appeal(username, message)
+            async def submit_appeal(self, username, message, **kwargs):
+                return await backend.submit_appeal(username, message, **kwargs)
 
         class LoginApp(App):
             CSS_PATH = str(Path(__file__).resolve().parent.parent / "enaid.tcss")

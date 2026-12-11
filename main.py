@@ -524,6 +524,9 @@ class LoginScreen(Screen):
     def __init__(self, notice: str = "") -> None:
         super().__init__()
         self._busy = False
+        # a github sign-in that is waiting on its 2fa code: the device token is
+        # kept so the same card can finish it without starting over
+        self._github_token = ""
         self.notice = notice
 
     def compose(self) -> ComposeResult:
@@ -671,9 +674,10 @@ class LoginScreen(Screen):
         code = self.query_one("#login-2fa-code", Input)
         code.value = ""
         code.focus()
+        where = f"@{handle.lower()}" if HANDLE_RE.fullmatch(handle) else "this account"
         self.query_one("#login-error", Static).update(
             Text(
-                f"[!] 2fa is on for @{handle.lower()} \u2014 enter the code",
+                f"[!] 2fa is on for {where} \u2014 enter the code",
                 style=TEXT,
             )
         )
@@ -683,8 +687,13 @@ class LoginScreen(Screen):
         event.stop()
         await self._send_appeal()
 
-    async def _send_appeal(self) -> None:
-        """Submit the one appeal a banned handle may leave."""
+    async def _send_appeal(self, access_token: str | None = None) -> None:
+        """Submit the one appeal a banned handle may leave.
+
+        Only the handle's real owner may file it, so the passcode already typed
+        on this card travels with the message. A github-only handle has no
+        passcode: it proves itself with a fresh device-flow token instead.
+        """
         if self._busy:
             return
         handle = self.query_one("#login-handle", Input).value.strip().lstrip("@")
@@ -696,9 +705,20 @@ class LoginScreen(Screen):
             self._error("write a short reason for the appeal")
             return
 
+        passcode = self.query_one("#login-passcode", Input).value
+        if not passcode and not access_token:
+            # no passcode to offer: ask github to vouch for the handle instead
+            self.app.push_screen(GitHubLoginModal(), self._appeal_with_github)
+            return
+
         self._busy = True
         try:
-            await self.app.db.submit_appeal(handle, message)
+            await self.app.db.submit_appeal(
+                handle,
+                message,
+                passcode=passcode or None,
+                access_token=access_token,
+            )
         except (EnaidError, sqlite3.Error) as exc:
             self._error(str(exc))
             return
@@ -713,6 +733,15 @@ class LoginScreen(Screen):
                 style=MUTED,
             )
         )
+
+    def _appeal_with_github(self, token: str | None) -> None:
+        """Finish an appeal with the github identity instead of a passcode."""
+        if not token:
+            self._error(
+                "an appeal needs your passcode, or the github account it was linked to"
+            )
+            return
+        self.run_worker(self._send_appeal(token), group="appeal")
 
     def action_github_login(self) -> None:
         self.app.push_screen(GitHubLoginModal(), self._after_github)
@@ -741,6 +770,33 @@ class LoginScreen(Screen):
         finally:
             self._busy = False
 
+        if user.get("requires_2fa"):
+            # github is one factor only: the same card asks for the code
+            self._github_token = token
+            self._show_2fa("github")
+            return
+
+        self.app.set_operator(user)
+        self.app.switch_screen(MainScreen())
+
+    async def _finish_github_login(self, totp_code: str) -> None:
+        """Complete a github sign-in that is waiting on its second factor."""
+        self._busy = True
+        self.query_one("#login-error", Static).update(Text(""))
+        try:
+            user = await self.app.db.github_login(
+                self._github_token, totp_code=totp_code or None
+            )
+        except (EnaidError, sqlite3.Error) as exc:
+            self._error(str(exc))
+            return
+        finally:
+            self._busy = False
+
+        if user.get("requires_2fa"):
+            self._show_2fa("github")
+            return
+        self._github_token = ""
         self.app.set_operator(user)
         self.app.switch_screen(MainScreen())
 
@@ -758,9 +814,13 @@ class LoginScreen(Screen):
         if self._busy:
             return
 
+        totp_code = self.query_one("#login-2fa-code", Input).value.strip()
+        if self._github_token:
+            await self._finish_github_login(totp_code)
+            return
+
         handle = self.query_one("#login-handle", Input).value.strip().lstrip("@")
         passcode = self.query_one("#login-passcode", Input).value
-        totp_code = self.query_one("#login-2fa-code", Input).value.strip()
 
         if not HANDLE_RE.fullmatch(handle):
             self._error(HANDLE_RULE)

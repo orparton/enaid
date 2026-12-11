@@ -106,6 +106,11 @@ class SuspensionBase(unittest.IsolatedAsyncioTestCase):
             "friend": lambda: self.backend.friend_action(
                 member, int(self.other_mod["id"])
             ),
+            # yanking and bookmarking are writes too: a mute stops both
+            "yank": lambda: self.backend.yank_post(member, int(self.post)),
+            "bookmark": lambda: self.backend.toggle_bookmark(
+                member, int(self.post)
+            ),
         }
 
 

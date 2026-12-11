@@ -25,6 +25,7 @@ import hmac
 import os
 import re
 import sqlite3
+import ssl
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -35,6 +36,35 @@ try:  # the offline backend works even without httpx installed
     import httpx
 except ImportError:  # pragma: no cover - exercised only on bare installs
     httpx = None  # type: ignore[assignment]
+
+try:  # managed Windows/macOS networks install their own root CA in the OS store
+    import truststore
+except ImportError:  # pragma: no cover - truststore is optional
+    truststore = None  # type: ignore[assignment]
+
+
+def ssl_verify() -> Any:
+    """The OS certificate store when truststore is installed, else httpx's own.
+
+    Corporate and school machines on Windows and macOS put their TLS-inspecting
+    root CA in the operating system store, which the bundled certifi list does
+    not carry. Falling back to True keeps a bare install working.
+    """
+    if truststore is None:  # pragma: no cover - depends on the install
+        return True
+    try:
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:  # pragma: no cover - a store truststore cannot open
+        return True
+
+
+def _httpx_client(timeout: float) -> Any:
+    """One outbound client: the OS trust store, and HTTP/1.1 only.
+
+    HTTP/2 stays off on purpose: some managed proxies drop the h2 upgrade, and
+    the relay gains nothing from multiplexing one request at a time.
+    """
+    return httpx.AsyncClient(timeout=timeout, verify=ssl_verify(), http2=False)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DB_PATH = PACKAGE_DIR / "enaid.db"
@@ -132,8 +162,9 @@ DEFAULT_ACCENT = "#7bd88f"
 # New operators start with no bio at all; /e is where they write one.
 NEW_OPERATOR_BIO = ""
 
-# The public relay a fresh clone talks to when nothing is configured.
-DEFAULT_API_URL = "https://enaid-relay.orparton.workers.dev"
+# The public relay a fresh clone talks to when nothing is configured: the
+# Cloudflare Worker in relay/, served on the orparton.com custom domain.
+DEFAULT_API_URL = "https://enaid.orparton.com"
 # The reserved official handle. Matching it never grants [owner]: the amber
 # badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
 # relay's ENAID_OWNER_BOOTSTRAP. A fresh registration of it is refused.
@@ -211,6 +242,16 @@ APPEAL_REQUIRED_ERROR = "an appeal message is required"
 APPEAL_NOT_BANNED_ERROR = "that handle is not banned"
 APPEAL_PENDING_ERROR = "An appeal for this handle is already pending."
 APPEAL_MISSING_ERROR = "no pending appeal for that handle"
+# An appeal must come from the banned handle's real owner: its stored passcode
+# hash, or the github account it was linked to. A stranger can neither speak
+# for somebody else nor burn their one appeal slot.
+APPEAL_OWNER_ERROR = (
+    "prove this handle is yours: its passcode, or its linked github account"
+)
+# Linking a second identity changes how an account can be opened, so it costs
+# the current passcode (and the 2fa code when one is set).
+GITHUB_LINK_AUTH_ERROR = "enter your current passcode to link a github account"
+TWO_FACTOR_REQUIRED_ERROR = "a 2fa code is required"
 # A suspension is a timed mute, not a ban: it expires on its own, it never
 # locks a handle, and it never appears on the Wall of Shame.
 SUSPEND_REASON_LIMIT = BAN_REASON_LIMIT
@@ -535,6 +576,39 @@ def consume_backup_code(stored: Any, code: Any) -> str | None:
     return ",".join(kept) if matched else None
 
 
+async def verify_appeal_owner(
+    entry: Any,
+    *,
+    passcode: str | None = None,
+    access_token: str | None = None,
+) -> bool:
+    """Whether a caller proves it owns the banned handle it is appealing for.
+
+    A ban records the passcode hash and the github id it was issued against;
+    one of them must match. A legacy ban with neither on file cannot be
+    appealed from the login card -- a moderator settles it directly.
+    """
+    data = dict(entry)
+    stored = str(data.get("passcode_hash") or "")
+    offered = passcode if isinstance(passcode, str) else ""
+    if stored and offered and verify_passcode(offered, stored):
+        return True
+
+    linked = 0
+    try:
+        linked = int(data.get("github_id") or 0)
+    except (TypeError, ValueError):
+        linked = 0
+    token = access_token.strip() if isinstance(access_token, str) else ""
+    if linked > 0 and token:
+        try:
+            github_id, _handle = await github_profile(token)
+        except Exception:  # a rejected or unreachable token is not proof
+            return False
+        return int(github_id) == linked
+    return False
+
+
 def _two_factor_throttle(key: str) -> None:
     """Count one attempt, refusing once a short window is used up."""
     now = time.monotonic()
@@ -575,18 +649,28 @@ def _public_user(row: Any) -> dict[str, Any]:
     """A user row as the UI sees it: no password hash, no token generation.
 
     A suspension is private too: it rides the caller's own ``me`` object and
-    the moderator's list, never the shared user snapshot.
+    the moderator's list, never the shared user snapshot. Whether *another*
+    operator has 2fa on is theirs to know, so the flag is dropped here and put
+    back only for the caller's own row, through ``_private_user``.
     """
     data = dict(row)
     data.pop("passcode_hash", None)
     data.pop("token_version", None)
     data.pop("suspended_until", None)
     data.pop("suspend_reason", None)
-    # the secret and the backup hashes never leave the database; the UI only
-    # needs to know whether 2fa is on, to offer the right button
+    # the secret, the backup hashes and the spent step never leave the
+    # database at all
     data.pop("totp_secret", None)
+    data.pop("totp_enabled", None)
     data.pop("totp_backup_hashes", None)
     data.pop("totp_last_step", None)
+    return data
+
+
+def _private_user(row: Any) -> dict[str, Any]:
+    """The caller's own row: the public shape plus its own 2fa state."""
+    data = _public_user(row)
+    data["totp_enabled"] = 1 if _count(dict(row), "totp_enabled") == 1 else 0
     return data
 
 
@@ -1350,7 +1434,7 @@ async def _github_post(url: str, payload: dict[str, str]) -> dict[str, Any]:
     if httpx is None:  # pragma: no cover - only on bare installs
         raise EnaidError("httpx is required for github login: pip install httpx")
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with _httpx_client(15.0) as client:
             response = await client.post(
                 url, data=payload, headers={"accept": "application/json"}
             )
@@ -1437,7 +1521,7 @@ async def github_profile(access_token: str) -> tuple[int, str]:
     if httpx is None:  # pragma: no cover - only on bare installs
         raise EnaidError("httpx is required for github login: pip install httpx")
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with _httpx_client(15.0) as client:
             response = await client.get(
                 GITHUB_USER_URL,
                 headers={
@@ -1654,6 +1738,17 @@ class SQLiteBackend:
                 "ALTER TABLE banned_usernames"
                 " ADD COLUMN on_wall_of_shame INTEGER DEFAULT 0"
             )
+        # a ban records the credential its owner may appeal with; bans from
+        # before these columns simply have neither and stay moderator-only
+        if banned_columns and "passcode_hash" not in banned_columns:
+            self.conn.execute(
+                "ALTER TABLE banned_usernames"
+                " ADD COLUMN passcode_hash TEXT DEFAULT ''"
+            )
+        if banned_columns and "github_id" not in banned_columns:
+            self.conn.execute(
+                "ALTER TABLE banned_usernames ADD COLUMN github_id INTEGER"
+            )
         count = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
             self._seed()
@@ -1764,22 +1859,28 @@ class SQLiteBackend:
         ).fetchall()
         return [int(row["post_id"]) for row in rows]
 
-    async def get_user(self, username: str) -> dict[str, Any] | None:
+    async def get_user(
+        self, username: str, *, private: bool = False
+    ) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
             (username.strip().lstrip("@"),),
         ).fetchone()
         if row is None:
             return None
-        return self._decorate([_public_user(row)])[0]
+        shape = _private_user if private else _public_user
+        return self._decorate([shape(row)])[0]
 
-    async def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+    async def get_user_by_id(
+        self, user_id: int, *, private: bool = False
+    ) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         if row is None:
             return None
-        user = self._decorate([_public_user(row)])[0]
+        shape = _private_user if private else _public_user
+        user = self._decorate([shape(row)])[0]
         # bookmarks belong to the row they were saved under, so asking for one
         # operator can only ever return that operator's own list
         user["bookmarked_post_ids"] = self._bookmarked_ids(int(user_id))
@@ -1928,9 +2029,12 @@ class SQLiteBackend:
             if owner_handle() == username.casefold() and not is_owner(dict(row)):
                 raise EnaidError("that handle is reserved for the official account")
             validate_passcode_strength(username, passcode)
+            # a first passcode is a credential change: any session minted while
+            # the handle was still claimable by anyone stops matching
             with self.conn:
                 self.conn.execute(
-                    "UPDATE users SET passcode_hash = ? WHERE id = ?",
+                    "UPDATE users SET passcode_hash = ?,"
+                    " token_version = token_version + 1 WHERE id = ?",
                     (hash_passcode(passcode), row["id"]),
                 )
         elif not verify_passcode(passcode, row["passcode_hash"]):
@@ -1955,7 +2059,7 @@ class SQLiteBackend:
             )
         # matching the official handle never grants is_owner: the role is only
         # kept by a row that already stored it, or granted by github id/bootstrap
-        user = await self.get_user(username)
+        user = await self.get_user(username, private=True)
         if user is None:
             raise EnaidError("could not open that operator")
         return user
@@ -1963,8 +2067,10 @@ class SQLiteBackend:
     def _second_factor(self, row: dict[str, Any], code: str | None) -> str | None:
         """Gate a 2fa login: None means the code is still owed.
 
-        A TOTP match records its step so the same code can never be replayed; a
-        backup code is deleted from the row as it is spent.
+        Every spend is a compare-and-swap: the step only advances while the
+        stored step is still older, and a backup code is only removed while
+        the stored list is still the one that was read. Two requests racing on
+        one code therefore cannot both be let in.
         """
         offered = normalize_totp_code(code or "")
         if not offered:
@@ -1978,24 +2084,46 @@ class SQLiteBackend:
         )
         if step is not None:
             with self.conn:
-                self.conn.execute(
-                    "UPDATE users SET totp_last_step = ? WHERE id = ?",
-                    (step, user_id),
+                cursor = self.conn.execute(
+                    "UPDATE users SET totp_last_step = ?"
+                    " WHERE id = ? AND totp_last_step < ?",
+                    (step, user_id, step),
                 )
+            if cursor.rowcount == 0:
+                raise AuthError(TOTP_INVALID_ERROR)
             return "totp"
 
-        remaining = consume_backup_code(row.get("totp_backup_hashes"), offered)
+        stored = str(row.get("totp_backup_hashes") or "")
+        remaining = consume_backup_code(stored, offered)
         if remaining is None:
             raise AuthError(TOTP_INVALID_ERROR)
         with self.conn:
-            self.conn.execute(
-                "UPDATE users SET totp_backup_hashes = ? WHERE id = ?",
-                (remaining, user_id),
+            cursor = self.conn.execute(
+                "UPDATE users SET totp_backup_hashes = ?"
+                " WHERE id = ? AND totp_backup_hashes = ?",
+                (remaining, user_id, stored),
             )
+        if cursor.rowcount == 0:
+            raise AuthError(TOTP_INVALID_ERROR)
         return "backup"
+
+    def _confirm_identity(
+        self, row: dict[str, Any], passcode: str | None, totp_code: str | None
+    ) -> None:
+        """Require the current passcode, plus the 2fa code when one is set."""
+        stored = str(row.get("passcode_hash") or "")
+        offered = passcode if isinstance(passcode, str) else ""
+        if not stored or not offered or not verify_passcode(offered, stored):
+            raise AuthError(GITHUB_LINK_AUTH_ERROR)
+        if _count(row, "totp_enabled") == 1:
+            if not normalize_totp_code(totp_code or ""):
+                raise AuthError(TWO_FACTOR_REQUIRED_ERROR)
+            if self._second_factor(row, totp_code) is None:
+                raise AuthError(TOTP_INVALID_ERROR)
 
     async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
         """Mint a fresh secret; 2fa stays off until a code proves the app."""
+        _two_factor_throttle(f"setup:{int(user_id)}")
         row = self.conn.execute(
             "SELECT username, totp_enabled FROM users WHERE id = ?", (int(user_id),)
         ).fetchone()
@@ -2043,12 +2171,15 @@ class SQLiteBackend:
         codes = generate_backup_codes()
         hashes = ",".join(hash_backup_code(item) for item in codes)
         # the confirming code is not recorded as spent: a fresh 2fa account may
-        # sign in with the same code inside the same 30-second window
+        # sign in with the same code inside the same 30-second window. Turning
+        # the second factor on is a credential change, so every older session
+        # generation is retired with it.
         with self.conn:
             self.conn.execute(
                 """UPDATE users
                    SET totp_enabled = 1, totp_last_step = 0,
-                       totp_backup_hashes = ?
+                       totp_backup_hashes = ?,
+                       token_version = token_version + 1
                    WHERE id = ?""",
                 (hashes, int(user_id)),
             )
@@ -2087,9 +2218,18 @@ class SQLiteBackend:
         return {"totp_enabled": 0}
 
     async def github_login(
-        self, access_token: str, *, client_ip: str | None = None
+        self,
+        access_token: str,
+        *,
+        totp_code: str | None = None,
+        client_ip: str | None = None,
     ) -> dict[str, Any]:
-        """Open (or create) the operator a verified github account belongs to."""
+        """Open (or create) the operator a verified github account belongs to.
+
+        A verified github account is one factor only: when the row it opens has
+        2fa on, ``totp_code`` must prove the second one before any session is
+        handed out, exactly like a passcode login.
+        """
         github_id, handle = await github_profile(access_token)
         if self._username_banned(handle):
             raise EnaidError(BANNED_USERNAME_ERROR)
@@ -2155,6 +2295,11 @@ class SQLiteBackend:
         if row is None:
             raise EnaidError("could not open that operator")
 
+        if int(row["totp_enabled"] or 0) == 1:
+            # github proved one factor; the app has to prove the other
+            if self._second_factor(dict(row), totp_code) is None:
+                return {"requires_2fa": True}
+
         user_id = int(row["id"])
         owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
         official = is_owner(dict(row)) or owner_matches
@@ -2171,19 +2316,39 @@ class SQLiteBackend:
                     "UPDATE users SET github_only = 1 WHERE id = ?", (user_id,)
                 )
 
-        user = await self.get_user_by_id(user_id)
+        # the caller's own row: it needs to know whether its 2fa is on
+        user = await self.get_user_by_id(user_id, private=True)
         if user is None:
             raise EnaidError("could not open that operator")
         return user
 
     async def link_github(
-        self, user_id: int, access_token: str
+        self,
+        user_id: int,
+        access_token: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> dict[str, Any]:
         """Attach a verified github account to an existing passcode account.
 
+        Linking a second identity is a credential change, so the caller has to
+        prove the credential it already has first: the current passcode, and
+        the 2fa code on top of it when the second factor is on. A stolen
+        session token on its own cannot attach an attacker's github account.
         The handle, posts, yanks and [owner] flag are untouched: only
         ``github_id``/``github_login`` change, which is what awards [gh].
         """
+        target = self.conn.execute(
+            """SELECT id, is_owner, passcode_hash, totp_enabled, totp_secret,
+                      totp_last_step, totp_backup_hashes
+               FROM users WHERE id = ?""",
+            (int(user_id),),
+        ).fetchone()
+        if target is None:
+            raise EnaidError("no such user")
+        self._confirm_identity(dict(target), passcode, totp_code)
+
         github_id, handle = await github_profile(access_token)
 
         taken = self.conn.execute(
@@ -2191,12 +2356,6 @@ class SQLiteBackend:
         ).fetchone()
         if taken is not None and int(taken["id"]) != int(user_id):
             raise EnaidError("GitHub account already linked to another user")
-
-        target = self.conn.execute(
-            "SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),)
-        ).fetchone()
-        if target is None:
-            raise EnaidError("no such user")
 
         # the official account auto-locks; everyone else keeps their choice
         official = 1 if int(target["is_owner"] or 0) == 1 else 0
@@ -2325,6 +2484,20 @@ class SQLiteBackend:
             )
             self.conn.execute(
                 "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+                (int(user_id), int(user_id)),
+            )
+            # alerts and saved posts point at ids too: neither may outlive the
+            # account or the posts that disappear below
+            self.conn.execute(
+                """DELETE FROM notifications
+                   WHERE user_id = ? OR actor_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                (int(user_id), int(user_id), int(user_id)),
+            )
+            self.conn.execute(
+                """DELETE FROM post_bookmarks
+                   WHERE user_id = ?
+                      OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
                 (int(user_id), int(user_id)),
             )
             self.conn.execute(
@@ -2688,8 +2861,9 @@ class SQLiteBackend:
 
         ``post_yanks`` is the source of truth: the insert is deduped, and the
         count is recomputed from it, so pressing ``y`` twice copies twice but
-        only ever counts once.
+        only ever counts once. A suspended account cannot press at all.
         """
+        self._suspend_lock(int(user_id))
         post_id = int(post_id)
         found = self.conn.execute(
             "SELECT id, user_id FROM posts WHERE id = ?", (post_id,)
@@ -2726,6 +2900,7 @@ class SQLiteBackend:
 
     async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
         """Toggle one private bookmark, scoped to this operator's own row."""
+        self._suspend_lock(int(user_id))
         post_id = int(post_id)
         found = self.conn.execute(
             "SELECT id FROM posts WHERE id = ?", (post_id,)
@@ -2763,7 +2938,8 @@ class SQLiteBackend:
             raise EnaidError("you cannot ban your own account")
 
         target = self.conn.execute(
-            "SELECT username, is_owner, is_mod FROM users WHERE id = ?",
+            """SELECT username, is_owner, is_mod, passcode_hash, github_id
+               FROM users WHERE id = ?""",
             (int(user_id),),
         ).fetchone()
         if target is None:
@@ -2778,14 +2954,17 @@ class SQLiteBackend:
             # before the account goes
             self.conn.execute(
                 """INSERT INTO banned_usernames
-                     (username, banned_by, reason, on_wall_of_shame)
-                   VALUES (?, ?, ?, ?)
+                     (username, banned_by, reason, on_wall_of_shame,
+                      passcode_hash, github_id)
+                   VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(username) DO NOTHING""",
                 (
                     _normalized_handle(target["username"]),
                     "owner" if is_owner(dict(actor)) else "mod",
                     normalize_ban_reason(reason),
                     1 if on_wall_of_shame else 0,
+                    str(target["passcode_hash"] or ""),
+                    int(target["github_id"] or 0) or None,
                 ),
             )
             self.conn.execute(
@@ -2861,13 +3040,35 @@ class SQLiteBackend:
         ).fetchall()
         return [shame_entry(dict(row)) for row in rows]
 
-    async def submit_appeal(self, username: str, message: str) -> str:
-        """Unauthenticated: one appeal for one locked handle."""
+    async def submit_appeal(
+        self,
+        username: str,
+        message: str,
+        *,
+        passcode: str | None = None,
+        access_token: str | None = None,
+    ) -> str:
+        """Unauthenticated: one appeal for one locked handle, by its owner.
+
+        The caller proves it holds the banned handle -- with the passcode it
+        was banned under, or the github account it was linked to -- before the
+        appeal is accepted, so a stranger can neither speak for somebody else
+        nor occupy their only appeal slot.
+        """
         handle = _normalized_handle(username)
         if not handle:
             raise EnaidError("a username is required")
-        if not self._username_banned(handle):
+        entry = self.conn.execute(
+            """SELECT username, passcode_hash, github_id FROM banned_usernames
+               WHERE username = ?""",
+            (handle,),
+        ).fetchone()
+        if entry is None:
             raise EnaidError(APPEAL_NOT_BANNED_ERROR)
+        if not await verify_appeal_owner(
+            dict(entry), passcode=passcode, access_token=access_token
+        ):
+            raise AuthError(APPEAL_OWNER_ERROR)
         body = normalize_appeal_message(message)
         pending = self.conn.execute(
             "SELECT 1 FROM ban_appeals WHERE username = ?", (handle,)
@@ -3161,7 +3362,11 @@ class StateBackend:
         early_ids = early_member_ids(users)
         self._users = {}
         for user in users:
-            row = _public_user(user)
+            raw = dict(user)
+            row = _public_user(raw)
+            # the caller's own row keeps its 2fa state; nobody else's does
+            if self._me_id is not None and int(raw.get("id") or 0) == int(self._me_id):
+                row["totp_enabled"] = 1 if _count(raw, "totp_enabled") == 1 else 0
             stats = row.get("badge_stats")
             if not isinstance(stats, dict):
                 stats = _empty_stats()
@@ -3391,7 +3596,14 @@ class StateBackend:
     async def suspended_users(self, actor_id: int) -> list[dict[str, Any]]:
         raise NotImplementedError
 
-    async def submit_appeal(self, username: str, message: str) -> str:
+    async def submit_appeal(
+        self,
+        username: str,
+        message: str,
+        *,
+        passcode: str | None = None,
+        access_token: str | None = None,
+    ) -> str:
         raise NotImplementedError
 
     async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
@@ -3405,11 +3617,18 @@ class StateBackend:
     async def unban_username(self, actor_id: int, username: str) -> str:
         raise NotImplementedError
 
-    async def github_login(self, access_token: str) -> dict[str, Any]:
+    async def github_login(
+        self, access_token: str, *, totp_code: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError
 
     async def link_github(
-        self, user_id: int, access_token: str
+        self,
+        user_id: int,
+        access_token: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -3464,7 +3683,7 @@ class TursoBackend(StateBackend):
             raise EnaidError("httpx is required for turso mode: pip install httpx")
         self.pipeline_url = _pipeline_url(db_url)
         self._auth_token = auth_token
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = _httpx_client(timeout)
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -3729,6 +3948,9 @@ class TursoBackend(StateBackend):
             "ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN totp_backup_hashes TEXT DEFAULT ''",
             "ALTER TABLE users ADD COLUMN totp_last_step INTEGER DEFAULT 0",
+            "ALTER TABLE banned_usernames"
+            " ADD COLUMN passcode_hash TEXT DEFAULT ''",
+            "ALTER TABLE banned_usernames ADD COLUMN github_id INTEGER",
         ):
             try:
                 await self._batch([(ddl, ())])
@@ -3899,35 +4121,7 @@ class TursoBackend(StateBackend):
             offered = normalize_totp_code(totp_code or "")
             if not offered:
                 return {"requires_2fa": True}
-            _two_factor_throttle(f"login:{user_id}")
-            step = verify_totp(
-                str(row.get("totp_secret") or ""),
-                offered,
-                last_step=int(row.get("totp_last_step") or 0),
-            )
-            if step is not None:
-                await self._write(
-                    [
-                        (
-                            "UPDATE users SET totp_last_step = ? WHERE id = ?",
-                            (step, user_id),
-                        )
-                    ]
-                )
-            else:
-                remaining = consume_backup_code(
-                    row.get("totp_backup_hashes"), offered
-                )
-                if remaining is None:
-                    raise AuthError(TOTP_INVALID_ERROR)
-                await self._write(
-                    [
-                        (
-                            "UPDATE users SET totp_backup_hashes = ? WHERE id = ?",
-                            (remaining, user_id),
-                        )
-                    ]
-                )
+            await self._spend_second_factor(dict(row), offered)
 
         # matching the official handle never grants is_owner: the role is only
         # kept by a row that already stored it, or granted by github id/bootstrap
@@ -3943,6 +4137,63 @@ class TursoBackend(StateBackend):
             raise EnaidError("could not open that operator")
         return dict(user)
 
+    async def _spend_second_factor(self, row: dict[str, Any], code: str) -> None:
+        """Spend one 2fa code atomically, or raise when it is already spent.
+
+        The step only advances while the stored step is still older, and a
+        backup code is only removed while the stored list is still the one
+        that was read, so two requests racing on one code cannot both pass.
+        """
+        user_id = int(row["id"])
+        _two_factor_throttle(f"login:{user_id}")
+        step = verify_totp(
+            str(row.get("totp_secret") or ""),
+            code,
+            last_step=int(row.get("totp_last_step") or 0),
+        )
+        if step is not None:
+            result = await self._write(
+                [
+                    (
+                        "UPDATE users SET totp_last_step = ?"
+                        " WHERE id = ? AND totp_last_step < ?",
+                        (step, user_id, step),
+                    )
+                ]
+            )
+            if not result[0].get("affected"):
+                raise AuthError(TOTP_INVALID_ERROR)
+            return
+
+        stored = str(row.get("totp_backup_hashes") or "")
+        remaining = consume_backup_code(stored, code)
+        if remaining is None:
+            raise AuthError(TOTP_INVALID_ERROR)
+        result = await self._write(
+            [
+                (
+                    "UPDATE users SET totp_backup_hashes = ?"
+                    " WHERE id = ? AND totp_backup_hashes = ?",
+                    (remaining, user_id, stored),
+                )
+            ]
+        )
+        if not result[0].get("affected"):
+            raise AuthError(TOTP_INVALID_ERROR)
+
+    async def _confirm_identity(
+        self, row: dict[str, Any], passcode: str | None, totp_code: str | None
+    ) -> None:
+        """Require the current passcode, plus the 2fa code when one is set."""
+        stored = str(row.get("passcode_hash") or "")
+        offered = passcode if isinstance(passcode, str) else ""
+        if not stored or not offered or not verify_passcode(offered, stored):
+            raise AuthError(GITHUB_LINK_AUTH_ERROR)
+        if _count(row, "totp_enabled") == 1:
+            if not normalize_totp_code(totp_code or ""):
+                raise AuthError(TWO_FACTOR_REQUIRED_ERROR)
+            await self._spend_second_factor(row, totp_code or "")
+
     def _own_row(self, user_id: int) -> None:
         """2fa lives on the caller's own row and is never edited for another."""
         if self._me_id is None or int(user_id) != int(self._me_id):
@@ -3951,6 +4202,7 @@ class TursoBackend(StateBackend):
     async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
         """Mint a fresh secret; 2fa stays off until a code proves the app."""
         self._own_row(user_id)
+        _two_factor_throttle(f"setup:{int(user_id)}")
         found = await self._batch(
             [
                 (
@@ -4015,12 +4267,15 @@ class TursoBackend(StateBackend):
         hashes = ",".join(hash_backup_code(item) for item in codes)
         # the confirming code is not recorded as spent: a fresh 2fa account may
         # sign in with the same code inside the same 30-second window
+        # turning the second factor on is a credential change: every session
+        # generation older than it is retired with it
         await self._write(
             [
                 (
                     """UPDATE users
                        SET totp_enabled = 1, totp_last_step = 0,
-                           totp_backup_hashes = ?
+                           totp_backup_hashes = ?,
+                           token_version = token_version + 1
                        WHERE id = ?""",
                     (hashes, int(user_id)),
                 )
@@ -4071,8 +4326,14 @@ class TursoBackend(StateBackend):
         )
         return {"totp_enabled": 0}
 
-    async def github_login(self, access_token: str) -> dict[str, Any]:
-        """Verify the github token here, then link or create the row in Turso."""
+    async def github_login(
+        self, access_token: str, *, totp_code: str | None = None
+    ) -> dict[str, Any]:
+        """Verify the github token here, then link or create the row in Turso.
+
+        An account with 2fa on still owes its code: github proves one factor
+        only, exactly like a passcode does.
+        """
         github_id, handle = await github_profile(access_token)
         if await self._username_banned(handle):
             raise EnaidError(BANNED_USERNAME_ERROR)
@@ -4149,6 +4410,12 @@ class TursoBackend(StateBackend):
         if not user_id:
             raise EnaidError("could not open that operator")
 
+        if int(row.get("totp_enabled") or 0) == 1:
+            offered = normalize_totp_code(totp_code or "")
+            if not offered:
+                return {"requires_2fa": True}
+            await self._spend_second_factor(dict(row), offered)
+
         owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
         official = is_owner(dict(row)) or owner_matches
         updates: list[tuple[str, Sequence[Any]]] = [
@@ -4172,9 +4439,35 @@ class TursoBackend(StateBackend):
         return dict(user)
 
     async def link_github(
-        self, user_id: int, access_token: str
+        self,
+        user_id: int,
+        access_token: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> dict[str, Any]:
-        """Attach a verified github account to an existing passcode account."""
+        """Attach a verified github account to an existing passcode account.
+
+        The current passcode (and the 2fa code when one is set) proves the
+        caller really owns the row it is about to attach an identity to, so a
+        stolen session token cannot bind an attacker's github account.
+        """
+        target = await self._batch(
+            [
+                (
+                    """SELECT id, is_owner, passcode_hash, totp_enabled,
+                              totp_secret, totp_last_step, totp_backup_hashes
+                       FROM users WHERE id = ?""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        if not target[0]["rows"]:
+            raise EnaidError("no such user")
+        await self._confirm_identity(
+            dict(target[0]["rows"][0]), passcode, totp_code
+        )
+
         github_id, handle = await github_profile(access_token)
 
         taken = await self._batch(
@@ -4183,12 +4476,6 @@ class TursoBackend(StateBackend):
         row = taken[0]["rows"][0] if taken[0]["rows"] else None
         if row is not None and int(row["id"]) != int(user_id):
             raise EnaidError("GitHub account already linked to another user")
-
-        target = await self._batch(
-            [("SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),))]
-        )
-        if not target[0]["rows"]:
-            raise EnaidError("no such user")
 
         # the official account auto-locks; everyone else keeps their choice
         official = 1 if int(target[0]["rows"][0].get("is_owner") or 0) == 1 else 0
@@ -4430,6 +4717,7 @@ class TursoBackend(StateBackend):
 
     async def yank_post(self, user_id: int, post_id: int) -> int:
         """Count one yank per operator, then return the post's total."""
+        await self._suspend_lock(int(user_id))
         post_id = int(post_id)
         found = await self._batch(
             [("SELECT id, user_id FROM posts WHERE id = ?", (post_id,))]
@@ -4470,6 +4758,7 @@ class TursoBackend(StateBackend):
 
     async def toggle_bookmark(self, user_id: int, post_id: int) -> bool:
         """Toggle one private bookmark, keyed on the caller's own user id."""
+        await self._suspend_lock(int(user_id))
         post_id = int(post_id)
         found = await self._batch(
             [("SELECT id FROM posts WHERE id = ?", (post_id,))]
@@ -4653,14 +4942,17 @@ class TursoBackend(StateBackend):
                 # ban, before the account goes
                 (
                     """INSERT INTO banned_usernames
-                         (username, banned_by, reason, on_wall_of_shame)
-                       VALUES (?, ?, ?, ?)
+                         (username, banned_by, reason, on_wall_of_shame,
+                          passcode_hash, github_id)
+                       VALUES (?, ?, ?, ?, ?, ?)
                        ON CONFLICT(username) DO NOTHING""",
                     (
                         _normalized_handle(target.get("username")),
                         "owner" if is_owner(actor) else "mod",
                         normalize_ban_reason(reason),
                         1 if on_wall_of_shame else 0,
+                        str(target.get("passcode_hash") or ""),
+                        int(target.get("github_id") or 0) or None,
                     ),
                 ),
                 (
@@ -4678,6 +4970,18 @@ class TursoBackend(StateBackend):
                 (
                     """DELETE FROM direct_messages
                        WHERE sender_id = ? OR recipient_id = ?""",
+                    (int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM notifications
+                       WHERE user_id = ? OR actor_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
+                    (int(user_id), int(user_id), int(user_id)),
+                ),
+                (
+                    """DELETE FROM post_bookmarks
+                       WHERE user_id = ?
+                          OR post_id IN (SELECT id FROM posts WHERE user_id = ?)""",
                     (int(user_id), int(user_id)),
                 ),
                 ("DELETE FROM posts WHERE user_id = ?", (int(user_id),)),
@@ -4748,13 +5052,34 @@ class TursoBackend(StateBackend):
         )
         return [shame_entry(row) for row in found[0]["rows"]]
 
-    async def submit_appeal(self, username: str, message: str) -> str:
-        """Unauthenticated: one appeal for one locked handle."""
+    async def submit_appeal(
+        self,
+        username: str,
+        message: str,
+        *,
+        passcode: str | None = None,
+        access_token: str | None = None,
+    ) -> str:
+        """Unauthenticated: one appeal for one locked handle, by its owner."""
         handle = _normalized_handle(username)
         if not handle:
             raise EnaidError("a username is required")
-        if not await self._username_banned(handle):
+        found = await self._batch(
+            [
+                (
+                    """SELECT username, passcode_hash, github_id
+                         FROM banned_usernames WHERE username = ?""",
+                    (handle,),
+                )
+            ]
+        )
+        entry = found[0]["rows"][0] if found[0]["rows"] else None
+        if entry is None:
             raise EnaidError(APPEAL_NOT_BANNED_ERROR)
+        if not await verify_appeal_owner(
+            dict(entry), passcode=passcode, access_token=access_token
+        ):
+            raise AuthError(APPEAL_OWNER_ERROR)
         body = normalize_appeal_message(message)
         pending = await self._batch(
             [("SELECT 1 FROM ban_appeals WHERE username = ?", (handle,))]
@@ -4995,7 +5320,7 @@ class RelayBackend(StateBackend):
             raise EnaidError("httpx is required for relay mode: pip install httpx")
         self.api_url = api_url.rstrip("/")
         self._state_version: int | None = None
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = _httpx_client(timeout)
 
     @property
     def label(self) -> str:
@@ -5091,7 +5416,7 @@ class RelayBackend(StateBackend):
         # separately with the details its profile editor needs
         me_row = data.get("me")
         if isinstance(me_row, dict):
-            mine = _public_user(me_row)
+            mine = _private_user(me_row)
             me_id = int(mine.get("id") or 0)
             replaced = False
             for index, user in enumerate(users):
@@ -5148,6 +5473,11 @@ class RelayBackend(StateBackend):
             "confirm_totp_setup", code=normalize_totp_code(code)
         )
         codes = [str(item) for item in (data.get("backup_codes") or [])]
+        # turning 2fa on revokes every older session token, so this caller has
+        # to keep the fresh one the worker minted in the same answer
+        token = data.get("token")
+        if isinstance(token, str) and token:
+            self._token = token
         await self.refresh()
         return {"totp_enabled": 1, "backup_codes": codes}
 
@@ -5158,21 +5488,47 @@ class RelayBackend(StateBackend):
         await self.refresh()
         return {"totp_enabled": 0}
 
-    async def github_login(self, access_token: str) -> dict[str, Any]:
-        """The worker verifies the github token and issues the usual session."""
+    async def github_login(
+        self, access_token: str, *, totp_code: str | None = None
+    ) -> dict[str, Any]:
+        """The worker verifies the github token and issues the usual session.
+
+        An account with 2fa on answers ``requires_2fa`` first: github proves
+        one factor only, and the code has to follow.
+        """
         if not isinstance(access_token, str) or not access_token.strip():
             raise EnaidError("a github access token is required")
-        data = await self._call("github_login", access_token=access_token.strip())
+        payload: dict[str, Any] = {"access_token": access_token.strip()}
+        offered = normalize_totp_code(totp_code or "")
+        if offered:
+            payload["totp_code"] = offered
+        data = await self._call("github_login", **payload)
+        if data.get("requires_2fa"):
+            return {"requires_2fa": True}
         return await self._adopt_session(data)
 
     async def link_github(
-        self, user_id: int, access_token: str
+        self,
+        user_id: int,
+        access_token: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> dict[str, Any]:
         """The worker verifies the token, then links it to the signed-in row."""
         self._require_self(user_id)
         if not isinstance(access_token, str) or not access_token.strip():
             raise EnaidError("a github access token is required")
-        await self._call("link_github", access_token=access_token.strip())
+        payload: dict[str, Any] = {
+            "access_token": access_token.strip(),
+            "passcode": passcode or "",
+        }
+        offered = normalize_totp_code(totp_code or "")
+        if offered:
+            payload["totp_code"] = offered
+        data = await self._call("link_github", **payload)
+        if data.get("requires_2fa"):
+            raise AuthError(TWO_FACTOR_REQUIRED_ERROR)
         await self.refresh()
         user = self._users.get(int(user_id))
         if user is None:
@@ -5450,12 +5806,22 @@ class RelayBackend(StateBackend):
         handles = data.get("banned_usernames")
         return [str(handle) for handle in handles] if isinstance(handles, list) else []
 
-    async def submit_appeal(self, username: str, message: str) -> str:
-        """Unauthenticated: the worker checks the handle is banned first."""
+    async def submit_appeal(
+        self,
+        username: str,
+        message: str,
+        *,
+        passcode: str | None = None,
+        access_token: str | None = None,
+    ) -> str:
+        """Unauthenticated: the worker checks the handle and its owner first."""
         handle = _normalized_handle(username)
-        data = await self._call(
-            "submit_appeal", username=handle, message=message
-        )
+        payload: dict[str, Any] = {"username": handle, "message": message}
+        if passcode:
+            payload["passcode"] = passcode
+        if access_token:
+            payload["access_token"] = access_token
+        data = await self._call("submit_appeal", **payload)
         return str(data.get("username") or handle)
 
     async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
@@ -5579,13 +5945,22 @@ class Database:
     async def disable_totp(self, user_id: int, code: str) -> dict[str, Any]:
         return await self.backend.disable_totp(user_id, code)
 
-    async def github_login(self, access_token: str) -> dict[str, Any]:
-        return await self.backend.github_login(access_token)
+    async def github_login(
+        self, access_token: str, *, totp_code: str | None = None
+    ) -> dict[str, Any]:
+        return await self.backend.github_login(access_token, totp_code=totp_code)
 
     async def link_github(
-        self, user_id: int, access_token: str
+        self,
+        user_id: int,
+        access_token: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> dict[str, Any]:
-        return await self.backend.link_github(user_id, access_token)
+        return await self.backend.link_github(
+            user_id, access_token, passcode=passcode, totp_code=totp_code
+        )
 
     async def get_user(self, username: str) -> dict[str, Any] | None:
         return await self.backend.get_user(username)
@@ -5654,8 +6029,20 @@ class Database:
     async def unban_username(self, actor_id: int, username: str) -> str:
         return await self.backend.unban_username(actor_id, username)
 
-    async def submit_appeal(self, username: str, message: str) -> str:
-        return await self.backend.submit_appeal(username, message)
+    async def submit_appeal(
+        self,
+        username: str,
+        message: str,
+        *,
+        passcode: str | None = None,
+        access_token: str | None = None,
+    ) -> str:
+        return await self.backend.submit_appeal(
+            username,
+            message,
+            passcode=passcode,
+            access_token=access_token,
+        )
 
     async def ban_appeals(self, actor_id: int) -> list[dict[str, str]]:
         return await self.backend.ban_appeals(actor_id)
