@@ -55,7 +55,9 @@ class LinkGithubBackendTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             db, "github_profile", AsyncMock(return_value=(4242, "hexwitch"))
         ):
-            updated = await self.backend.link_github(self.user["id"], "gho_token")
+            updated = await self.backend.link_github(
+                self.user["id"], "gho_token", passcode="secret1"
+            )
 
         self.assertEqual(updated["id"], before["id"])
         self.assertEqual(updated["username"], "hexwitch")
@@ -79,13 +81,17 @@ class LinkGithubBackendTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             db, "github_profile", AsyncMock(return_value=(4242, "hexwitch"))
         ):
-            await self.backend.link_github(self.user["id"], "gho_token")
+            await self.backend.link_github(
+                self.user["id"], "gho_token", passcode="secret1"
+            )
 
         with patch.object(
             db, "github_profile", AsyncMock(return_value=(4242, "crt_kid"))
         ):
             with self.assertRaises(db.EnaidError) as caught:
-                await self.backend.link_github(self.other["id"], "gho_token")
+                await self.backend.link_github(
+                    self.other["id"], "gho_token", passcode="secret2"
+                )
 
         self.assertIn(
             "GitHub account already linked to another user", str(caught.exception)
@@ -101,8 +107,12 @@ class LinkGithubBackendTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             db, "github_profile", AsyncMock(return_value=(4242, "hexwitch"))
         ):
-            await self.backend.link_github(self.user["id"], "gho_token")
-            again = await self.backend.link_github(self.user["id"], "gho_token")
+            await self.backend.link_github(
+                self.user["id"], "gho_token", passcode="secret1"
+            )
+            again = await self.backend.link_github(
+                self.user["id"], "gho_token", passcode="secret1"
+            )
 
         self.assertEqual(again["github_id"], 4242)
 
@@ -129,7 +139,9 @@ class LinkGithubBackendTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             db, "github_profile", AsyncMock(return_value=(99, "orparton"))
         ):
-            updated = await self.backend.link_github(official["id"], "gho_token")
+            updated = await self.backend.link_github(
+                official["id"], "gho_token", passcode="secret3"
+            )
 
         self.assertEqual(updated["is_owner"], before["is_owner"])
         self.assertEqual(updated["badges"][:2], ["owner", "gh"])

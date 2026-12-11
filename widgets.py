@@ -37,6 +37,7 @@ from db import (
     is_owner,
     presence_glyph,
     presence_state,
+    ssl_verify,
 )
 
 from ascii_anim import (
@@ -627,7 +628,9 @@ async def run_in_sandbox(language: str, code: str) -> dict[str, Any]:
     }
 
     try:
-        async with httpx.AsyncClient(timeout=SANDBOX_TIMEOUT) as client:
+        async with httpx.AsyncClient(
+            timeout=SANDBOX_TIMEOUT, verify=ssl_verify(), http2=False
+        ) as client:
             response = await client.post(SANDBOX_ENDPOINT, json=payload)
         response.raise_for_status()
         data = response.json()
@@ -3333,6 +3336,27 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                     classes="github-toggle",
                 )
             else:
+                # linking a second identity costs the credential this account
+                # already has: the passcode, and the 2fa code on top of it
+                yield Static(
+                    Text("passcode  //  to prove it is you linking github"),
+                    classes="field-label",
+                )
+                yield Input(
+                    placeholder="current passcode",
+                    password=True,
+                    max_length=128,
+                    id="edit-link-passcode",
+                    classes="compact-input",
+                )
+                if self._totp:
+                    yield Static(Text("2fa code"), classes="field-label")
+                    yield Input(
+                        placeholder="6-digit code, or a backup code",
+                        max_length=12,
+                        id="edit-link-code",
+                        classes="compact-input",
+                    )
                 yield ActionLabel(
                     "[ link github ]",
                     widget_id="edit-github",
@@ -3405,10 +3429,28 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         if token:
             self.run_worker(self._link_github(token), group="github", exclusive=True)
 
+    def _link_code(self) -> tuple[str, str]:
+        """The passcode and 2fa code typed into the link fields, if present."""
+        try:
+            passcode = self.query_one("#edit-link-passcode", Input).value
+        except NoMatches:
+            passcode = ""
+        try:
+            code = self.query_one("#edit-link-code", Input).value.strip()
+        except NoMatches:
+            code = ""
+        return passcode, code
+
     async def _link_github(self, token: str) -> None:
         """Link the device-flow token to this row, then show [gh] at once."""
+        passcode, code = self._link_code()
         try:
-            user = await self.app.db.link_github(int(self.user["id"]), token)
+            user = await self.app.db.link_github(
+                int(self.user["id"]),
+                token,
+                passcode=passcode,
+                totp_code=code or None,
+            )
         except (EnaidError, sqlite3.Error) as exc:
             self._error(str(exc))
             return

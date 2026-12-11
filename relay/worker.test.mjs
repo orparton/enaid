@@ -261,7 +261,12 @@ const LINK_COLUMNS = [
  * Stub both GitHub and Turso for one link attempt. `holderId` is the id the
  * github account is already linked to, when it is taken.
  */
-function stubLink({ userId = 7, holderId = null, login = 4242 } = {}) {
+function stubLink({
+  userId = 7,
+  holderId = null,
+  login = 4242,
+  passcodeHash = "",
+} = {}) {
   const state = { githubId: null, githubLogin: "", writes: 0 };
   const previous = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -293,7 +298,7 @@ function stubLink({ userId = 7, holderId = null, login = 4242 } = {}) {
             [
               intCell(userId),
               textCell("hexwitch"),
-              textCell("sha256$salt$digest"),
+              textCell(passcodeHash),
               intCell(0),
               state.githubId ? intCell(state.githubId) : nullCell(),
               textCell(state.githubLogin),
@@ -313,10 +318,11 @@ function stubLink({ userId = 7, holderId = null, login = 4242 } = {}) {
 }
 
 test("link_github attaches github_id to an existing passcode account", async () => {
-  const stub = stubLink();
+  const stub = stubLink({ passcodeHash: await hashPasscode("secret1") });
   try {
     const response = await linkGithub(LINK_ENV, {
       token: sessionToken(7),
+      passcode: "secret1",
       access_token: "gho_test_token",
     });
     const data = await response.json();
@@ -337,10 +343,14 @@ test("link_github attaches github_id to an existing passcode account", async () 
 });
 
 test("link_github rejects a github id owned by another account", async () => {
-  const stub = stubLink({ holderId: 9 });
+  const stub = stubLink({
+    holderId: 9,
+    passcodeHash: await hashPasscode("secret1"),
+  });
   try {
     const response = await linkGithub(LINK_ENV, {
       token: sessionToken(7),
+      passcode: "secret1",
       access_token: "gho_test_token",
     });
     const data = await response.json();
@@ -1012,6 +1022,96 @@ test("get_state enriches every user with lowercase badges", async () => {
   }
 });
 
+test("link_github needs the current passcode, not just a session token", async () => {
+  const stub = stubLink({ passcodeHash: await hashPasscode("secret1") });
+  try {
+    // a stolen session token on its own cannot attach a github identity
+    let response = await linkGithub(LINK_ENV, {
+      token: sessionToken(7),
+      access_token: "gho_test_token",
+    });
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).code, "auth");
+    assert.equal(stub.state.writes, 0);
+
+    // nor can a wrong passcode
+    response = await linkGithub(LINK_ENV, {
+      token: sessionToken(7),
+      passcode: "wrong-one",
+      access_token: "gho_test_token",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(stub.state.writes, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("github_login still owes the 2fa code when the account has it on", async () => {
+  const state = { lastStep: 0 };
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === "https://api.github.com/user") {
+      return new Response(JSON.stringify({ id: 4242, login: "hexwitch" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const requests = JSON.parse(init.body).requests;
+    const results = requests.map((request) => {
+      if (request.type !== "execute") return okResult();
+      const sql = request.stmt.sql;
+      if (sql === "BEGIN" || sql === "COMMIT") return okResult();
+      if (sql.includes("FROM users WHERE github_id = ?")) {
+        return okResult(TOTP_COLUMNS, [totpCells({ enabled: 1, lastStep: state.lastStep })]);
+      }
+      if (sql.startsWith("UPDATE users SET totp_last_step")) {
+        state.lastStep = Number(request.stmt.args[0].value);
+        return okResult([], [], 1);
+      }
+      return okResult([], [], 1);
+    });
+    return new Response(JSON.stringify({ results }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const request = { headers: { get: () => null } };
+  const step = Math.floor(Date.now() / 1000 / 30);
+  const current = await totpCode(TOTP_SECRET, step);
+  try {
+    const gated = await githubLogin(
+      LINK_ENV,
+      { access_token: "gho_test_token" },
+      request,
+    );
+    const gatedBody = await gated.json();
+    assert.equal(gated.status, 200);
+    assert.equal(gatedBody.requires_2fa, true);
+    assert.equal(gatedBody.token, undefined);
+
+    const signed = await githubLogin(
+      LINK_ENV,
+      { access_token: "gho_test_token", totp_code: current },
+      request,
+    );
+    const body = await signed.json();
+    assert.equal(signed.status, 200);
+    assert.equal(typeof body.token, "string");
+    assert.ok(state.lastStep >= step);
+
+    const replay = await githubLogin(
+      LINK_ENV,
+      { access_token: "gho_test_token", totp_code: current },
+      request,
+    );
+    assert.equal(replay.status, 401);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
 // ------------------------------------------------------- banned usernames
 
 test("a banned handle cannot register with a passcode", async () => {
@@ -1068,7 +1168,7 @@ test("ban_user records the lowercase handle before deleting the account", async 
         rows: [userRowCells({ id: 1, username: "orparton", is_owner: 1 })],
       };
     }
-    if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+    if (sql.startsWith("SELECT id, username, is_owner, is_mod")) {
       return {
         cols: ["id", "username", "is_owner", "is_mod"],
         rows: [
@@ -1138,6 +1238,8 @@ test("delete_account erases only the token owner and never bans the handle", asy
         "post_replies",
         "direct_messages",
         "friendships",
+        "notifications",
+        "post_bookmarks",
         "posts",
         "users",
       ],
@@ -1320,7 +1422,7 @@ test("get_state publishes only wall-flagged bans", async () => {
 
 test("an appeal needs a locked handle", async () => {
   const stub = tursoStub((sql) => {
-    if (sql.startsWith("SELECT username FROM banned_usernames")) {
+    if (sql.startsWith("SELECT username, passcode_hash, github_id FROM banned_usernames")) {
       return { cols: ["username"], rows: [] };
     }
     return null;
@@ -1342,9 +1444,13 @@ test("an appeal needs a locked handle", async () => {
 test("a handle may appeal only once", async () => {
   let pending = false;
   const messages = [];
+  const hash = await hashPasscode("secret4");
   const stub = tursoStub((sql, args) => {
-    if (sql.startsWith("SELECT username FROM banned_usernames")) {
-      return { cols: ["username"], rows: [[textCell("badactor")]] };
+    if (sql.startsWith("SELECT username, passcode_hash, github_id FROM banned_usernames")) {
+      return {
+        cols: ["username", "passcode_hash", "github_id"],
+        rows: [[textCell("badactor"), textCell(hash), nullCell()]],
+      };
     }
     if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
       return pending
@@ -1361,12 +1467,14 @@ test("a handle may appeal only once", async () => {
   try {
     let response = await submitAppeal(LINK_ENV, {
       username: "@BadActor",
+      passcode: "secret4",
       message: "it was a mistake",
     });
     assert.equal(response.status, 200);
 
     response = await submitAppeal(LINK_ENV, {
       username: "badactor",
+      passcode: "secret4",
       message: "please",
     });
     const data = await response.json();
@@ -1378,10 +1486,65 @@ test("a handle may appeal only once", async () => {
   }
 });
 
+test("an appeal must come from the handle's owner", async () => {
+  const hash = await hashPasscode("secret4");
+  const stub = tursoStub((sql) => {
+    if (sql.startsWith("SELECT username, passcode_hash, github_id FROM banned_usernames")) {
+      return {
+        cols: ["username", "passcode_hash", "github_id"],
+        rows: [[textCell("badactor"), textCell(hash), nullCell()]],
+      };
+    }
+    if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
+      return { cols: ["1"], rows: [] };
+    }
+    if (sql.startsWith("INSERT OR IGNORE INTO ban_appeals")) {
+      return { write: true };
+    }
+    return null;
+  });
+  try {
+    // a stranger with no credential cannot speak for the banned handle
+    let response = await submitAppeal(LINK_ENV, {
+      username: "badactor",
+      message: "let me back in",
+    });
+    assert.equal(response.status, 403);
+    let data = await response.json();
+    assert.equal(data.code, "auth");
+    assert.match(data.error, /prove this handle is yours/);
+    assert.equal(stub.writes.length, 0);
+
+    // nor can somebody who guesses wrong
+    response = await submitAppeal(LINK_ENV, {
+      username: "badactor",
+      passcode: "not-it",
+      message: "let me back in",
+    });
+    assert.equal(response.status, 403);
+    assert.equal(stub.writes.length, 0);
+
+    // the real owner gets through
+    response = await submitAppeal(LINK_ENV, {
+      username: "badactor",
+      passcode: "secret4",
+      message: "let me back in",
+    });
+    assert.equal(response.status, 200);
+    assert.equal(stub.writes.length, 1);
+  } finally {
+    stub.restore();
+  }
+});
+
 test("an appeal is sanitized, capped and filtered", async () => {
+  const hash = await hashPasscode("secret4");
   const stub = tursoStub((sql, args) => {
-    if (sql.startsWith("SELECT username FROM banned_usernames")) {
-      return { cols: ["username"], rows: [[textCell("badactor")]] };
+    if (sql.startsWith("SELECT username, passcode_hash, github_id FROM banned_usernames")) {
+      return {
+        cols: ["username", "passcode_hash", "github_id"],
+        rows: [[textCell("badactor"), textCell(hash), nullCell()]],
+      };
     }
     if (sql.startsWith("SELECT 1 FROM ban_appeals")) {
       return { cols: ["1"], rows: [] };
@@ -1394,6 +1557,7 @@ test("an appeal is sanitized, capped and filtered", async () => {
   try {
     let response = await submitAppeal(LINK_ENV, {
       username: "badactor",
+      passcode: "secret4",
       message: "\u001b[31mmisclicked\u001b[0m\n\tand sorry" + "x".repeat(400),
     });
     assert.equal(response.status, 200);
@@ -1406,13 +1570,14 @@ test("an appeal is sanitized, capped and filtered", async () => {
 
     response = await submitAppeal(
       { ...LINK_ENV, ENAID_BLOCKED_TERMS: "badword" },
-      { username: "badactor", message: "you b4dw0rd" },
+      { username: "badactor", passcode: "secret4", message: "you b4dw0rd" },
     );
     assert.equal(response.status, 400);
     assert.equal((await response.json()).code, "blocked");
 
     response = await submitAppeal(LINK_ENV, {
       username: "badactor",
+      passcode: "secret4",
       message: "   ",
     });
     assert.equal(response.status, 400);
@@ -2780,7 +2945,7 @@ function stubBanTarget(target) {
       "7": { id: 7, username: "hexwitch", is_mod: 1 },
     },
     (sql) => {
-      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod")) {
         return {
           cols: ["id", "username", "is_owner", "is_mod"],
           rows: [[
@@ -3820,7 +3985,7 @@ test("a moderator suspends a handle for a set number of minutes", async () => {
   const stub = stubModRows(
     { "1": { id: 1, username: "orparton", is_owner: 1 } },
     (sql) => {
-      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod")) {
         return {
           cols: ["id", "username", "is_owner", "is_mod"],
           rows: [[intCell(3), textCell("crt_kid"), intCell(0), intCell(0)]],
@@ -3873,7 +4038,7 @@ test("suspension durations are positive and capped at a year", async () => {
   const stub = stubModRows(
     { "1": { id: 1, username: "orparton", is_owner: 1 } },
     (sql) => {
-      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod")) {
         return {
           cols: ["id", "username", "is_owner", "is_mod"],
           rows: [[intCell(3), textCell("crt_kid"), intCell(0), intCell(0)]],
@@ -3906,7 +4071,7 @@ test("a [mod] cannot suspend the [owner], a peer, or themselves", async () => {
       "7": { id: 7, username: "hexwitch", is_mod: 1 },
     },
     (sql) => {
-      if (sql.startsWith("SELECT id, username, is_owner, is_mod FROM users")) {
+      if (sql.startsWith("SELECT id, username, is_owner, is_mod")) {
         return {
           cols: ["id", "username", "is_owner", "is_mod"],
           rows: [

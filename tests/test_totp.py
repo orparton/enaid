@@ -175,6 +175,19 @@ class TotpAccountTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(item, stored)
         self.assertEqual(len(db.parse_backup_hashes(stored)), 5)
 
+    def _version(self) -> int:
+        """The session generation the row is on; older tokens stop matching."""
+        return int(
+            self.backend.conn.execute(
+                "SELECT token_version FROM users WHERE id = ?", (self.user_id,)
+            ).fetchone()[0]
+        )
+
+    async def test_enabling_2fa_revokes_the_sessions_that_came_before(self):
+        before = self._version()
+        await self._enable()
+        self.assertEqual(self._version(), before + 1)
+
     async def test_a_wrong_code_does_not_activate(self):
         await self.backend.begin_totp_setup(self.user_id)
         with patch("db.time.time", return_value=FIXED_NOW):

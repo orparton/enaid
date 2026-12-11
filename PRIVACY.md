@@ -58,7 +58,7 @@ sale.
 ## Third-party infrastructure
 
 - **Cloudflare Workers** hosts the public relay
-  (`enaid-relay.orparton.workers.dev`). It receives your requests and normal
+  (`enaid.orparton.com`). It receives your requests and normal
   network metadata such as your IP address, which is used for short-lived,
   in-memory rate limiting (sign-in attempts and `get_state` refreshes). The
   relay holds the database credential so the client never does.

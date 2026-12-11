@@ -30,8 +30,10 @@
  *   login_or_register {username, passcode, totp_code?}
  *                                                   -> {token, user}, or
  *                                                      {requires_2fa: true}
- *   github_login      {access_token}                -> {token, user}
- *   link_github       {token, access_token}         -> {user}, adds [gh]
+ *   github_login      {access_token, totp_code?}    -> {token, user}, or
+ *                                                      {requires_2fa: true}
+ *   link_github       {token, passcode, access_token, totp_code?}
+ *                                                   -> {user}, adds [gh]
  *   get_state         [token]                       -> {users, posts, friendships}
  *                                                    plus alerts + unread counts
  *                                                    and this caller's heartbeat
@@ -46,7 +48,9 @@
  *   ban_user          {token, user_id, reason?, on_wall_of_shame?}
  *                                                   [mod] or [owner], never the owner
  *   unban_username    {token, username}             [mod] or [owner]
- *   submit_appeal     {username, message}           no token; one per locked handle
+ *   submit_appeal     {username, message, passcode?|access_token?}
+ *                                                   no token; one per locked handle,
+ *                                                   only from its real owner
  *   resolve_appeal    {token, username, approve?}   [mod] or [owner]
  *   suspend_user      {token, username, duration_minutes, reason?}
  *   unsuspend_user    {token, username}             [mod] or [owner]
@@ -58,9 +62,11 @@
  *   confirm_totp_setup {token, code}                -> {backup_codes}, 2fa on
  *   disable_totp      {token, code}                 2fa off, one current code
  *
- * Optional 2FA: with totp_enabled set, login_or_register verifies the passcode
- * and then answers {requires_2fa: true}; the same call with {totp_code} (or a
- * backup code) completes it. Codes are RFC 6238 HMAC-SHA1, 30s, 6 digits.
+ * Optional 2FA: with totp_enabled set, login_or_register, github_login and
+ * link_github verify the first factor and then answer {requires_2fa: true};
+ * the same call with {totp_code} (or a backup code) completes it. Codes are
+ * RFC 6238 HMAC-SHA1, 30s, 6 digits. Enabling 2fa bumps token_version, so a
+ * session token minted before the second factor existed stops working.
  *
  * Every write is scoped to the caller's own row: the token is the identity, so
  * a request can never edit someone else's profile, or post as someone else.
@@ -343,6 +349,10 @@ const GITHUB_USER_URL = "https://api.github.com/user";
 const GITHUB_TOKEN_MAX = 255;
 const GITHUB_LOCK_ERROR =
   "Account is locked to GitHub login. Use [ login with github ].";
+// linking a second identity changes how the account can be opened, so it
+// costs the current passcode (and the 2fa code when one is set)
+const GITHUB_LINK_AUTH_ERROR =
+  "enter your current passcode to link a github account";
 
 // Moderation. A banned handle is locked forever. Every submission is checked
 // against two curated lists fetched at runtime from BurntRouter/filtered-word
@@ -364,6 +374,11 @@ const APPEAL_REQUIRED_ERROR = "an appeal message is required";
 const APPEAL_NOT_BANNED_ERROR = "that handle is not banned";
 const APPEAL_PENDING_ERROR = "An appeal for this handle is already pending.";
 const APPEAL_MISSING_ERROR = "no pending appeal for that handle";
+// an appeal must come from the handle's real owner: its stored passcode, or
+// the github account it was linked to. A stranger can neither file one for
+// somebody else nor occupy their one appeal slot.
+const APPEAL_OWNER_ERROR =
+  "prove this handle is yours: its passcode, or its linked github account";
 // A suspension is a timed mute, not a ban: it expires on its own, it never
 // locks a handle, and it never appears on the Wall of Shame.
 const SUSPEND_MAX_MINUTES = 365 * 24 * 60;
@@ -479,7 +494,11 @@ const SCHEMA = [
      banned_at TEXT DEFAULT CURRENT_TIMESTAMP,
      banned_by TEXT NOT NULL DEFAULT 'owner',
      reason TEXT DEFAULT '',
-     on_wall_of_shame INTEGER DEFAULT 0
+     on_wall_of_shame INTEGER DEFAULT 0,
+     -- the credential the banned operator proves ownership with: the passcode
+     -- hash it had, or the github id it was linked to (either may be empty)
+     passcode_hash TEXT DEFAULT '',
+     github_id INTEGER
    )`,
   // one unban appeal per locked handle, written without a session token
   `CREATE TABLE IF NOT EXISTS ban_appeals (
@@ -552,6 +571,8 @@ const MIGRATIONS = [
   `ALTER TABLE banned_usernames ADD COLUMN banned_by TEXT NOT NULL DEFAULT 'owner'`,
   `ALTER TABLE banned_usernames ADD COLUMN reason TEXT DEFAULT ''`,
   `ALTER TABLE banned_usernames ADD COLUMN on_wall_of_shame INTEGER DEFAULT 0`,
+  `ALTER TABLE banned_usernames ADD COLUMN passcode_hash TEXT DEFAULT ''`,
+  `ALTER TABLE banned_usernames ADD COLUMN github_id INTEGER`,
   `ALTER TABLE state_meta ADD COLUMN pending INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE state_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`,
@@ -1830,7 +1851,11 @@ function totpBackupCodes(count = TOTP_BACKUP_CODES) {
   for (let index = 0; index < count; index += 1) {
     const bytes = crypto.getRandomValues(new Uint8Array(TOTP_BACKUP_CODE_LENGTH));
     let code = "";
-    for (const byte of bytes) code += TOTP_BACKUP_ALPHABET[byte % 32];
+    // the alphabet has 31 characters (no 0/1/i/l/o), so the modulus is its
+    // length, never 32: `% 32` would index past the end for one byte value
+    for (const byte of bytes) {
+      code += TOTP_BACKUP_ALPHABET[byte % TOTP_BACKUP_ALPHABET.length];
+    }
     codes.push(code);
   }
   return codes;
@@ -1866,15 +1891,68 @@ async function consumeBackupCode(stored, code) {
   return matched ? kept.join(",") : null;
 }
 
+/**
+ * Spend one 2fa code for this row, atomically.
+ *
+ * The step advance is a compare-and-swap on `totp_last_step`, and a backup
+ * code is removed only while the stored list is still the one that was read:
+ * two requests presenting the same code cannot both succeed, however they
+ * race. A write that changes nothing means somebody else already spent it, so
+ * the caller is refused instead of being handed a second session.
+ */
+async function spendTotpCode(env, row, code, limitKey) {
+  const limited = rateLimit(limitKey, TWO_FACTOR_LIMIT);
+  if (!limited.ok) return { error: tooMany(limited, "2fa codes") };
+
+  const offered = normalizeTotpCode(code);
+  const step = await verifyTotp(
+    String(row?.totp_secret || ""),
+    offered,
+    badgeCount(row?.totp_last_step),
+  );
+  if (step !== null) {
+    const [updated] = await runBatch(env, [
+      {
+        sql: "UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?",
+        args: [step, badgeCount(row.id), step],
+      },
+    ]);
+    if (Number(updated.affected || 0) === 0) {
+      return { error: fail(TOTP_INVALID_ERROR, 401, "auth") };
+    }
+    row.totp_last_step = step;
+    return { step };
+  }
+
+  const stored = String(row?.totp_backup_hashes || "");
+  const remaining = await consumeBackupCode(stored, offered);
+  if (remaining === null) return { error: fail(TOTP_INVALID_ERROR, 401, "auth") };
+  const [updated] = await runBatch(env, [
+    {
+      sql: "UPDATE users SET totp_backup_hashes = ? WHERE id = ? AND totp_backup_hashes = ?",
+      args: [remaining, badgeCount(row.id), stored],
+    },
+  ]);
+  if (Number(updated.affected || 0) === 0) {
+    return { error: fail(TOTP_INVALID_ERROR, 401, "auth") };
+  }
+  row.totp_backup_hashes = remaining;
+  return { backup: remaining };
+}
+
 async function beginTotpSetup(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
   if (badgeCount(me.row.totp_enabled) === 1) {
     return fail("2fa is already enabled -- disable it first", 409, "conflict");
   }
+  // setup writes stay private: no feed cache version moves for them, and a
+  // request loop cannot be turned into a shared-cache churn
+  const limited = rateLimit(`totpsetup:${me.id}`, TWO_FACTOR_LIMIT);
+  if (!limited.ok) return tooMany(limited, "2fa setup attempts");
 
   const secret = newTotpSecret();
-  await runWrite(env, [
+  await runBatch(env, [
     {
       sql: `UPDATE users
               SET totp_secret = ?, totp_enabled = 0,
@@ -1883,6 +1961,10 @@ async function beginTotpSetup(env, body) {
       args: [secret, me.id],
     },
   ]);
+  me.row.totp_secret = secret;
+  me.row.totp_enabled = 0;
+  me.row.totp_backup_hashes = "";
+  me.row.totp_last_step = 0;
   return json({
     ok: true,
     secret,
@@ -1913,16 +1995,30 @@ async function confirmTotpSetup(env, body) {
   const hashes = [];
   for (const item of codes) hashes.push(await hashBackupCode(item));
   // the confirming code is not recorded as spent: a fresh 2fa account may
-  // sign in with the same code inside the same 30-second window
+  // sign in with the same code inside the same 30-second window. Turning the
+  // second factor on is a credential change, though, so every token minted
+  // before it -- including one a thief is holding -- is revoked, and this
+  // caller gets a fresh one in the same answer.
+  const version = badgeCount(me.row.token_version) + 1;
   await runWrite(env, [
     {
       sql: `UPDATE users
-              SET totp_enabled = 1, totp_last_step = 0, totp_backup_hashes = ?
+              SET totp_enabled = 1, totp_last_step = 0, totp_backup_hashes = ?,
+                  token_version = ?
             WHERE id = ?`,
-      args: [hashes.join(","), me.id],
+      args: [hashes.join(","), version, me.id],
     },
   ]);
-  return json({ ok: true, totp_enabled: 1, backup_codes: codes });
+  me.row.totp_enabled = 1;
+  me.row.totp_last_step = 0;
+  me.row.totp_backup_hashes = hashes.join(",");
+  me.row.token_version = version;
+  return json({
+    ok: true,
+    totp_enabled: 1,
+    backup_codes: codes,
+    token: await issueToken(env, me.id, version),
+  });
 }
 
 async function disableTotp(env, body) {
@@ -1932,19 +2028,8 @@ async function disableTotp(env, body) {
     return fail("2fa is not enabled", 409, "conflict");
   }
 
-  const limited = rateLimit(`2fa:${me.id}`, TWO_FACTOR_LIMIT);
-  if (!limited.ok) return tooMany(limited, "2fa codes");
-
-  const step = await verifyTotp(
-    String(me.row.totp_secret || ""),
-    body.code,
-    badgeCount(me.row.totp_last_step),
-  );
-  if (step === null) {
-    // a lost phone still turns it off with one of the five printed codes
-    const remaining = await consumeBackupCode(me.row.totp_backup_hashes, body.code);
-    if (remaining === null) return fail(TOTP_INVALID_ERROR, 401, "auth");
-  }
+  const spent = await spendTotpCode(env, me.row, body.code, `2fa:${me.id}`);
+  if (spent.error) return spent.error;
 
   await runWrite(env, [
     {
@@ -2034,10 +2119,17 @@ async function loginOrRegister(env, body, request) {
     }
     if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
+    // a first passcode is a credential change: any token minted while the
+    // handle was still claimable by anyone stops matching
+    const claimedVersion = badgeCount(row.token_version) + 1;
     await runWrite(env, [
-      { sql: "UPDATE users SET passcode_hash = ? WHERE id = ?", args: [hash, row.id] },
+      {
+        sql: "UPDATE users SET passcode_hash = ?, token_version = ? WHERE id = ?",
+        args: [hash, claimedVersion, row.id],
+      },
     ]);
     row.passcode_hash = hash;
+    row.token_version = claimedVersion;
   } else if (!(await verifyPasscode(passcode, row.passcode_hash))) {
     return fail("passcode rejected for that handle", 403, "auth");
   } else if (passcodeNeedsRehash(row.passcode_hash)) {
@@ -2057,27 +2149,9 @@ async function loginOrRegister(env, body, request) {
     const offered = normalizeTotpCode(body.totp_code);
     if (!offered) return json({ ok: true, requires_2fa: true });
 
-    const limited = rateLimit(`2fa:${ip}:${row.id}`, TWO_FACTOR_LIMIT);
-    if (!limited.ok) return tooMany(limited, "2fa codes");
-
-    const step = await verifyTotp(
-      String(row.totp_secret || ""),
-      offered,
-      badgeCount(row.totp_last_step),
-    );
-    if (step !== null) {
-      writes.push({
-        sql: "UPDATE users SET totp_last_step = ? WHERE id = ?",
-        args: [step, row.id],
-      });
-    } else {
-      const remaining = await consumeBackupCode(row.totp_backup_hashes, offered);
-      if (remaining === null) return fail(TOTP_INVALID_ERROR, 401, "auth");
-      writes.push({
-        sql: "UPDATE users SET totp_backup_hashes = ? WHERE id = ?",
-        args: [remaining, row.id],
-      });
-    }
+    // one atomic spend: two racing requests cannot both get in on one code
+    const spent = await spendTotpCode(env, row, offered, `2fa:${ip}:${row.id}`);
+    if (spent.error) return spent.error;
   }
   if (upgradedHash) {
     writes.push({
@@ -2263,6 +2337,15 @@ async function githubLogin(env, body, request) {
     }
   }
 
+  // github proves one factor only: an account with 2fa on still owes its code
+  // before a session is issued, exactly as a passcode login does
+  if (badgeCount(row.totp_enabled) === 1) {
+    const offered = normalizeTotpCode(body.totp_code);
+    if (!offered) return json({ ok: true, requires_2fa: true });
+    const spent = await spendTotpCode(env, row, offered, `2fa:gh:${row.id}`);
+    if (spent.error) return spent.error;
+  }
+
   // [owner] is granted only to a row that already has it or whose verified
   // github id is the configured one -- never from a handle match
   const ownerMatches =
@@ -2312,6 +2395,22 @@ async function linkGithub(env, body) {
 
   const limited = rateLimit(`linkgithub:${me.id}`, GITHUB_LOGIN_LIMIT);
   if (!limited.ok) return tooMany(limited, "github link attempts");
+
+  // a stolen session token must not be enough to attach a second identity to
+  // somebody else's account: the caller proves the passcode it already has,
+  // and the 2fa code on top of that when the second factor is on
+  const passcode = typeof body.passcode === "string" ? body.passcode : "";
+  if (!passcode) return fail(GITHUB_LINK_AUTH_ERROR, 403, "auth");
+  const known = String(me.row.passcode_hash || "");
+  if (!known || !(await verifyPasscode(passcode, known))) {
+    return fail(GITHUB_LINK_AUTH_ERROR, 403, "auth");
+  }
+  if (badgeCount(me.row.totp_enabled) === 1) {
+    const offered = normalizeTotpCode(body.totp_code);
+    if (!offered) return json({ ok: true, requires_2fa: true });
+    const spent = await spendTotpCode(env, me.row, offered, `2fa:${me.id}`);
+    if (spent.error) return spent.error;
+  }
 
   const raw = typeof body.access_token === "string" ? body.access_token.trim() : "";
   if (!raw || raw.length > GITHUB_TOKEN_MAX) return fail("access_token is required");
@@ -2945,6 +3044,9 @@ async function yankPost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
 
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
+
   const limited = rateLimit(`yank:${me.id}`, YANK_LIMIT);
   if (!limited.ok) return tooMany(limited, "yanks");
 
@@ -2996,6 +3098,9 @@ async function yankPost(env, body) {
 async function toggleBookmark(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const limited = rateLimit(`bookmark:${me.id}`, BOOKMARK_LIMIT);
   if (!limited.ok) return tooMany(limited, "bookmarks");
@@ -3131,7 +3236,10 @@ async function banUser(env, body) {
 
   const [found] = await runBatch(env, [
     {
-      sql: "SELECT id, username, is_owner, is_mod FROM users WHERE id = ?",
+      // the passcode hash and github id come along: the banned handle keeps
+      // one way to prove it is the real owner when it appeals
+      sql: `SELECT id, username, is_owner, is_mod, passcode_hash, github_id
+              FROM users WHERE id = ?`,
       args: [targetId],
     },
   ]);
@@ -3159,14 +3267,16 @@ async function banUser(env, body) {
       // the handle outlives the row: record it, who issued the ban, why, and
       // whether it is public, before the account is removed
       sql: `INSERT INTO banned_usernames
-              (username, banned_by, reason, on_wall_of_shame)
-            VALUES (?, ?, ?, ?)
+              (username, banned_by, reason, on_wall_of_shame, passcode_hash, github_id)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(username) DO NOTHING`,
       args: [
         String(target.username || "").toLowerCase(),
         isOwnerRow(me.row) ? "owner" : "mod",
         reason,
         onWall,
+        String(target.passcode_hash || ""),
+        badgeCount(target.github_id) || null,
       ],
     },
     {
@@ -3194,6 +3304,18 @@ async function banUser(env, body) {
     { sql: "DELETE FROM posts WHERE user_id = ?", args: [targetId] },
     {
       sql: "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+      args: [targetId, targetId],
+    },
+    {
+      sql: `DELETE FROM notifications
+            WHERE user_id = ? OR actor_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
+      args: [targetId, targetId, targetId],
+    },
+    {
+      sql: `DELETE FROM post_bookmarks
+            WHERE user_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
       args: [targetId, targetId],
     },
     { sql: "DELETE FROM users WHERE id = ?", args: [targetId] },
@@ -3240,12 +3362,42 @@ async function unbanUsername(env, body) {
 }
 
 /**
+ * Whether the caller owns the banned handle it is appealing for.
+ *
+ * A ban keeps the passcode hash and the github id it was issued against, and
+ * one of them must match: a correct passcode, or a live github token whose
+ * verified account is the linked one. A legacy row with neither on file can
+ * only be settled by a moderator directly.
+ */
+async function appealOwnerProof(entry, body) {
+  const stored = String(entry?.passcode_hash || "");
+  const passcode = typeof body.passcode === "string" ? body.passcode : "";
+  if (stored && passcode && (await verifyPasscode(passcode, stored))) {
+    return true;
+  }
+
+  const linked = badgeCount(entry?.github_id);
+  const raw = typeof body.access_token === "string" ? body.access_token.trim() : "";
+  if (linked > 0 && raw && raw.length <= GITHUB_TOKEN_MAX) {
+    try {
+      const profile = await githubProfile(raw);
+      return badgeCount(profile.id) === linked;
+    } catch (error) {
+      // a rejected or unreachable github token is simply not proof
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
  * Unauthenticated: a banned operator appeals their ban once.
  *
- * The handle must be locked and must not already have a pending appeal, so a
- * banned row cannot be used as a public message board. The message is
- * sanitized, length-capped and screened like every other submission; the
- * appeal never unbans anyone by itself.
+ * The handle must be locked, the caller must prove it owns that handle, and
+ * the handle must not already have a pending appeal: a banned row can neither
+ * be used as a public message board nor be spoken for by a stranger. The
+ * message is sanitized, length-capped and screened like every other
+ * submission; the appeal never unbans anyone by itself.
  */
 async function submitAppeal(env, body) {
   const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
@@ -3253,12 +3405,20 @@ async function submitAppeal(env, body) {
 
   const [banned, pending] = await runBatch(env, [
     {
-      sql: "SELECT username FROM banned_usernames WHERE username = ?",
+      sql: `SELECT username, passcode_hash, github_id FROM banned_usernames
+             WHERE username = ?`,
       args: [handle],
     },
     { sql: "SELECT 1 FROM ban_appeals WHERE username = ?", args: [handle] },
   ]);
-  if (!banned.rows.length) return fail(APPEAL_NOT_BANNED_ERROR, 404);
+  const entry = banned.rows[0];
+  if (!entry) return fail(APPEAL_NOT_BANNED_ERROR, 404);
+  // only the banned handle's own owner may file its one appeal: the passcode
+  // it was banned with, or the github account it was linked to. Without this
+  // a stranger could speak for somebody else, or burn their only slot.
+  if (!(await appealOwnerProof(entry, body))) {
+    return fail(APPEAL_OWNER_ERROR, 403, "auth");
+  }
   if (pending.rows.length) return fail(APPEAL_PENDING_ERROR, 409);
 
   const message = text(body.message)
@@ -3754,6 +3914,20 @@ async function deleteAccount(env, body) {
     },
     {
       sql: "DELETE FROM friendships WHERE user_id = ? OR friend_id = ?",
+      args: [me.id, me.id],
+    },
+    {
+      // alerts this operator received, raised, or earned on a post that is
+      // about to disappear: none may outlive the ids they point at
+      sql: `DELETE FROM notifications
+            WHERE user_id = ? OR actor_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
+      args: [me.id, me.id, me.id],
+    },
+    {
+      sql: `DELETE FROM post_bookmarks
+            WHERE user_id = ?
+               OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
       args: [me.id, me.id],
     },
     { sql: "DELETE FROM posts WHERE user_id = ?", args: [me.id] },
