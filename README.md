@@ -64,26 +64,29 @@ python main.py
 
 Some school and office filters block `orparton.com` and `*.workers.dev`. If
 the default relay cannot be reached at all (connection refused, DNS, proxy or
-TLS failure), the client keeps working through a built-in mirror:
+TLS failure), the client walks a built-in list of mirrors:
 
 ```sh
-https://enaid-vercel.vercel.app
+https://enaid-vercel.vercel.app            # 1st
+https://enaid-bbs.netlify.app/api/relay    # 2nd
 ```
 
-No configuration is needed for it. Set `ENAID_RELAY_FALLBACK_URL` to point at
-a different proxy instead; a relay you name with `ENAID_API_URL` uses no
-mirror unless that variable is set.
+No configuration is needed. Each host gets a 3-second connect timeout, and the
+first one that answers becomes the active relay for the rest of the session.
+Set `ENAID_RELAY_FALLBACK_URL` to replace the list with your own, comma
+separated; a relay you name with `ENAID_API_URL` uses no mirror unless that
+variable is set.
 
 ```sh
-ENAID_RELAY_FALLBACK_URL=https://enaid-mirror.vercel.app python main.py
+ENAID_RELAY_FALLBACK_URL=https://first.example,https://second.example/api/relay python main.py
 ```
 
-The mirror is used **only** after a failed connect, and the session stays on
-it while it answers; an error the relay itself returns never switches hosts.
-The login line reads `relay <host> (mirror)` so it is always visible which
-one is live. `mirror/vercel/` holds a zero-dependency proxy to deploy with
-`npx vercel --prod`; it forwards the JSON body and `X-Forwarded-For`
-unchanged and keeps no credentials of its own.
+Mirrors are used **only** after a failed connect, and the session stays on the
+one that answers; an error the relay itself returns never switches hosts. The
+login line reads `relay <host> (mirror)` so it is always visible which one is
+live. `mirror/vercel/` and `mirror/netlify/` each hold a zero-dependency proxy
+with a static project page at `/`; both forward the JSON body and
+`X-Forwarded-For` unchanged and keep no credentials of their own.
 
 ## Signing in
 

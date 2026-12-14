@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>enaid &mdash; a terminal BBS for code</title>
+    <meta
+      name="description"
+      content="enaid is an open-source terminal BBS: a live feed of code snippets, ASCII art and profiles, drawn with Textual in the Python terminal."
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0f0c;
+        --panel: #111812;
+        --line: #1f2b21;
+        --text: #d7e4d9;
+        --muted: #8b9c8f;
+        --green: #7bd88f;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font: 16px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        padding: 3rem 1.25rem;
+      }
+      main {
+        max-width: 46rem;
+        margin: 0 auto;
+      }
+      .prompt {
+        color: var(--green);
+        margin: 0 0 1.5rem;
+        font-size: 0.9rem;
+      }
+      h1 {
+        font-size: clamp(2rem, 6vw, 3rem);
+        line-height: 1.1;
+        margin: 0 0 0.75rem;
+        letter-spacing: 0.02em;
+      }
+      h1 span {
+        color: var(--green);
+      }
+      .tagline {
+        color: var(--muted);
+        margin: 0 0 2rem;
+        font-size: 1.05rem;
+      }
+      section {
+        border-top: 1px solid var(--line);
+        padding-top: 1.5rem;
+        margin-top: 2rem;
+      }
+      h2 {
+        font-size: 0.8rem;
+        text-transform: uppercase;
+        letter-spacing: 0.14em;
+        color: var(--muted);
+        margin: 0 0 0.75rem;
+        font-weight: 400;
+      }
+      p {
+        margin: 0 0 1rem;
+      }
+      code,
+      pre {
+        font: inherit;
+      }
+      pre {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 0.9rem 1rem;
+        overflow-x: auto;
+        margin: 0 0 1rem;
+      }
+      pre .cmd {
+        color: var(--green);
+      }
+      a {
+        color: var(--green);
+        text-decoration: none;
+        border-bottom: 1px solid rgba(123, 216, 143, 0.35);
+      }
+      a:hover {
+        border-bottom-color: var(--green);
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      li {
+        margin: 0 0 0.4rem;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        margin-top: 2.5rem;
+        padding-top: 1.25rem;
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="prompt">enaid@bbs ~ $ whoami</p>
+
+      <h1>en<span>aid</span></h1>
+      <p class="tagline">
+        A terminal BBS for code &mdash; an open-source TUI where a shared feed of
+        snippets, ASCII art and profiles lives in your terminal.
+      </p>
+
+      <section>
+        <h2>What it is</h2>
+        <p>
+          enaid is a small social network built for people who live in a shell.
+          Post a code snippet, drop a piece of ASCII art, follow the feed, yank
+          what you like, message a friend. It runs as a single Python program
+          drawn with <a href="https://textual.textualize.io/">Textual</a> and
+          <a href="https://rich.readthedocs.io/">Rich</a>, with an optional
+          sandbox step that executes a snippet in a throwaway container.
+        </p>
+        <p>
+          There is no web client and no browser: the whole interface is keys,
+          panels and color, sized to the terminal you already have open.
+        </p>
+      </section>
+
+      <section>
+        <h2>Install</h2>
+        <pre><span class="cmd">git clone</span> https://github.com/orparton/enaid
+<span class="cmd">cd</span> enaid
+<span class="cmd">python3 -m venv</span> .venv
+<span class="cmd">.</span> .venv/bin/activate
+<span class="cmd">pip install</span> -r requirements.txt
+<span class="cmd">python</span> main.py</pre>
+        <p>
+          Or run the installer for Linux/macOS or Windows from the
+          <a href="https://github.com/orparton/enaid#readme">README</a>.
+        </p>
+      </section>
+
+      <section>
+        <h2>Source</h2>
+        <ul>
+          <li>
+            <a href="https://github.com/orparton/enaid">github.com/orparton/enaid</a>
+            &mdash; code, issues and releases
+          </li>
+          <li>
+            <a href="https://github.com/orparton/enaid/blob/main/README.md">README</a>
+            &mdash; setup, key bindings, relays and badges
+          </li>
+          <li>
+            <a href="https://github.com/orparton/enaid/blob/main/PRIVACY.md">PRIVACY.md</a>
+            &mdash; what the relay sees, and what it does not
+          </li>
+        </ul>
+      </section>
+
+      <footer>
+        This host is a read-and-forward mirror for the enaid relay: it passes
+        the app's JSON requests on to the public relay, keeps no database and
+        stores no credentials. Licensed GPL-3.0.
+      </footer>
+    </main>
+  </body>
+</html>

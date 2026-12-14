@@ -58,13 +58,18 @@ def ssl_verify() -> Any:
         return True
 
 
-def _httpx_client(timeout: float) -> Any:
+def _httpx_client(timeout: float, connect: float | None = None) -> Any:
     """One outbound client: the OS trust store, and HTTP/1.1 only.
 
     HTTP/2 stays off on purpose: some managed proxies drop the h2 upgrade, and
     the relay gains nothing from multiplexing one request at a time.
+
+    ``connect`` caps only the TCP/TLS handshake, so a blocked host is given up
+    on quickly while a relay that did answer still gets the full ``timeout`` to
+    finish the request.
     """
-    return httpx.AsyncClient(timeout=timeout, verify=ssl_verify(), http2=False)
+    limits = httpx.Timeout(timeout, connect=timeout if connect is None else connect)
+    return httpx.AsyncClient(timeout=limits, verify=ssl_verify(), http2=False)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DB_PATH = PACKAGE_DIR / "enaid.db"
@@ -165,12 +170,20 @@ NEW_OPERATOR_BIO = ""
 # The public relay a fresh clone talks to when nothing is configured: the
 # Cloudflare Worker in relay/, served on the orparton.com custom domain.
 DEFAULT_API_URL = "https://enaid.orparton.com"
-# Mirror for networks that block orparton.com or *.workers.dev (many school
-# filters do): the Vercel proxy in mirror/vercel/. A client on the default
-# relay stays on the primary until a connection or TLS error, then sends the
-# rest of the session to the mirror. ENAID_RELAY_FALLBACK_URL overrides it.
-DEFAULT_FALLBACK_URL = "https://enaid-vercel.vercel.app"
+# Mirrors for networks that block orparton.com or *.workers.dev (many school
+# filters do), tried in this order: the Vercel proxy in mirror/vercel/, then
+# the Netlify proxy in mirror/netlify/. A client on the default relay stays on
+# the primary until a connection or TLS error, then sends the rest of the
+# session to the first mirror that answers. ENAID_RELAY_FALLBACK_URL replaces
+# this list (comma-separated) when set.
+DEFAULT_FALLBACK_URLS = (
+    "https://enaid-vercel.vercel.app",
+    "https://enaid-bbs.netlify.app/api/relay",
+)
 RELAY_FALLBACK_ENV = "ENAID_RELAY_FALLBACK_URL"
+# A blocked host fails at the connect, so the handshake is capped short and the
+# rest of the timeout is left for a relay that actually answered.
+RELAY_CONNECT_TIMEOUT = 3.0
 # The reserved official handle. Matching it never grants [owner]: the amber
 # badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
 # relay's ENAID_OWNER_BOOTSTRAP. A fresh registration of it is refused.
@@ -5324,21 +5337,28 @@ class RelayBackend(StateBackend):
         self,
         api_url: str,
         timeout: float = 12.0,
-        fallback_url: str | None = None,
+        fallback_url: str | Sequence[str] | None = None,
     ) -> None:
         super().__init__()
         if httpx is None:  # pragma: no cover
             raise EnaidError("httpx is required for relay mode: pip install httpx")
         self.api_url = api_url.rstrip("/")
-        # A second relay reached only after the first cannot be connected to:
-        # `ENAID_RELAY_FALLBACK_URL`, or anything passed in directly. The same
-        # URL twice is dropped so a failed POST is never retried against itself.
-        self.fallback_url = (fallback_url or "").strip().rstrip("/") or None
-        if self.fallback_url == self.api_url:
-            self.fallback_url = None
+        # Mirrors reached only after the one before cannot be connected to:
+        # the built-in Vercel and Netlify proxies, or a list supplied through
+        # `ENAID_RELAY_FALLBACK_URL`. Duplicates and the primary itself are
+        # dropped so a failed POST is never retried against the same host.
+        if isinstance(fallback_url, str):
+            candidates: Sequence[str] = (fallback_url,)
+        else:
+            candidates = fallback_url or ()
+        self.fallback_urls: list[str] = []
+        for candidate in candidates:
+            url = (candidate or "").strip().rstrip("/")
+            if url and url != self.api_url and url not in self.fallback_urls:
+                self.fallback_urls.append(url)
         self._active_url = self.api_url
         self._state_version: int | None = None
-        self._client = _httpx_client(timeout)
+        self._client = _httpx_client(timeout, connect=RELAY_CONNECT_TIMEOUT)
 
     @property
     def using_fallback(self) -> bool:
@@ -5353,20 +5373,22 @@ class RelayBackend(StateBackend):
         return f"relay {host}{suffix}"
 
     async def _post(self, body: dict[str, Any]) -> Any:
-        """POST one action, trying the mirror only when the primary is blocked.
+        """POST one action, moving down the mirror list only when blocked.
 
         A filtered host fails at the connect, DNS or TLS stage, which is what
         this catches. An error *status* still means the relay answered, so it
-        is handed back untouched and never diverts traffic to the mirror. Once
-        the mirror answers, the rest of the session stays there; if it stops
-        answering, the next call tries the primary again.
+        is handed back untouched and never diverts traffic to a mirror. The
+        first URL that answers becomes the active one for the rest of the
+        session; if it later stops answering, the next call walks the list
+        again from the top.
         """
-        targets = [self._active_url]
-        for url in (self.api_url, self.fallback_url):
-            if url and url not in targets:
-                targets.append(url)
-        last_error: Exception | None = None
+        targets = [self._active_url, self.api_url, *self.fallback_urls]
+        ordered: list[str] = []
         for url in targets:
+            if url and url not in ordered:
+                ordered.append(url)
+        last_error: Exception | None = None
+        for url in ordered:
             try:
                 response = await self._client.post(url, json=body)
             except Exception as exc:  # connection, DNS, proxy or TLS failure
@@ -6299,18 +6321,21 @@ def configure(
         _OWNER_GITHUB_ID = parsed_owner_id
 
     api_url = (env.get("ENAID_API_URL") or "").strip()
-    fallback_url = (env.get(RELAY_FALLBACK_ENV) or "").strip()
+    fallback_raw = (env.get(RELAY_FALLBACK_ENV) or "").strip()
     db_url = (env.get("TURSO_DB_URL") or "").strip()
     token = (env.get("TURSO_AUTH_TOKEN") or "").strip()
     if api_url:
         api_url = _remote_url(api_url, "ENAID_API_URL", ("https", "http"))
-    if fallback_url:
-        fallback_url = _remote_url(fallback_url, RELAY_FALLBACK_ENV, ("https", "http"))
-    elif not api_url:
-        # Nothing configured: the shared public relay comes with its mirror, so
-        # a filtered orparton.com does not strand a fresh clone. A relay named
-        # by ENAID_API_URL is never rerouted unless its operator asks for one.
-        fallback_url = DEFAULT_FALLBACK_URL
+    fallback_urls = [
+        _remote_url(piece.strip(), RELAY_FALLBACK_ENV, ("https", "http"))
+        for piece in fallback_raw.split(",")
+        if piece.strip()
+    ]
+    if not fallback_urls and not api_url:
+        # Nothing configured: the shared public relay comes with its mirrors,
+        # so a filtered orparton.com does not strand a fresh clone. A relay
+        # named by ENAID_API_URL is never rerouted unless its operator asks.
+        fallback_urls = list(DEFAULT_FALLBACK_URLS)
     if db_url:
         db_url = _remote_url(
             db_url, "TURSO_DB_URL", ("libsql", "https", "wss", "http", "ws")
@@ -6325,14 +6350,14 @@ def configure(
     if offline:
         return Database(SQLiteBackend(DB_PATH))
     if api_url:
-        return Database(RelayBackend(api_url, fallback_url=fallback_url))
+        return Database(RelayBackend(api_url, fallback_url=fallback_urls))
     if db_url and token:
         return Database(TursoBackend(db_url, token))
     if db_url or token:
         raise EnaidError("set both TURSO_DB_URL and TURSO_AUTH_TOKEN, or neither")
 
     # Nothing configured: a fresh clone joins the shared public network.
-    return Database(RelayBackend(DEFAULT_API_URL, fallback_url=fallback_url))
+    return Database(RelayBackend(DEFAULT_API_URL, fallback_url=fallback_urls))
 
 
 # -------------------------------------------------------------------- avatars
