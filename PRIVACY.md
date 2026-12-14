@@ -40,6 +40,9 @@ confirm that you are at least 13 years old.
 | banned handles and their ban reason (only when an `[owner]` or `[mod]` bans someone) | `banned_usernames` | handle, reason and ban date are public in the `[ WALL OF SHAME ]` **only when the moderator ticked "include on wall of shame"**; a quiet ban locks the handle without publishing it. Outlives the banned account |
 | an unban appeal: handle, message, timestamp (only when a locked handle submits one) | `ban_appeals` | read only by an `[owner]` or `[mod]` in the `[mod]` console; deleted when the appeal is approved, dismissed, or the ban is lifted |
 | a timed suspension: expiry and reason (only when an `[owner]` or `[mod]` mutes someone) | `users.suspended_until`, `users.suspend_reason` | returned only on your own profile and in the `[mod]` console; never in the public snapshot or `[ WALL OF SHAME ]`, and it clears itself when it expires |
+| the network address a new account was created from, and the account it became | `registration_log` | never published and never returned to any client; kept for 24 hours and used only to cap how many accounts one network may create |
+| how many passcodes a handle has recently missed | `login_failures` | never published; deleted as soon as that handle signs in correctly, so a slow-down clears itself |
+| a moderator trail: which `[owner]`/`[mod]` banned which handle, why, and when | `mod_audit` | read only by whoever operates the database; it outlives the ban so a decision can be explained later |
 
 The public `get_state` snapshot contains up to 60 posts, 100 users, 100
 replies and 400 friendship edges, and strips `passcode_hash` before anything
@@ -50,6 +53,12 @@ operator's inbox.
 **Session** — signing in returns an HMAC-signed session token (user id plus a
 7-day expiry). It is kept on your machine and is not written to the database;
 the relay verifies the signature on every request.
+
+A session token is enough to read and post, but not to change how the account
+can be opened. Linking GitHub, turning the GitHub-only lock on, starting 2FA,
+and deleting the account each require your current passcode (and your 2FA code
+when the second factor is on) in the same request, so a stolen token cannot
+lock you out or erase you.
 
 No email address, phone number, location, contacts, analytics IDs or
 advertising identifiers are collected. There is no tracking SDK and no data
@@ -66,6 +75,12 @@ sale.
   or a client configured with `TURSO_DB_URL` / `TURSO_AUTH_TOKEN`, is the only
   thing that talks to it. Turso's own handling of that database is governed by
   Turso's policies.
+- **Piston (`emkc.org`)** runs a snippet only when you press
+  `[ run in sandbox ]` on a program post. The code and its language tag are
+  POSTed to `https://emkc.org/api/v2/piston/execute`, which executes them in a
+  network-isolated container (5-second limit, 128 MB) — never on your machine.
+  Your handle, session token and profile are not sent; only the sanitized
+  stdout, stderr, exit code and signal come back.
 - **GitHub (optional)** is contacted only for GitHub sign-in/linking, via the
   OAuth device flow with the `read:user` scope. GitHub sees the authorization
   request and your GitHub account; `enaid` reads only your numeric id and

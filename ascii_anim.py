@@ -61,8 +61,14 @@ _ESCAPE_RE = re.compile(
     r"|\x1b[ -/]*[@-~]"  # two-byte escape (ESC c, ESC 7, ESC =)
     r"|\x1b"  # a lone ESC
 )
-# keeps \t and \n; strips C0, DEL and C1 (U+009B is an 8-bit CSI)
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]")
+# keeps \t and \n; strips C0, DEL and C1 (U+009B is an 8-bit CSI), plus the
+# bidi overrides, zero-width joiners/separators and line separators that made
+# `[owner]` read in reverse or split a filtered word in two
+_CONTROL_RE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f"
+    r"\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
+    r"\ufeff\u2028\u2029]"
+)
 
 # One pass, because ESC is itself a control character: cleaning escapes first
 # and control characters second would strip the ESC out of the SGR sequences
@@ -975,13 +981,32 @@ def normalize_spec(spec: str) -> str:
     return frames_source(frames)
 
 
+# A frame source is typed into a box or passed on the command line, so it is
+# either an http(s) URL or a plain local file: no other scheme (`file:`,
+# `data:`, `ftp:`) is followed, and the read is capped so one paste cannot pull
+# an unbounded amount of text into memory.
+MAX_SOURCE_BYTES = 2_000_000
+
+
 def _read_source(source: str) -> str:
-    if source.startswith(("http://", "https://")):
-        with urllib.request.urlopen(source, timeout=30) as response:
-            data = response.read()
+    raw = str(source or "").strip().strip("\"'")
+    if not raw:
+        raise OSError("no source given")
+    if "://" in raw and not raw.startswith(("http://", "https://")):
+        raise OSError("only http(s) URLs or local files can be read")
+    if raw.startswith(("http://", "https://")):
+        with urllib.request.urlopen(raw, timeout=30) as response:
+            data = response.read(MAX_SOURCE_BYTES + 1)
             charset = response.headers.get_content_charset() or "utf-8"
+        if len(data) > MAX_SOURCE_BYTES:
+            raise OSError("that source is too large for an art import")
         return data.decode(charset, "replace")
-    return Path(source).expanduser().read_text(encoding="utf-8", errors="replace")
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        raise OSError(f"no such file: {path}")
+    if path.stat().st_size > MAX_SOURCE_BYTES:
+        raise OSError("that file is too large for an art import")
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def read_frames(source: str) -> tuple[tuple[str, ...], ...]:

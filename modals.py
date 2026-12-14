@@ -656,11 +656,23 @@ class SetupTotpModal(ModalScreen[dict[str, Any] | None]):
         Binding("ctrl+s", "confirm", "activate", show=False),
     ]
 
-    def __init__(self, user_id: int, secret: str, uri: str = "") -> None:
+    def __init__(
+        self,
+        user_id: int,
+        secret: str,
+        uri: str = "",
+        *,
+        passcode: str = "",
+        totp_code: str | None = None,
+    ) -> None:
         super().__init__()
         self.user_id = int(user_id)
         self.secret = secret
         self.uri = uri
+        # the proof the card collected before it asked for the secret: the
+        # relay requires it again when the second factor is confirmed
+        self.passcode = passcode
+        self.totp_code = totp_code
         self._codes: list[str] = []
         self._busy = False
 
@@ -738,7 +750,12 @@ class SetupTotpModal(ModalScreen[dict[str, Any] | None]):
 
         self._busy = True
         try:
-            result = await self.app.db.confirm_totp_setup(self.user_id, code)
+            result = await self.app.db.confirm_totp_setup(
+                self.user_id,
+                code,
+                passcode=self.passcode,
+                totp_code=self.totp_code,
+            )
         except (EnaidError, sqlite3.Error) as exc:
             self._notice(str(exc), error=True)
             return

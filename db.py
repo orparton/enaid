@@ -27,6 +27,7 @@ import re
 import sqlite3
 import ssl
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
@@ -70,6 +71,18 @@ def _httpx_client(timeout: float, connect: float | None = None) -> Any:
     """
     limits = httpx.Timeout(timeout, connect=timeout if connect is None else connect)
     return httpx.AsyncClient(timeout=limits, verify=ssl_verify(), http2=False)
+
+
+# The only failures that mean "this host never got the request". Anything else
+# -- a read timeout above all -- may have been delivered and acted on.
+if httpx is not None:  # pragma: no branch - relay mode needs httpx
+    RETRYABLE_CONNECT_ERRORS: tuple[type[BaseException], ...] = (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.ProxyError,
+    )
+else:  # pragma: no cover - relay mode refuses to start without httpx
+    RETRYABLE_CONNECT_ERRORS = ()
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DB_PATH = PACKAGE_DIR / "enaid.db"
@@ -314,7 +327,12 @@ _UNSAFE_BODY = re.compile(
     r"|\x1b[ -/]*[@-~]"
     r"|\x1b"
     # C0, DEL and the C1 range: U+009B is an 8-bit CSI, so it is an escape too
-    r"|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]"
+    # Bidi overrides, zero-width joiners and separators, and line separators
+    # ride along: U+202E reverses how `[owner]` reads, U+200B splits a filtered
+    # word so the list misses it, and U+2028 ends a line in a one-line field.
+    r"|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f"
+    r"\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
+    r"\ufeff\u2028\u2029]"
 )
 
 # ------------------------------------------------------------------- badges
@@ -1032,9 +1050,11 @@ def normalize_for_filter(value: Any) -> str:
 
     Lowercase, common leetspeak mapped back to letters and separators removed,
     so ``b@d-w0rd``, ``b4dw0rd`` and ``badword`` all land on the same compact
-    string. Deliberately lossy: a filter wants recall, not spelling.
+    string. Deliberately lossy: a filter wants recall, not spelling. NFKC runs
+    first, so a fullwidth or compatibility spelling of a term folds with it.
     """
-    return _NON_ALNUM.sub("", str(value or "").lower().translate(_LEET_TABLE))
+    folded = unicodedata.normalize("NFKC", str(value or "")).lower()
+    return _NON_ALNUM.sub("", folded.translate(_LEET_TABLE))
 
 
 def blocked_terms(env: dict[str, str] | None = None) -> tuple[str, ...]:
@@ -1329,8 +1349,13 @@ def build_dm_conversations(
 
 
 def _normalized_handle(username: Any) -> str:
-    """The form a handle is stored and looked up in ``banned_usernames``."""
-    return str(username or "").strip().lstrip("@").lower()
+    """The form a handle is stored and looked up in ``banned_usernames``.
+
+    NFKC folds compatibility spellings (fullwidth ``ａｄｍｉｎ``) onto their plain
+    letters, so a reserved or banned handle cannot be re-spelled past the list.
+    """
+    raw = str(username or "").strip().lstrip("@")
+    return unicodedata.normalize("NFKC", raw).lower()
 
 
 def is_reserved_handle(username: Any) -> bool:
@@ -2147,8 +2172,37 @@ class SQLiteBackend:
             if self._second_factor(row, totp_code) is None:
                 raise AuthError(TOTP_INVALID_ERROR)
 
-    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
+    def _optional_step_up(
+        self, user_id: int, passcode: str | None, totp_code: str | None
+    ) -> None:
+        """Check a supplied credential before a security-relevant change.
+
+        The relay requires this proof on every call; offline mode accepts a
+        missing one because the database file itself is the credential there,
+        but a client that does present a passcode has it verified rather than
+        ignored, so one code path cannot silently skip the check.
+        """
+        if not passcode and not totp_code:
+            return
+        row = self.conn.execute(
+            """SELECT id, passcode_hash, totp_enabled, totp_secret,
+                      totp_last_step, totp_backup_hashes
+               FROM users WHERE id = ?""",
+            (int(user_id),),
+        ).fetchone()
+        if row is None:
+            raise EnaidError("no such user")
+        self._confirm_identity(dict(row), passcode, totp_code)
+
+    async def begin_totp_setup(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         """Mint a fresh secret; 2fa stays off until a code proves the app."""
+        self._optional_step_up(user_id, passcode, totp_code)
         _two_factor_throttle(f"setup:{int(user_id)}")
         row = self.conn.execute(
             "SELECT username, totp_enabled FROM users WHERE id = ?", (int(user_id),)
@@ -2172,8 +2226,16 @@ class SQLiteBackend:
             "otpauth_uri": totp_otpauth_uri(str(row["username"]), secret),
         }
 
-    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+    async def confirm_totp_setup(
+        self,
+        user_id: int,
+        code: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         """Prove the secret with one code, then hand over the backup codes once."""
+        self._optional_step_up(user_id, passcode, totp_code)
         row = self.conn.execute(
             """SELECT totp_secret, totp_enabled, totp_last_step
                FROM users WHERE id = ?""",
@@ -2438,6 +2500,8 @@ class SQLiteBackend:
         accent_color: str,
         status: str,
         github_only: int | None = None,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> None:
         self._suspend_lock(int(user_id))
         check_blocked(bio, status)
@@ -2445,6 +2509,7 @@ class SQLiteBackend:
         if not ACCENT_RE.fullmatch(accent_color):
             raise EnaidError("accent must be a hex color like #7bd88f")
         if github_only is not None and int(github_only):
+            self._optional_step_up(user_id, passcode, totp_code)
             target = self.conn.execute(
                 "SELECT github_id FROM users WHERE id = ?", (int(user_id),)
             ).fetchone()
@@ -2476,13 +2541,20 @@ class SQLiteBackend:
                 "UPDATE users SET status = ? WHERE id = ?", (status, user_id)
             )
 
-    async def delete_account(self, user_id: int) -> None:
+    async def delete_account(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> None:
         """Self-serve deletion: one account and everything it left behind.
 
         The [owner] row is never deleted through this door, and the handle is
         deliberately left out of ``banned_usernames``: a deleted operator may
         register again later.
         """
+        self._optional_step_up(user_id, passcode, totp_code)
         target = self.conn.execute(
             "SELECT id, is_owner FROM users WHERE id = ?", (int(user_id),)
         ).fetchone()
@@ -3600,7 +3672,13 @@ class StateBackend:
     async def mark_dms_read(self, user_id: int) -> int:
         raise NotImplementedError
 
-    async def delete_account(self, user_id: int) -> None:
+    async def delete_account(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> None:
         raise NotImplementedError
 
     async def banned_usernames(self, actor_id: int) -> list[str]:
@@ -4225,9 +4303,37 @@ class TursoBackend(StateBackend):
         if self._me_id is None or int(user_id) != int(self._me_id):
             raise EnaidError("sign in again: session token rejected")
 
-    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
+    async def _optional_step_up(
+        self, user_id: int, passcode: str | None, totp_code: str | None
+    ) -> None:
+        """Check a supplied credential before a security-relevant change."""
+        if not passcode and not totp_code:
+            return
+        found = await self._batch(
+            [
+                (
+                    """SELECT id, passcode_hash, totp_enabled, totp_secret,
+                              totp_last_step, totp_backup_hashes
+                       FROM users WHERE id = ?""",
+                    (int(user_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("no such user")
+        await self._confirm_identity(dict(rows[0]), passcode, totp_code)
+
+    async def begin_totp_setup(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         """Mint a fresh secret; 2fa stays off until a code proves the app."""
         self._own_row(user_id)
+        await self._optional_step_up(user_id, passcode, totp_code)
         _two_factor_throttle(f"setup:{int(user_id)}")
         found = await self._batch(
             [
@@ -4260,9 +4366,17 @@ class TursoBackend(StateBackend):
             "otpauth_uri": totp_otpauth_uri(str(rows[0].get("username") or ""), secret),
         }
 
-    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+    async def confirm_totp_setup(
+        self,
+        user_id: int,
+        code: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         """Prove the secret with one code, then hand over the backup codes once."""
         self._own_row(user_id)
+        await self._optional_step_up(user_id, passcode, totp_code)
         found = await self._batch(
             [
                 (
@@ -4606,6 +4720,8 @@ class TursoBackend(StateBackend):
         accent_color: str,
         status: str,
         github_only: int | None = None,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> None:
         await self._suspend_lock(int(user_id))
         check_blocked(bio, status)
@@ -4613,6 +4729,7 @@ class TursoBackend(StateBackend):
         if not ACCENT_RE.fullmatch(accent_color):
             raise EnaidError("accent must be a hex color like #7bd88f")
         if github_only is not None and int(github_only):
+            await self._optional_step_up(user_id, passcode, totp_code)
             target = await self._batch(
                 [("SELECT github_id FROM users WHERE id = ?", (int(user_id),))]
             )
@@ -4648,8 +4765,15 @@ class TursoBackend(StateBackend):
         )
         await self.refresh()
 
-    async def delete_account(self, user_id: int) -> None:
+    async def delete_account(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> None:
         """Self-serve deletion: one account and everything it left behind."""
+        await self._optional_step_up(user_id, passcode, totp_code)
         target = await self.get_user_by_id(int(user_id))
         if target is None:
             raise EnaidError("no such user")
@@ -5398,8 +5522,13 @@ class RelayBackend(StateBackend):
     async def _post(self, body: dict[str, Any]) -> Any:
         """POST one action, moving down the mirror list only when blocked.
 
-        A filtered host fails at the connect, DNS or TLS stage, which is what
-        this catches. An error *status* still means the relay answered, so it
+        Only a failure that happens before the request reaches the relay moves
+        down the list: a blocked host fails at the connect, DNS, TLS or proxy
+        stage, which is what ``RETRYABLE_CONNECT_ERRORS`` covers. A read
+        timeout, or a connection dropped mid-answer, means the relay may
+        already have applied the action -- replaying the body on another mirror
+        would duplicate a post, a ban or an account creation -- so those are
+        raised instead. An error *status* still means the relay answered, so it
         is handed back untouched and never diverts traffic to a mirror. The
         first URL that answers becomes the active one for the rest of the
         session; if it later stops answering, the next call walks the list
@@ -5416,9 +5545,16 @@ class RelayBackend(StateBackend):
                 response = await self._client.post(
                     url, json=body, timeout=self._connect_budget(url)
                 )
-            except Exception as exc:  # connection, DNS, proxy or TLS failure
+            except RETRYABLE_CONNECT_ERRORS as exc:
+                # nothing was delivered: the next mirror may still answer
                 last_error = exc
                 continue
+            except Exception as exc:
+                # the request may already have been applied: never replay it
+                raise EnaidError(
+                    f"relay did not answer ({type(exc).__name__}); "
+                    "the request may already have been applied"
+                ) from exc
             self._active_url = url
             return response
         raise EnaidError(f"relay unreachable ({type(last_error).__name__})")
@@ -5549,21 +5685,48 @@ class RelayBackend(StateBackend):
             return {"requires_2fa": True}
         return await self._adopt_session(data)
 
-    async def begin_totp_setup(self, user_id: int) -> dict[str, Any]:
-        """The worker mints the secret and returns the provisioning URI once."""
+    async def begin_totp_setup(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
+        """The worker mints the secret and returns the provisioning URI once.
+
+        Starting setup changes how the account can be opened, so the worker
+        wants the current passcode (or the linked github account) as proof that
+        the caller is the operator, not merely a token holder.
+        """
         self._require_self(user_id)
-        data = await self._call("begin_totp_setup")
+        payload: dict[str, Any] = {"passcode": passcode or ""}
+        offered = normalize_totp_code(totp_code or "")
+        if offered:
+            payload["totp_code"] = offered
+        data = await self._call("begin_totp_setup", **payload)
         return {
             "secret": str(data.get("secret") or ""),
             "otpauth_uri": str(data.get("otpauth_uri") or ""),
         }
 
-    async def confirm_totp_setup(self, user_id: int, code: str) -> dict[str, Any]:
+    async def confirm_totp_setup(
+        self,
+        user_id: int,
+        code: str,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
         """Confirm the secret; the backup codes come back exactly once."""
         self._require_self(user_id)
-        data = await self._call(
-            "confirm_totp_setup", code=normalize_totp_code(code)
-        )
+        payload: dict[str, Any] = {
+            "code": normalize_totp_code(code),
+            "passcode": passcode or "",
+        }
+        offered = normalize_totp_code(totp_code or "")
+        if offered:
+            payload["totp_code"] = offered
+        data = await self._call("confirm_totp_setup", **payload)
         codes = [str(item) for item in (data.get("backup_codes") or [])]
         # turning 2fa on revokes every older session token, so this caller has
         # to keep the fresh one the worker minted in the same answer
@@ -5672,6 +5835,8 @@ class RelayBackend(StateBackend):
         accent_color: str,
         status: str,
         github_only: int | None = None,
+        passcode: str | None = None,
+        totp_code: str | None = None,
     ) -> None:
         # The worker scopes this to the token owner; check it on this side too.
         self._require_self(user_id)
@@ -5683,6 +5848,12 @@ class RelayBackend(StateBackend):
         }
         if github_only is not None:
             payload["github_only"] = int(bool(github_only))
+            # turning the lock on needs the credential the worker asks for
+            if payload["github_only"] == 1:
+                payload["passcode"] = passcode or ""
+                offered = normalize_totp_code(totp_code or "")
+                if offered:
+                    payload["totp_code"] = offered
         await self._call("update_profile", **payload)
         await self.refresh()
 
@@ -5726,14 +5897,26 @@ class RelayBackend(StateBackend):
         await self.refresh()
         return dict(self._users.get(int(stored["id"])) or stored)
 
-    async def delete_account(self, user_id: int) -> None:
+    async def delete_account(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> None:
         """The worker deletes the token owner's row, then this session ends.
 
         No user_id or username is sent: the relay derives the target strictly
-        from the verified session token.
+        from the verified session token. The passcode (and the 2fa code when
+        one is set) is the proof the worker requires, because erasing an
+        account is exactly what a stolen token would be used for.
         """
         self._require_self(user_id)
-        await self._call("delete_account")
+        payload: dict[str, Any] = {"passcode": passcode or ""}
+        offered = normalize_totp_code(totp_code or "")
+        if offered:
+            payload["totp_code"] = offered
+        await self._call("delete_account", **payload)
         self._token = None
         self._me_id = None
         self._state_version = None
@@ -6072,7 +6255,13 @@ class Database:
     async def set_status(self, user_id: int, status: str) -> None:
         await self.backend.set_status(user_id, status)
 
-    async def delete_account(self, user_id: int) -> None:
+    async def delete_account(
+        self,
+        user_id: int,
+        *,
+        passcode: str | None = None,
+        totp_code: str | None = None,
+    ) -> None:
         await self.backend.delete_account(user_id)
 
     async def logout(self, user_id: int) -> None:

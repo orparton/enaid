@@ -556,6 +556,7 @@ test("update_profile cannot lock a row without a github id", async () => {
 });
 
 test("update_profile toggles github_only once github is linked", async () => {
+  const stored = await hashPasscode("secret1");
   let locked = false;
   const stub = tursoStub((sql, args) => {
     if (sql.includes("FROM users WHERE id = ?")) {
@@ -566,6 +567,7 @@ test("update_profile toggles github_only once github is linked", async () => {
             github_id: 4242,
             github_login: "hexwitch",
             github_only: locked ? 1 : 0,
+            passcode_hash: stored,
           }),
         ],
       };
@@ -581,12 +583,47 @@ test("update_profile toggles github_only once github is linked", async () => {
       token: sessionToken(7),
       status: "online",
       github_only: 1,
+      passcode: "secret1",
     });
     const data = await response.json();
     assert.equal(response.status, 200);
     assert.equal(data.user.github_only, 1);
     assert.equal(stub.writes.length, 1);
     assert.equal(stub.writes[0].args[4], "1");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("enabling the github-only lock without the passcode is refused", async () => {
+  const stored = await hashPasscode("secret1");
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM users WHERE id = ?")) {
+      return {
+        cols: USER_COLUMNS,
+        rows: [
+          userRowCells({
+            github_id: 4242,
+            github_login: "hexwitch",
+            github_only: 0,
+            passcode_hash: stored,
+          }),
+        ],
+      };
+    }
+    if (sql.startsWith("UPDATE users")) return { write: true };
+    return null;
+  });
+  try {
+    const response = await updateProfile(LINK_ENV, {
+      token: sessionToken(7),
+      status: "online",
+      github_only: 1,
+    });
+    const data = await response.json();
+    assert.equal(response.status, 403);
+    assert.equal(data.code, "auth");
+    assert.equal(stub.writes.length, 0);
   } finally {
     stub.restore();
   }
@@ -1184,6 +1221,7 @@ test("ban_user records the lowercase handle before deleting the account", async 
     const response = await banUser(LINK_ENV, {
       token: sessionToken(1),
       user_id: 7,
+      reason: "harassment",
     });
     assert.equal(response.status, 200);
 
@@ -1205,11 +1243,19 @@ test("ban_user records the lowercase handle before deleting the account", async 
 // -------------------------------------------------------------- deleting
 
 test("delete_account erases only the token owner and never bans the handle", async () => {
+  const stored = await hashPasscode("secret1");
   const stub = tursoStub((sql) => {
     if (sql === "SELECT * FROM users WHERE id = ?") {
       return {
         cols: USER_COLUMNS,
-        rows: [userRowCells({ id: 7, username: "hexwitch", is_owner: 0 })],
+        rows: [
+          userRowCells({
+            id: 7,
+            username: "hexwitch",
+            is_owner: 0,
+            passcode_hash: stored,
+          }),
+        ],
       };
     }
     if (sql.startsWith("DELETE")) return { write: true };
@@ -1218,6 +1264,8 @@ test("delete_account erases only the token owner and never bans the handle", asy
   try {
     const response = await deleteAccount(LINK_ENV, {
       token: sessionToken(7),
+      // a stolen token alone is not enough to erase the account
+      passcode: "secret1",
       // a hostile client naming another row must be ignored
       user_id: 1,
       username: "orparton",
@@ -1386,7 +1434,11 @@ test("a ban stays off the wall unless the caller opts in", async () => {
     is_mod: 0,
   });
   try {
-    await banUser(LINK_ENV, { token: sessionToken(7), user_id: 3 });
+    await banUser(LINK_ENV, {
+      token: sessionToken(7),
+      user_id: 3,
+      reason: "spam",
+    });
     let recorded = stub.writes
       .filter((write) => write.sql.includes("INSERT INTO banned_usernames"))
       .pop();
@@ -1395,6 +1447,7 @@ test("a ban stays off the wall unless the caller opts in", async () => {
     await banUser(LINK_ENV, {
       token: sessionToken(7),
       user_id: 3,
+      reason: "spam",
       on_wall_of_shame: 1,
     });
     recorded = stub.writes
@@ -2974,6 +3027,7 @@ test("a [mod] may ban and unban a regular user", async () => {
     const response = await banUser(LINK_ENV, {
       token: sessionToken(7),
       user_id: 3,
+      reason: "spam",
     });
     assert.equal(response.status, 200);
     const recorded = stub.writes.find((write) =>
@@ -3009,7 +3063,7 @@ test("a ban stores its sanitized, one-line reason", async () => {
   }
 });
 
-test("a blank or filtered reason falls back to the default", async () => {
+test("a ban reason is required, and a filtered one falls back to the default", async () => {
   const stub = stubBanTarget({
     id: 3,
     username: "crt_kid",
@@ -3017,23 +3071,23 @@ test("a blank or filtered reason falls back to the default", async () => {
     is_mod: 0,
   });
   try {
-    let response = await banUser(LINK_ENV, {
+    // blank: refused before anything at all is written
+    const blank = await banUser(LINK_ENV, {
       token: sessionToken(7),
       user_id: 3,
       reason: "   ",
     });
-    assert.equal(response.status, 200);
-    let recorded = stub.writes.find((write) =>
-      write.sql.includes("INSERT INTO banned_usernames"),
-    );
-    assert.equal(recorded.args[2], "violated rules");
+    assert.equal(blank.status, 400);
+    assert.equal((await blank.json()).error, "a ban reason is required");
+    assert.equal(stub.writes.length, 0);
 
-    response = await banUser(
+    // filtered: the ban still lands, with the safe default in the record
+    const filtered = await banUser(
       { ...LINK_ENV, ENAID_BLOCKED_TERMS: "badword" },
       { token: sessionToken(7), user_id: 3, reason: "you b4dw0rd" },
     );
-    assert.equal(response.status, 200);
-    recorded = stub.writes
+    assert.equal(filtered.status, 200);
+    const recorded = stub.writes
       .filter((write) => write.sql.includes("INSERT INTO banned_usernames"))
       .pop();
     assert.equal(recorded.args[2], "violated rules");
@@ -3095,6 +3149,7 @@ test("the [owner] may still ban a [mod]", async () => {
     const response = await banUser(LINK_ENV, {
       token: sessionToken(1),
       user_id: 3,
+      reason: "spam",
     });
     assert.equal(response.status, 200);
     assert.ok(stub.writes.some((write) => write.sql.includes("DELETE FROM users")));
@@ -3578,6 +3633,7 @@ test("a no-op write does not bump the shared version", async () => {
 function squatStub({ githubId = 555, login = "admin" } = {}) {
   const previous = globalThis.fetch;
   const inserts = [];
+  const registrations = new Map();
   globalThis.fetch = async (url, init) => {
     if (String(url) === BLANKET_LIST || String(url) === STANDALONE_LIST) {
       return new Response("", { status: 200 });
@@ -3596,6 +3652,26 @@ function squatStub({ githubId = 555, login = "admin" } = {}) {
       if (sql === "BEGIN" || sql === "COMMIT") return okResult();
       const args = (request.stmt.args || []).map((cell) => cell.value ?? null);
       if (sql.includes("FROM banned_usernames")) return okResult(["username"], []);
+      // the daily cap is counted from the database, one count per address, so
+      // the stub keeps the rows the relay itself would have written. This is
+      // matched before the INSERT below, whose guard subquery reads the table.
+      if (sql.startsWith("SELECT COUNT(*) AS total, MIN(created_at) AS oldest")) {
+        const ip = String(args[0] ?? "");
+        return okResult(
+          ["total", "oldest"],
+          [
+            [
+              intCell(registrations.get(ip) || 0),
+              intCell(Math.floor(Date.now() / 1000)),
+            ],
+          ],
+        );
+      }
+      if (sql.startsWith("INSERT INTO registration_log")) {
+        const ip = String(args[0] ?? "");
+        registrations.set(ip, (registrations.get(ip) || 0) + 1);
+        return okResult();
+      }
       if (sql.includes("FROM users WHERE username = ?")) {
         return okResult(USER_COLUMNS, []);
       }
@@ -4478,10 +4554,21 @@ test("a backup code signs in once and is deleted from the row", async () => {
 });
 
 test("begin_totp_setup mints a 32-character base32 secret and its uri", async () => {
-  const state = { passcodeHash: "x", enabled: 0, secret: "" };
+  const state = {
+    passcodeHash: await hashPasscode("secret1"),
+    enabled: 0,
+    secret: "",
+  };
   const stub = stubTwoFactor(state);
   try {
-    const response = await twoFactorAction("203.0.113.43", "begin_totp_setup");
+    // starting 2fa changes how the account opens: a bare token is refused
+    const denied = await twoFactorAction("203.0.113.43", "begin_totp_setup");
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).code, "auth");
+
+    const response = await twoFactorAction("203.0.113.43", "begin_totp_setup", {
+      passcode: "secret1",
+    });
     assert.equal(response.status, 200);
     const body = await response.json();
     assert.match(body.secret, /^[A-Z2-7]{32}$/);
