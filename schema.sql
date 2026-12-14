@@ -140,6 +140,32 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     created_at TEXT NOT NULL
 );
 
+-- The public [ CHAT ] room: a rolling window, not a history. username and
+-- role are copied onto every row so rendering never joins users, and each
+-- send deletes everything past the newest 100 rows, which is what keeps the
+-- table off a read bill.
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    username TEXT NOT NULL,
+    role TEXT DEFAULT 'user',
+    body TEXT NOT NULL,
+    is_action INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+-- Append-only moderator trail: who did what, to whom, and why. It outlives
+-- the account and the message a row points at.
+CREATE TABLE IF NOT EXISTS mod_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id INTEGER,
+    actor_username TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
+);
+
 CREATE TABLE IF NOT EXISTS friendships (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -170,6 +196,7 @@ CREATE INDEX IF NOT EXISTS idx_friendships_friend ON friendships (friend_id, sta
 CREATE INDEX IF NOT EXISTS idx_post_replies_post ON post_replies (post_id, id);
 CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient
     ON direct_messages (recipient_id, is_read);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_id ON chat_messages (id);
 CREATE INDEX IF NOT EXISTS idx_direct_messages_sender
     ON direct_messages (sender_id, id);
 CREATE INDEX IF NOT EXISTS idx_notifications_user

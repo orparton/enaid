@@ -1429,6 +1429,70 @@ def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
     return line
 
 
+# ---------------------------------------------------------------------- chat
+#
+# [ CHAT ] is an IRC room, so its lines read the way a 1993 client drew them:
+# `[HH:MM] [owner] @orparton: message`, an emote as `* @orparton waves`, and a
+# local `[SYSTEM]` line for joins, clears and refusals.
+
+CHAT_HELP = (
+    ("/me <text>", "emote an action"),
+    ("/clear", "empty this pane"),
+    ("/users", "list who is online"),
+    ("/del <id>", "remove a line ([mod] or [owner])"),
+    ("/help", "this list"),
+)
+CHAT_MAX_LINES = 300
+
+
+def chat_stamp(value: Any) -> str:
+    """`HH:MM` from a stored timestamp, however it was written."""
+    raw = sanitize_text(str(value or "")).strip()
+    for part in raw.replace("T", " ").split():
+        if len(part) == 5 and part[2] == ":" and part[:2].isdigit():
+            return part
+    return "--:--"
+
+
+def chat_line_text(message: dict[str, Any]) -> Text:
+    """One chat row: `[HH:MM] [role] @handle: text`, or an italic emote."""
+    line = Text()
+    line.append(f"[{chat_stamp(message.get('created_at'))}] ", style=MUTED)
+    role = str(message.get("role") or "user").strip().lower()
+    handle = sanitize_text(str(message.get("username") or "unknown"))
+    body = sanitize_text(str(message.get("body") or ""))
+    if role in ("owner", "mod"):
+        line.append_text(badge_text(role))
+        line.append(" ")
+    if int(message.get("is_action") or 0) == 1:
+        line.append(f"* @{handle} ", style=f"italic {ACCENT}")
+        line.append(body, style=f"italic {ACCENT}")
+        return line
+    line.append(f"@{handle}", style=f"bold {TEXT}")
+    line.append(": ", style=MUTED)
+    line.append(body, style=TEXT)
+    return line
+
+
+def chat_notice_text(text: str) -> Text:
+    """A local `[SYSTEM]` line: a clear, a refused command, a join."""
+    line = Text()
+    line.append("[SYSTEM] ", style=f"bold {PRIMARY}")
+    line.append(sanitize_text(text), style=MUTED)
+    return line
+
+
+def chat_online_text(user: dict[str, Any]) -> Text:
+    """One row of the `●` list down the side of the room."""
+    line = Text()
+    line.append("\u25cf ", style=ACCENT)
+    line.append(f"@{sanitize_text(str(user.get('username') or ''))}", style=TEXT)
+    role = str(user.get("role") or "user").strip().lower()
+    if role in ("owner", "mod"):
+        line.append_text(badges_text({"badges": [role]}, limit=1))
+    return line
+
+
 class PeerRow(Static):
     """One clickable row of the [ USERS ] directory."""
 

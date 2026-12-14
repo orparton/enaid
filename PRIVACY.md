@@ -37,6 +37,7 @@ confirm that you are at least 13 years old.
 | yanks: one row per operator and post | `post_yanks` | only totals and earned badges are shown; who yanked what is not exposed |
 | friendships: requester, addressee, `pending`/`accepted` | `friendships` | included in the feed snapshot |
 | direct messages: sender, recipient, body, read flag, timestamp | `direct_messages` | returned only to the sender and recipient; never in the public snapshot |
+| `[ CHAT ]` lines: handle, role, body, `/me` flag, timestamp | `chat_messages` | a public room: any client may read the newest 100 lines. Older lines are deleted on every send, so a line leaves the table long before it leaves memory of whoever saw it |
 | banned handles and their ban reason (only when an `[owner]` or `[mod]` bans someone) | `banned_usernames` | handle, reason and ban date are public in the `[ WALL OF SHAME ]` **only when the moderator ticked "include on wall of shame"**; a quiet ban locks the handle without publishing it. Outlives the banned account |
 | an unban appeal: handle, message, timestamp (only when a locked handle submits one) | `ban_appeals` | read only by an `[owner]` or `[mod]` in the `[mod]` console; deleted when the appeal is approved, dismissed, or the ban is lifted |
 | a timed suspension: expiry and reason (only when an `[owner]` or `[mod]` mutes someone) | `users.suspended_until`, `users.suspend_reason` | returned only on your own profile and in the `[mod]` console; never in the public snapshot or `[ WALL OF SHAME ]`, and it clears itself when it expires |

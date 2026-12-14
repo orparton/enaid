@@ -8,6 +8,10 @@ import worker, {
   banUser,
   bootstrapOwner,
   clearWordListCache,
+  deleteChatMessage,
+  getChat,
+  resetChatLimits,
+  sendChat,
   computeBadges,
   createPost,
   createReply,
@@ -50,8 +54,11 @@ import worker, {
 } from "./worker.js";
 
 // every case starts with a cold shared feed, so one test can never be served
-// another test's cached snapshot
-beforeEach(resetStateCache);
+// another test's cached snapshot; the chat room starts cold the same way
+beforeEach(() => {
+  resetStateCache();
+  resetChatLimits();
+});
 
 // The relay fetches its curated word lists at runtime. Tests never touch the
 // network: this stub fails fast and the loader fails open. The list tests
@@ -236,13 +243,14 @@ function sessionToken(userId, secret = LINK_ENV.ENAID_SESSION_SECRET, tv = 0) {
 const intCell = (value) => ({ type: "integer", value: String(value) });
 const textCell = (value) => ({ type: "text", value });
 const nullCell = () => ({ type: "null" });
-const okResult = (cols = [], rows = [], affected = 0) => ({
+const okResult = (cols = [], rows = [], affected = 0, lastInsertRowid = null) => ({
   type: "ok",
   response: {
     result: {
       cols: cols.map((name) => ({ name })),
       rows,
       affected_row_count: affected,
+      last_insert_rowid: lastInsertRowid,
     },
   },
 });
@@ -451,7 +459,12 @@ function tursoStub(handle) {
       if (result.write) {
         writes.push({ sql, args });
         // a stub write means one row changed unless it says otherwise
-        return okResult([], [], result.affected ?? 1);
+        return okResult(
+          [],
+          [],
+          result.affected ?? 1,
+          result.lastInsertRowId ?? null,
+        );
       }
       reads.push({ sql, args });
       return okResult(result.cols || [], result.rows || []);
@@ -4597,6 +4610,438 @@ test("disable_totp refuses a wrong code and clears the row with a right one", as
     assert.equal((await disabled.json()).totp_enabled, 0);
     assert.equal(state.enabled, 0);
     assert.equal(state.backupHashes, "");
+  } finally {
+    stub.restore();
+  }
+});
+
+// ---------------------------------------------------------------------- chat
+
+const CHAT_COLUMNS = [
+  "id",
+  "user_id",
+  "username",
+  "role",
+  "body",
+  "is_action",
+  "created_at",
+];
+
+const chatRowCells = ({
+  id = 1,
+  user_id = 1,
+  username = "hexwitch",
+  role = "user",
+  body = "hello room",
+  is_action = 0,
+  created_at = "2026-12-14 10:00",
+} = {}) => [
+  intCell(id),
+  intCell(user_id),
+  textCell(username),
+  textCell(role),
+  textCell(body),
+  intCell(is_action),
+  textCell(created_at),
+];
+
+/** A signed-in row whose id matches the session token, plus chat writes. */
+function chatStub(fields = {}, extra = () => null) {
+  return tursoStub((sql, args) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return { cols: USER_COLUMNS, rows: [userRowCells(fields)] };
+    }
+    if (sql.startsWith("INSERT INTO chat_messages")) {
+      return { write: true, lastInsertRowId: 77 };
+    }
+    if (
+      sql.startsWith("DELETE FROM chat_messages") ||
+      sql.startsWith("UPDATE state_meta") ||
+      sql.startsWith("UPDATE users SET last_seen_at") ||
+      sql.includes("INSERT INTO mod_audit")
+    ) {
+      return { write: true, affected: 1 };
+    }
+    return extra(sql, args);
+  });
+}
+
+test("get_chat returns the newest window oldest-first with live presence", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("SELECT * FROM chat_messages ORDER BY id DESC")) {
+      return {
+        cols: CHAT_COLUMNS,
+        rows: [
+          chatRowCells({ id: 2, body: "second" }),
+          chatRowCells({ id: 1, body: "first" }),
+        ],
+      };
+    }
+    if (sql.includes("is_owner, is_mod FROM users")) {
+      return {
+        cols: ["id", "username", "is_owner", "is_mod"],
+        rows: [
+          [intCell(1), textCell("hexwitch"), intCell(0), intCell(1)],
+          [intCell(2), textCell("crt_kid"), intCell(0), intCell(0)],
+        ],
+      };
+    }
+    if (sql.includes("MIN(id)")) {
+      return { cols: ["oldest", "newest"], rows: [[intCell(1), intCell(2)]] };
+    }
+    return null;
+  });
+  try {
+    const response = await getChat(LINK_ENV, {});
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    // the LIMIT read the newest rows, and the answer is oldest-to-newest
+    assert.deepEqual(
+      data.messages.map((message) => message.id),
+      [1, 2],
+    );
+    assert.equal(data.messages[1].body, "second");
+    assert.deepEqual(data.online, [
+      { id: 1, username: "hexwitch", role: "mod" },
+      { id: 2, username: "crt_kid", role: "user" },
+    ]);
+    assert.equal(data.last_id, 2);
+    assert.equal(data.missed, false);
+    // a read never writes
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_chat reads only the ids after since_id", async () => {
+  const stub = tursoStub((sql, args) => {
+    if (sql.includes("FROM chat_messages WHERE id > ?")) {
+      // the only tenable answer: the query is bounded by the caller's stamp
+      assert.equal(args[0], "2");
+      assert.match(sql, /ORDER BY id ASC/);
+      return { cols: CHAT_COLUMNS, rows: [chatRowCells({ id: 3, body: "new" })] };
+    }
+    if (sql.includes("is_owner, is_mod FROM users")) {
+      return { cols: ["id", "username", "is_owner", "is_mod"], rows: [] };
+    }
+    if (sql.includes("MIN(id)")) {
+      return { cols: ["oldest", "newest"], rows: [[intCell(1), intCell(3)]] };
+    }
+    return null;
+  });
+  try {
+    const response = await getChat(LINK_ENV, { since_id: 2 });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(
+      data.messages.map((message) => message.id),
+      [3],
+    );
+    assert.equal(data.missed, false);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("get_chat tells a client whose stamp fell out of the window", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql.includes("FROM chat_messages WHERE id > ?")) {
+      return { cols: CHAT_COLUMNS, rows: [chatRowCells({ id: 60 })] };
+    }
+    if (sql.includes("is_owner, is_mod FROM users")) {
+      return { cols: ["id", "username", "is_owner", "is_mod"], rows: [] };
+    }
+    if (sql.includes("MIN(id)")) {
+      return { cols: ["oldest", "newest"], rows: [[intCell(51), intCell(150)]] };
+    }
+    return null;
+  });
+  try {
+    const data = await (await getChat(LINK_ENV, { since_id: 20 })).json();
+    assert.equal(data.missed, true);
+    assert.equal(data.oldest_id, 51);
+    assert.equal(data.last_id, 150);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_chat stores one line and prunes past the window", async () => {
+  const stub = chatStub();
+  try {
+    const response = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "hello   room",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.message.body, "hello room");
+    assert.equal(data.message.id, 77);
+    assert.equal(data.message.is_action, 0);
+    const insert = stub.writes.find((entry) =>
+      entry.sql.startsWith("INSERT INTO chat_messages"),
+    );
+    assert.ok(insert);
+    assert.deepEqual(insert.args.slice(0, 5), [
+      "1",
+      "hexwitch",
+      "user",
+      "hello room",
+      "0",
+    ]);
+    const prune = stub.writes.find((entry) =>
+      entry.sql.startsWith("DELETE FROM chat_messages"),
+    );
+    assert.ok(prune);
+    assert.match(prune.sql, /MAX\(id\) - \?/);
+    assert.deepEqual(prune.args, ["100"]);
+    // the chat id is tracked, but the shared feed version is not bumped
+    assert.ok(
+      stub.writes.some((entry) =>
+        entry.sql.includes("SET last_chat_id"),
+      ),
+    );
+    assert.ok(
+      !stub.writes.some((entry) =>
+        entry.sql.startsWith("INSERT INTO state_meta (id, version"),
+      ),
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_chat turns /me into an emote", async () => {
+  const stub = chatStub();
+  try {
+    const response = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "/me waves at the room",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.message.is_action, 1);
+    assert.equal(data.message.body, "waves at the room");
+    const insert = stub.writes.find((entry) =>
+      entry.sql.startsWith("INSERT INTO chat_messages"),
+    );
+    assert.deepEqual(insert.args.slice(3, 5), ["waves at the room", "1"]);
+
+    const empty = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "/me",
+    });
+    assert.equal(empty.status, 400);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_chat refuses a filtered line and an unknown command", async () => {
+  const stub = chatStub();
+  try {
+    const blocked = await sendChat(
+      { ...LINK_ENV, ENAID_BLOCKED_TERMS: "meanie" },
+      { token: sessionToken(1), body: "hey meanie" },
+    );
+    assert.equal(blocked.status, 400);
+    assert.equal((await blocked.json()).code, "blocked");
+
+    const command = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "/nuke",
+    });
+    assert.equal(command.status, 400);
+
+    const empty = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "   ",
+    });
+    assert.equal(empty.status, 400);
+
+    const long = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "x".repeat(281),
+    });
+    assert.equal(long.status, 400);
+
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_chat is cooled down to one line every 1.5s", async () => {
+  const stub = chatStub();
+  try {
+    const first = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "first",
+    });
+    assert.equal(first.status, 200);
+    const second = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "second",
+    });
+    assert.equal(second.status, 429);
+    const data = await second.json();
+    assert.equal(data.code, "rate_limited");
+    assert.ok(Number(second.headers.get("retry-after")) >= 1);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_chat is capped at twenty lines a minute", async () => {
+  const realNow = Date.now;
+  let clock = realNow.call(Date);
+  // time is frozen inside one request and moved 1.6s between them: enough to
+  // clear the 1.5s cooldown, so only the minute cap can refuse a line
+  Date.now = () => clock;
+  const stub = chatStub();
+  try {
+    const token = sessionToken(1);
+    for (let index = 0; index < 20; index += 1) {
+      clock += 1600;
+      const response = await sendChat(LINK_ENV, { token, body: `line ${index}` });
+      assert.equal(response.status, 200);
+    }
+    clock += 1600;
+    const capped = await sendChat(LINK_ENV, { token, body: "one too many" });
+    assert.equal(capped.status, 429);
+  } finally {
+    stub.restore();
+    Date.now = realNow;
+  }
+});
+
+test("send_chat refuses a suspended account", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: [...USER_COLUMNS, "suspended_until", "suspend_reason"],
+        rows: [
+          [
+            ...userRowCells(),
+            intCell(Math.floor(Date.now() / 1000) + 600),
+            textCell("spam"),
+          ],
+        ],
+      };
+    }
+    return null;
+  });
+  try {
+    const response = await sendChat(LINK_ENV, {
+      token: sessionToken(1),
+      body: "let me in",
+    });
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).code, "suspended");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_chat refuses a banned handle and a missing session", async () => {
+  const stub = tursoStub(() => ({ cols: USER_COLUMNS, rows: [] }));
+  try {
+    const banned = await sendChat(LINK_ENV, {
+      token: sessionToken(9),
+      body: "hello",
+    });
+    assert.equal(banned.status, 401);
+
+    const anonymous = await sendChat(LINK_ENV, { body: "hello" });
+    assert.equal(anonymous.status, 401);
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("delete_chat_message is for [mod] and [owner] only", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return { cols: USER_COLUMNS, rows: [userRowCells({ id: 2, is_mod: 0 })] };
+    }
+    return null;
+  });
+  try {
+    const response = await deleteChatMessage(LINK_ENV, {
+      token: sessionToken(2),
+      message_id: 5,
+    });
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).code, "forbidden");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("delete_chat_message removes the line and writes the audit row", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return { cols: USER_COLUMNS, rows: [userRowCells({ id: 1, is_mod: 1 })] };
+    }
+    if (sql.startsWith("SELECT id, username, body FROM chat_messages")) {
+      return {
+        cols: ["id", "username", "body"],
+        rows: [[intCell(5), textCell("crt_kid"), textCell("spam")]],
+      };
+    }
+    if (
+      sql.startsWith("DELETE FROM chat_messages") ||
+      sql.includes("INSERT INTO mod_audit")
+    ) {
+      return { write: true, affected: 1 };
+    }
+    return null;
+  });
+  try {
+    const response = await deleteChatMessage(
+      LINK_ENV,
+      { token: sessionToken(1), message_id: 5, reason: "spam" },
+    );
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).deleted, 5);
+    const removed = stub.writes.find((entry) =>
+      entry.sql.startsWith("DELETE FROM chat_messages"),
+    );
+    assert.deepEqual(removed.args, ["5"]);
+    const audit = stub.writes.find((entry) =>
+      entry.sql.includes("INSERT INTO mod_audit"),
+    );
+    assert.ok(audit);
+    assert.equal(audit.args[0], "1");
+    assert.equal(audit.args[1], "hexwitch");
+    assert.equal(audit.args[2], "#5 @crt_kid");
+    assert.equal(audit.args[3], "spam");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("delete_chat_message reports a line that is already gone", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return { cols: USER_COLUMNS, rows: [userRowCells({ id: 1, is_owner: 1 })] };
+    }
+    if (sql.startsWith("SELECT id, username, body FROM chat_messages")) {
+      return { cols: ["id", "username", "body"], rows: [] };
+    }
+    return null;
+  });
+  try {
+    const response = await deleteChatMessage(LINK_ENV, {
+      token: sessionToken(1),
+      message_id: 99,
+    });
+    assert.equal(response.status, 404);
+    assert.equal(stub.writes.length, 0);
   } finally {
     stub.restore();
   }

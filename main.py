@@ -67,7 +67,7 @@ from widgets import (
     TEXT,
     badges_text,
 )
-from modals import AlertsModal, PostViewerModal, SettingsModal
+from modals import AlertsModal, ChatModal, PostViewerModal, SettingsModal
 
 LOGO = r""" ___ _ __   __ _(_) __| |
 / _ \ '_ \ / _` | |/ _` |
@@ -83,8 +83,8 @@ def brand_text() -> Text:
 # next to the peer list (it is too short, or too narrow to fit the art), so
 # the compact layout takes over.
 COMPACT_HEIGHT = 40
-# the footer's worst case -- all three badges in double digits -- is 120
-COMPACT_WIDTH = 120
+# the footer's worst case -- all three badges in double digits -- is 128
+COMPACT_WIDTH = 128
 
 # How often the feed and peer list re-check the backend for other machines.
 # Eight seconds stays responsive, and the relay serves every terminal in a
@@ -411,6 +411,7 @@ KEYBINDS = [
     ("r", "reply"),
     ("y", "yank"),
     ("i", "inbox"),
+    ("c", "chat"),
     ("a", "alerts"),
     ("w", "shame"),
     ("o", "settings"),
@@ -880,6 +881,7 @@ class MainScreen(Screen):
         Binding("enter", "inspect_post", "inspect", show=False),
         Binding("r", "reply", "reply", show=False),
         Binding("i", "inbox", "inbox", show=False),
+        Binding("c", "chat", "chat", show=False),
         Binding("a", "alerts", "alerts", show=False),
         Binding("t", "theme", "theme", show=False),
         Binding("o", "settings", "settings", show=False),
@@ -1787,6 +1789,21 @@ class MainScreen(Screen):
             self._reload_all(flash="inbox updated" if changed else None),
             group="inbox",
         )
+
+    def action_chat(self) -> None:
+        """`c`: the live IRC room, [ CHAT ] #general.
+
+        The room polls on its own while it is open, and stops the moment it is
+        closed, so a terminal that is reading the feed costs nothing there.
+        """
+        self.app.push_screen(ChatModal(self.app.operator or {}), self._after_chat)
+
+    def _after_chat(self, changed: bool | None = None) -> None:
+        self._note_activity()
+        if changed:
+            self.run_worker(self._reload_posts(), group="chat")
+        else:
+            self._set_keybar()
 
     def action_mod(self) -> None:
         """`x`: the moderation console, open to the [owner] and [mod]s."""

@@ -847,6 +847,88 @@ TextArea:focus {
     color: $foreground;
 }
 
+/* ------------------------------------------------------------------ chat */
+
+/* [ CHAT ] #general: a scrolling IRC log, a live `●` user strip down the
+   right, and the `>` command bar pinned under both. */
+#chat-modal {
+    width: 104;
+    max-width: 96%;
+    height: 86%;
+    max-height: 96%;
+}
+
+#chat-body {
+    width: 1fr;
+    height: 1fr;
+}
+
+#chat-log {
+    width: 1fr;
+    height: 1fr;
+    border: solid $panel;
+    background: $background;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: $panel;
+    scrollbar-background: $background;
+    scrollbar-color-hover: $foreground;
+    scrollbar-color-active: $accent;
+}
+
+#chat-log:focus {
+    border: solid $accent;
+}
+
+.chat-line {
+    width: 1fr;
+    height: auto;
+    color: $foreground;
+}
+
+#chat-side {
+    width: 22;
+    height: 1fr;
+    padding-left: 1;
+}
+
+#chat-users-head {
+    width: 1fr;
+    height: 1;
+    color: $panel;
+}
+
+#chat-users {
+    width: 1fr;
+    height: 1fr;
+    border: solid $panel;
+    background: $background;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: $panel;
+    scrollbar-background: $background;
+}
+
+.chat-online {
+    width: 1fr;
+    height: 1;
+    color: $foreground;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#chat-input {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+}
+
+#chat-hint {
+    width: 1fr;
+    height: 1;
+    color: $panel;
+}
+
 /* ---------------------------------------------------------------- alerts */
 
 #alerts-modal {
