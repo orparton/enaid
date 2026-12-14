@@ -306,6 +306,32 @@ const TWO_FACTOR_LIMIT = { max: 10, window: 60 };
 const STATE_LIMIT = { max: 20, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
 
+// A classroom or office reaching the relay through a mirror arrives from one
+// address. Until MIRROR_HMAC_SECRET lets the relay verify who is really behind
+// it, those requests share one bucket that is named apart from the plain
+// address and widened, so thirty students do not trip the three-accounts-a-day
+// or twenty-refreshes-a-minute wall meant for one device.
+const MIRROR_BUCKET_MARK = "mirror~";
+const MIRROR_LIMIT_FACTOR = 12;
+const MIRROR_HMAC_WINDOW_SECONDS = 60;
+
+// A wrong passcode is counted per handle, not only per address: spreading
+// guesses over many addresses still runs into this. Five straight misses start
+// a cooldown that doubles up to fifteen minutes, so a victim's own handle is
+// never locked for longer than that.
+const LOGIN_FAILURE_LIMIT = 5;
+const LOGIN_LOCK_BASE_SECONDS = 30;
+const LOGIN_LOCK_MAX_SECONDS = 15 * 60;
+const LOGIN_COOLDOWN_ERROR =
+  "too many failed sign-ins for that handle; try again shortly";
+// Changing how an account can be opened costs proof that the caller is its
+// operator, not merely the holder of a session token.
+const STEP_UP_ERROR =
+  "confirm with your current passcode to change sign-in security";
+// The public feed carries whole portraits; one oversized row must not be able
+// to turn a hundred-user snapshot into megabytes of egress.
+const MAX_PUBLIC_AVATAR = 6000;
+
 // The official handle is reserved: it is never auto-promoted from a handle
 // match, and a fresh passcode registration of it is refused. [owner] comes
 // only from an existing is_owner row, a verified match for
@@ -338,6 +364,9 @@ const RESERVED_USERNAME_ERROR = "That username is reserved.";
 // to farm the first [early] slots. Kept in memory like every other relay
 // limit, so each isolate throttles the traffic it sees.
 const REGISTRATIONS_PER_IP = 3;
+// a mirror bucket is a whole room rather than one device, so it gets a
+// classroom-sized allowance instead of a household one
+const MIRROR_REGISTRATIONS_PER_IP = REGISTRATIONS_PER_IP * MIRROR_LIMIT_FACTOR;
 const REGISTRATION_WINDOW = 24 * 60 * 60;
 const REGISTRATION_LIMIT_ERROR =
   "Too many accounts created from this network. Try again tomorrow.";
@@ -396,6 +425,20 @@ const WORD_LIST_RETRY_MS = 60 * 1000;
 const WORD_LIST_TIMEOUT_MS = 8000;
 const WORD_LIST_CACHE_KEY =
   "https://enaid-filter-cache.workers.dev/filtered-word-lists/0.1.1";
+// The relay's own floor. If GitHub is unreachable there is nothing curated to
+// load, and failing open meant sixty seconds of unfiltered feed; these few
+// terms keep the worst of it blocked until the lists come back. Deliberately
+// short: a substring tier that is too broad misfires on ordinary words.
+const FALLBACK_BLANKET = [
+  "nigger",
+  "nigga",
+  "faggot",
+  "hitler",
+  "nazi",
+  "retard",
+  "tranny",
+];
+const FALLBACK_STANDALONE = ["rape", "porn", "nsfw"];
 
 // what this isolate has loaded: { blanket, standalone, loadedAt, ttl }
 let wordLists = null;
@@ -553,6 +596,40 @@ const SCHEMA = [
      updated_at INTEGER NOT NULL DEFAULT 0
    )`,
   `INSERT OR IGNORE INTO state_meta (id, version) VALUES (1, 0)`,
+  // one row per handle that keeps losing passcodes: a per-account throttle
+  // that does not depend on the address the guesses come from
+  `CREATE TABLE IF NOT EXISTS login_failures (
+     username TEXT PRIMARY KEY,
+     failures INTEGER NOT NULL DEFAULT 0,
+     locked_until INTEGER NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  // one row per account actually created, so the daily cap survives an isolate
+  // restart and can be enforced inside the INSERT itself
+  `CREATE TABLE IF NOT EXISTS registration_log (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     ip TEXT NOT NULL,
+     user_id INTEGER,
+     created_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_registration_log_ip
+     ON registration_log (ip, created_at)`,
+  // append-only moderator trail: who did what, to whom, and why
+  `CREATE TABLE IF NOT EXISTS mod_audit (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     actor_id INTEGER,
+     actor_username TEXT NOT NULL DEFAULT '',
+     action TEXT NOT NULL,
+     target TEXT NOT NULL,
+     reason TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M', 'now'))
+   )`,
+  // how far MIGRATIONS has been applied: a warm schema costs one tiny read
+  // instead of twenty-five failing ALTERs on every cold isolate
+  `CREATE TABLE IF NOT EXISTS schema_meta (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     version INTEGER NOT NULL DEFAULT 0
+   )`,
 ];
 
 // Columns added after the first release. Each runs once per isolate and fails
@@ -622,8 +699,12 @@ function fail(message, status = 400, code = "error", headers = {}) {
 // control characters would strip the ESC out of the SGR we just preserved.
 // The final class covers C0, DEL and C1; U+009B is an 8-bit CSI, so it is an
 // escape sequence even without a leading ESC.
+// Bidi overrides, zero-width joiners and line separators are not display
+// trivia: U+202E makes `[owner]` read in reverse, U+200B splits a blocked word
+// so the filter misses it, and U+2028 ends a line inside a one-line field.
+// They are stripped with the control characters, in the same pass.
 const UNSAFE_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]/g;
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-~]|\x1b|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]/g;
 const SGR_RE = /^\x1b\[[0-9;]*m$/;
 
 function sanitizeAnsi(value) {
@@ -965,7 +1046,8 @@ async function readToken(env, raw) {
 
 const rateBuckets = new Map();
 
-function rateLimit(key, { max, window }) {
+function rateLimit(key, limit) {
+  const { max, window } = widenRate(key, limit);
   const now = nowSeconds();
   let hits = rateBuckets.get(key);
   if (!hits) {
@@ -1010,7 +1092,70 @@ function tooMany(result, what) {
   );
 }
 
-function clientIp(request) {
+/** Whether this rate-limit key stands for a whole mirror, not one address. */
+function isMirrorBucket(key) {
+  return String(key ?? "").includes(MIRROR_BUCKET_MARK);
+}
+
+/** A mirror bucket holds a room, so its limit is the same one, widened once. */
+function widenRate(key, limit) {
+  if (!isMirrorBucket(key)) return limit;
+  return {
+    max: Math.max(
+      limit.max,
+      Math.round(limit.max * MIRROR_LIMIT_FACTOR),
+    ),
+    window: limit.window,
+  };
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(message),
+  );
+  return hex(new Uint8Array(signature));
+}
+
+/**
+ * The address a request is bucketed under.
+ *
+ * A mirror that proves itself with MIRROR_HMAC_SECRET forwards the address it
+ * actually saw, signed and timestamped, so every client behind it keeps its own
+ * bucket. An unsigned `x-mirror-client-ip` is never trusted -- the caller
+ * controls it -- but it does tell us the request came through a mirror, which
+ * is bucketed apart from the mirror's own address and widened rather than
+ * sharing one classroom-sized wall. Everything else falls back to what
+ * Cloudflare reports.
+ */
+async function clientIp(request, env) {
+  if (!request || !request.headers) return "unknown";
+  const offered = String(request.headers.get("x-mirror-client-ip") || "").trim();
+  const secret = String(env?.MIRROR_HMAC_SECRET || "");
+  if (offered) {
+    const stamp = String(request.headers.get("x-mirror-timestamp") || "").trim();
+    const signature = String(request.headers.get("x-mirror-sig") || "")
+      .trim()
+      .toLowerCase();
+    if (secret && stamp && signature && /^\d{1,12}$/.test(stamp)) {
+      const age = Math.abs(nowSeconds() - Number(stamp));
+      if (age <= MIRROR_HMAC_WINDOW_SECONDS) {
+        const expected = await hmacHex(secret, `${stamp}:${offered}`);
+        if (constantTimeEqual(expected, signature)) return offered;
+      }
+    }
+    // no secret configured yet, or the signature did not verify: keep the room
+    // in its own wider bucket instead of the mirror's single shared address
+    if (!secret) return `${MIRROR_BUCKET_MARK}${offered}`;
+  }
   const direct = request.headers.get("cf-connecting-ip");
   if (direct) return direct.trim();
   const forwarded = request.headers.get("x-forwarded-for") || "";
@@ -1023,39 +1168,117 @@ function isReservedHandle(handle) {
     String(handle || "")
       .trim()
       .replace(/^@/, "")
+      // a compatibility form (fullwidth `ａｄｍｉｎ`) is the same handle
+      .normalize("NFKC")
       .toLowerCase(),
   );
+}
+
+/** How many accounts this bucket may create in one window. */
+function registrationCap(key) {
+  return isMirrorBucket(key)
+    ? MIRROR_REGISTRATIONS_PER_IP
+    : REGISTRATIONS_PER_IP;
 }
 
 /**
  * Seconds this address must wait before creating another account, or null.
  *
- * Only real client addresses are counted: Cloudflare always sends one, and an
- * unattributable request (a direct handler call) is never capped.
+ * The count comes from the database, not from this isolate's memory: a restart
+ * used to hand an attacker a clean slate, and evicting a bucket did too. Only
+ * real client addresses are counted; an unattributable request (a direct
+ * handler call) is never capped.
  */
-function registrationWait(ip) {
-  const key = String(ip || "").trim();
-  if (!key || key === "unknown") return null;
-  const hits = rateBuckets.get(`register:${key}`);
-  if (!hits) return null;
+async function registrationWait(env, key) {
+  const bucket = String(key || "").trim();
+  if (!bucket || bucket === "unknown") return null;
   const now = nowSeconds();
-  while (hits.length && now - hits[0] >= REGISTRATION_WINDOW) hits.shift();
-  if (!hits.length) {
-    rateBuckets.delete(`register:${key}`);
-    return null;
-  }
-  if (hits.length < REGISTRATIONS_PER_IP) return null;
-  return Math.max(1, REGISTRATION_WINDOW - (now - hits[0]));
+  const [found] = await runBatch(env, [
+    {
+      sql: `SELECT COUNT(*) AS total, MIN(created_at) AS oldest
+              FROM registration_log
+             WHERE ip = ? AND created_at > ?`,
+      args: [bucket, now - REGISTRATION_WINDOW],
+    },
+  ]);
+  const row = found.rows[0] || {};
+  if (badgeCount(row.total) < registrationCap(bucket)) return null;
+  const oldest = badgeCount(row.oldest) || now;
+  const left = Math.min(REGISTRATION_WINDOW, REGISTRATION_WINDOW - (now - oldest));
+  return Math.max(1, left);
 }
 
 /** Count one account actually created from this address. */
-function recordRegistration(ip) {
-  const key = String(ip || "").trim();
-  if (!key || key === "unknown") return;
-  rateLimit(`register:${key}`, {
-    max: REGISTRATIONS_PER_IP,
-    window: REGISTRATION_WINDOW,
-  });
+async function recordRegistration(env, key, userId) {
+  const bucket = String(key || "").trim();
+  if (!bucket || bucket === "unknown") return;
+  await runBatch(env, [
+    {
+      sql: "INSERT INTO registration_log (ip, user_id, created_at) VALUES (?, ?, ?)",
+      args: [bucket, badgeCount(userId) || null, nowSeconds()],
+    },
+  ]);
+}
+
+/** Seconds a handle is still cooling down after repeated wrong passcodes. */
+async function loginCooldown(env, key) {
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT locked_until FROM login_failures WHERE username = ?",
+      args: [key],
+    },
+  ]);
+  const until = badgeCount(found.rows[0]?.locked_until);
+  return Math.max(0, until - nowSeconds());
+}
+
+/**
+ * Count one wrong passcode and return the seconds it now costs, or 0 below the
+ * threshold. The cooldown escalates with the streak and is capped, so a handle
+ * can be slowed down but never locked out for good by somebody else's guesses.
+ */
+async function recordLoginFailure(env, key) {
+  const now = nowSeconds();
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT failures FROM login_failures WHERE username = ?",
+      args: [key],
+    },
+  ]);
+  const failures = Math.min(
+    badgeCount(found.rows[0]?.failures) + 1,
+    LOGIN_FAILURE_LIMIT + 10,
+  );
+  const until =
+    failures >= LOGIN_FAILURE_LIMIT
+      ? now +
+        Math.min(
+          LOGIN_LOCK_MAX_SECONDS,
+          LOGIN_LOCK_BASE_SECONDS * 2 ** (failures - LOGIN_FAILURE_LIMIT),
+        )
+      : 0;
+  await runBatch(env, [
+    found.rows[0]
+      ? {
+          sql: `UPDATE login_failures
+                   SET failures = ?, locked_until = ?, updated_at = ?
+                 WHERE username = ?`,
+          args: [failures, until, now, key],
+        }
+      : {
+          sql: `INSERT INTO login_failures (username, failures, locked_until, updated_at)
+                VALUES (?, ?, ?, ?)`,
+          args: [key, failures, until, now],
+        },
+  ]);
+  return Math.max(0, until - now);
+}
+
+/** A correct passcode wipes the streak for that handle. */
+async function clearLoginFailures(env, key) {
+  await runBatch(env, [
+    { sql: "DELETE FROM login_failures WHERE username = ?", args: [key] },
+  ]);
 }
 
 // ------------------------------------------------------------ turso pipeline
@@ -1217,13 +1440,35 @@ async function runWrite(env, statements) {
 let schemaReady = null;
 
 async function applySchema(env) {
-  // migrations first: the schema indexes a column older tables do not have
-  for (const sql of MIGRATIONS) {
-    try {
-      await runBatch(env, [{ sql }]);
-    } catch (error) {
-      // duplicate column, or a database this is the first run against
+  // the marker table is created first, so a cold isolate can tell a database
+  // that already has every column from one this code has never seen
+  await runBatch(env, [
+    {
+      sql: `CREATE TABLE IF NOT EXISTS schema_meta (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              version INTEGER NOT NULL DEFAULT 0
+            )`,
+    },
+  ]);
+  const [meta] = await runBatch(env, [
+    { sql: "SELECT version FROM schema_meta WHERE id = 1" },
+  ]);
+  if (badgeCount(meta.rows[0]?.version) !== MIGRATIONS.length) {
+    // migrations first: the schema indexes a column older tables do not have
+    for (const sql of MIGRATIONS) {
+      try {
+        await runBatch(env, [{ sql }]);
+      } catch (error) {
+        // duplicate column, or a database this is the first run against
+      }
     }
+    await runBatch(env, [
+      {
+        sql: `INSERT INTO schema_meta (id, version) VALUES (1, ?)
+              ON CONFLICT(id) DO UPDATE SET version = ?`,
+        args: [MIGRATIONS.length, MIGRATIONS.length],
+      },
+    ]);
   }
   await runBatch(
     env,
@@ -1283,7 +1528,21 @@ function publicUser(row) {
     totp_last_step: _totpStep,
     ...rest
   } = row;
-  return { ...rest, has_github: badgeCount(row.github_id) > 0 };
+  const out = { ...rest, has_github: badgeCount(row.github_id) > 0 };
+  // somebody who set their status to offline has said they are not around:
+  // their heartbeat and activity stay out of the public snapshot
+  if (String(row.status || "").toLowerCase() === "offline") {
+    delete out.last_seen_at;
+    delete out.activity;
+  }
+  // portraits are the point of the app, but one 25k row times a hundred users
+  // is megabytes per snapshot; a clipped copy keeps the payload bounded
+  const avatar = String(row.ascii_avatar || "");
+  if (avatar.length > MAX_PUBLIC_AVATAR) {
+    out.ascii_avatar = avatar.slice(0, MAX_PUBLIC_AVATAR);
+    out.avatar_clipped = true;
+  }
+  return out;
 }
 
 // ------------------------------------------------------- presence / alerts
@@ -1409,7 +1668,9 @@ function foldLeet(value) {
  * substring tier, whose curated list is chosen to be safe to match anywhere.
  */
 function normalizeForFilter(value) {
-  return foldLeet(value).replace(/[^a-z0-9]+/g, "");
+  // NFKC first: fullwidth and compatibility forms of a blocked word are the
+  // same word, and a zero-width split has already been stripped by sanitizing
+  return foldLeet(String(value ?? "").normalize("NFKC")).replace(/[^a-z0-9]+/g, "");
 }
 
 /**
@@ -1563,9 +1824,9 @@ async function loadWordLists() {
     };
     await writeCachedWordLists(wordLists);
   } catch (error) {
+    // GitHub is unreachable: keep the built-in floor rather than failing open
     wordLists = {
-      blanket: [],
-      standalone: [],
+      ...splitTiers(FALLBACK_BLANKET, FALLBACK_STANDALONE),
       loadedAt: now,
       ttl: WORD_LIST_RETRY_MS,
     };
@@ -1940,12 +2201,63 @@ async function spendTotpCode(env, row, code, limitKey) {
   return { backup: remaining };
 }
 
+/**
+ * Prove the caller is the account's operator, not merely a token holder.
+ *
+ * A session token is enough for ordinary reads and writes. Changing how the
+ * account can be opened, or erasing it, also costs a credential the token
+ * cannot carry: the current passcode -- or, for a row locked to GitHub login,
+ * the verified github account it belongs to -- plus the 2fa code on top when
+ * a second factor is active.
+ */
+async function requireStepUp(env, me, body) {
+  const passcode = typeof body.passcode === "string" ? body.passcode : "";
+  const stored = String(me?.row?.passcode_hash || "");
+  let proven = false;
+  if (stored && passcode && passcode.length <= MAX_PASSCODE) {
+    proven = await verifyPasscode(passcode, stored);
+  }
+  if (!proven && badgeCount(me?.row?.github_id) > 0) {
+    // a github-created row has no passcode its operator ever typed, so the
+    // account it is locked to is the proof it can actually give
+    const raw =
+      typeof body.access_token === "string" ? body.access_token.trim() : "";
+    if (raw && raw.length <= GITHUB_TOKEN_MAX) {
+      try {
+        const profile = await githubProfile(raw);
+        proven = badgeCount(profile.id) === badgeCount(me.row.github_id);
+      } catch (error) {
+        proven = false;
+      }
+    }
+  }
+  if (!proven) return { error: fail(STEP_UP_ERROR, 403, "auth") };
+
+  if (badgeCount(me.row.totp_enabled) === 1) {
+    if (!normalizeTotpCode(body.totp_code)) {
+      return { error: fail("a 2fa code is required", 403, "auth") };
+    }
+    const spent = await spendTotpCode(
+      env,
+      me.row,
+      body.totp_code,
+      `2fa:${me.id}`,
+    );
+    if (spent.error) return spent.error;
+  }
+  return { ok: true };
+}
+
 async function beginTotpSetup(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
   if (badgeCount(me.row.totp_enabled) === 1) {
     return fail("2fa is already enabled -- disable it first", 409, "conflict");
   }
+  // starting setup changes how this account opens: a stolen session token
+  // alone must not be able to begin a second factor it then controls
+  const stepUp = await requireStepUp(env, me, body);
+  if (stepUp.error) return stepUp.error;
   // setup writes stay private: no feed cache version moves for them, and a
   // request loop cannot be turned into a shared-cache churn
   const limited = rateLimit(`totpsetup:${me.id}`, TWO_FACTOR_LIMIT);
@@ -1980,6 +2292,10 @@ async function confirmTotpSetup(env, body) {
   }
   const secret = String(me.row.totp_secret || "");
   if (!secret) return fail("start 2fa setup first", 409, "conflict");
+  // confirming turns the second factor on for good, and hands out the only
+  // copy of the backup codes: the same proof setup required
+  const stepUp = await requireStepUp(env, me, body);
+  if (stepUp.error) return stepUp.error;
 
   const limited = rateLimit(`2fa:${me.id}`, TWO_FACTOR_LIMIT);
   if (!limited.ok) return tooMany(limited, "2fa codes");
@@ -2045,9 +2361,11 @@ async function disableTotp(env, body) {
 
 async function loginOrRegister(env, body, request) {
   // reject rather than slice: a long handle must never be quietly trimmed
-  // into a different, existing account
-  const username = text(body.username).replace(/^@/, "");
-  const ip = request ? clientIp(request) : "";
+  // into a different, existing account. NFKC runs after the control and
+  // format characters are gone, so a compatibility form of a reserved handle
+  // is still that handle
+  const username = text(body.username).replace(/^@/, "").normalize("NFKC");
+  const ip = request ? await clientIp(request, env) : "";
   // a banned handle is refused before shape checks, so no casing slips past
   if (await usernameBanned(env, username)) {
     return fail(BANNED_USERNAME_ERROR, 403, "banned");
@@ -2070,6 +2388,18 @@ async function loginOrRegister(env, body, request) {
   if (row && githubOnlyLocked(row)) {
     return fail(GITHUB_LOCK_ERROR, 403, "locked");
   }
+  // a handle that keeps failing is throttled on its own, whatever address the
+  // guesses arrive from; the same answer is given whether or not the row has
+  // a passcode, so the throttle itself never confirms a handle exists
+  const failureKey = username.toLowerCase();
+  if (row && row.passcode_hash) {
+    const cooldown = await loginCooldown(env, failureKey);
+    if (cooldown > 0) {
+      return fail(LOGIN_COOLDOWN_ERROR, 429, "rate_limited", {
+        "retry-after": String(cooldown),
+      });
+    }
+  }
   const reserved = username.toLowerCase() === ownerHandle(env);
   let upgradedHash = null;
 
@@ -2087,7 +2417,7 @@ async function loginOrRegister(env, body, request) {
         "reserved",
       );
     }
-    const wait = registrationWait(ip);
+    const wait = await registrationWait(env, ip);
     if (wait !== null) {
       return fail(REGISTRATION_LIMIT_ERROR, 429, "rate_limited", {
         "retry-after": String(wait),
@@ -2095,21 +2425,44 @@ async function loginOrRegister(env, body, request) {
     }
     if (weakPasscode(passcode, username)) return fail(WEAK_PASSCODE_ERROR);
     const hash = await hashPasscode(passcode, randomHex(16));
+    // the cap is part of the INSERT: two requests racing the last slot cannot
+    // both win it, and a restarted isolate cannot hand out a fresh allowance
     const [inserted] = await runWrite(env, [
       {
         sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status)
-              VALUES (?, ?, ?, ?, ?, 'online')`,
-        args: [username, hash, "", NEW_AVATAR, "#7bd88f"],
+              SELECT ?, ?, ?, ?, ?, 'online'
+               WHERE (SELECT COUNT(*) FROM registration_log
+                       WHERE ip = ? AND created_at > ?) < ?`,
+        args: [
+          username,
+          hash,
+          "",
+          NEW_AVATAR,
+          "#7bd88f",
+          ip,
+          nowSeconds() - REGISTRATION_WINDOW,
+          registrationCap(ip),
+        ],
       },
     ]);
-    recordRegistration(ip);
+    if (Number(inserted.affected || 0) === 0) {
+      return fail(REGISTRATION_LIMIT_ERROR, 429, "rate_limited", {
+        "retry-after": String(REGISTRATION_WINDOW),
+      });
+    }
+    await recordRegistration(env, ip, inserted.lastInsertRowId);
     const [again] = await runBatch(env, [
       { sql: "SELECT * FROM users WHERE id = ?", args: [inserted.lastInsertRowId] },
     ]);
     row = again.rows[0];
   } else if (!row.passcode_hash) {
     // a handle without a passcode is claimable once -- except the reserved
-    // official handle, which must prove itself a different way
+    // official handle, which must prove itself a different way, and a staff or
+    // product handle, which registration already refuses: an empty hash must
+    // never be a way around the reserved list
+    if (isReservedHandle(username)) {
+      return fail(RESERVED_USERNAME_ERROR, 400, "reserved");
+    }
     if (reserved && !isOwnerRow(row)) {
       return fail(
         "that handle is reserved for the official account",
@@ -2131,6 +2484,12 @@ async function loginOrRegister(env, body, request) {
     row.passcode_hash = hash;
     row.token_version = claimedVersion;
   } else if (!(await verifyPasscode(passcode, row.passcode_hash))) {
+    const cooldown = await recordLoginFailure(env, failureKey);
+    if (cooldown > 0) {
+      return fail(LOGIN_COOLDOWN_ERROR, 429, "rate_limited", {
+        "retry-after": String(cooldown),
+      });
+    }
     return fail("passcode rejected for that handle", 403, "auth");
   } else if (passcodeNeedsRehash(row.passcode_hash)) {
     // upgrade a legacy single-SHA-256 hash now that the passcode is proven
@@ -2160,6 +2519,8 @@ async function loginOrRegister(env, body, request) {
     });
   }
   await runWrite(env, writes);
+  // a correct passcode wipes the streak for this handle
+  await clearLoginFailures(env, failureKey);
   row.status = "online";
 
   return json({
@@ -2222,7 +2583,8 @@ async function githubProfile(token) {
  * protected with a passcode is never hijacked.
  */
 async function githubLogin(env, body, request) {
-  const limited = rateLimit(`github:${clientIp(request)}`, GITHUB_LOGIN_LIMIT);
+  const ip = request ? await clientIp(request, env) : "";
+  const limited = rateLimit(`github:${ip}`, GITHUB_LOGIN_LIMIT);
   if (!limited.ok) return tooMany(limited, "github sign-in attempts");
 
   const raw = typeof body.access_token === "string" ? body.access_token.trim() : "";
@@ -2276,6 +2638,11 @@ async function githubLogin(env, body, request) {
             "conflict",
           );
         }
+        // a staff or product handle is never claimable, even when the row it
+        // names has no passcode: registration refuses it, so linking must too
+        if (isReservedHandle(profile.handle) && !ownerMatches) {
+          return fail(RESERVED_USERNAME_ERROR, 400, "reserved");
+        }
         const claimable =
           !row.passcode_hash || (isOwnerRow(row) && ownerMatches);
         if (!claimable) {
@@ -2304,7 +2671,7 @@ async function githubLogin(env, body, request) {
       if (!official && isReservedHandle(profile.handle)) {
         return fail(RESERVED_USERNAME_ERROR, 400, "reserved");
       }
-      const wait = registrationWait(clientIp(request));
+      const wait = await registrationWait(env, ip);
       if (wait !== null) {
         return fail(REGISTRATION_LIMIT_ERROR, 429, "rate_limited", {
           "retry-after": String(wait),
@@ -2313,7 +2680,9 @@ async function githubLogin(env, body, request) {
       const [inserted] = await runWrite(env, [
         {
           sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id, github_login)
-                VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)`,
+                SELECT ?, ?, ?, ?, ?, 'online', ?, ?, ?
+                 WHERE (SELECT COUNT(*) FROM registration_log
+                         WHERE ip = ? AND created_at > ?) < ?`,
           // a github account is never claimable by passcode: the stored hash is
           // one nobody knows, so only github opens this row again
           args: [
@@ -2325,10 +2694,18 @@ async function githubLogin(env, body, request) {
             official ? 1 : 0,
             profile.id,
             profile.handle,
+            ip,
+            nowSeconds() - REGISTRATION_WINDOW,
+            registrationCap(ip),
           ],
         },
       ]);
-      recordRegistration(clientIp(request));
+      if (Number(inserted.affected || 0) === 0) {
+        return fail(REGISTRATION_LIMIT_ERROR, 429, "rate_limited", {
+          "retry-after": String(REGISTRATION_WINDOW),
+        });
+      }
+      await recordRegistration(env, ip, inserted.lastInsertRowId);
       const [again] = await runBatch(env, [
         { sql: "SELECT * FROM users WHERE id = ?", args: [inserted.lastInsertRowId] },
       ]);
@@ -2667,7 +3044,10 @@ async function getState(env, body = {}, request = null) {
   // throttled before any Turso statement: a refresh flood must never drain the
   // daily Worker quota or the database's row reads
   if (request) {
-    const limited = rateLimit(`state:${clientIp(request)}`, STATE_LIMIT);
+    const limited = rateLimit(
+      `state:${await clientIp(request, env)}`,
+      STATE_LIMIT,
+    );
     if (!limited.ok) return tooMany(limited, "refreshes");
   }
   const shared = await loadSharedState(env);
@@ -2928,6 +3308,12 @@ async function updateProfile(env, body) {
     // never let a row without a github account lock itself out
     if (githubOnly === 1 && badgeCount(me.row.github_id) <= 0) {
       return fail("link a github account before locking passcode login");
+    }
+    // turning the lock on narrows how the account opens from then on, so the
+    // caller proves it is the operator and not just the token holder
+    if (githubOnly === 1 && badgeCount(me.row.github_only) !== 1) {
+      const stepUp = await requireStepUp(env, me, body);
+      if (stepUp.error) return stepUp.error;
     }
   }
 
@@ -3254,15 +3640,31 @@ async function banUser(env, body) {
   // yank rows first (the target's own presses and every press on its posts),
   // then the posts, the friendship edges both ways, and the account: no orphan
   // rows are left pointing at a user or post id that no longer exists
-  const reason = await normalizeModReason(
-    env,
-    body.reason,
-    DEFAULT_BAN_REASON,
-  );
+  // a ban is permanent and public: the reason is required, so the record (and
+  // the Wall of Shame) never says only "violated rules" because nobody asked
+  const offeredReason = text(body.reason)
+    .replace(/\s+/g, " ")
+    .slice(0, BAN_REASON_MAX)
+    .trim();
+  if (!offeredReason) return fail("a ban reason is required", 400, "reason");
+  const reason = await normalizeModReason(env, offeredReason, DEFAULT_BAN_REASON);
   // the wall is opt-in: a banned handle stays off it unless the operator says
   // otherwise, so a quiet ban still locks the handle for good
   const onWall = Number(body.on_wall_of_shame || 0) === 1 ? 1 : 0;
   await runWrite(env, [
+    {
+      // an append-only trail of who banned whom and why, which outlives both
+      // the account and a later unban
+      sql: `INSERT INTO mod_audit
+              (actor_id, actor_username, action, target, reason)
+            VALUES (?, ?, 'ban', ?, ?)`,
+      args: [
+        me.id,
+        String(me.row.username || ""),
+        String(target.username || "").toLowerCase(),
+        reason,
+      ],
+    },
     {
       // the handle outlives the row: record it, who issued the ban, why, and
       // whether it is public, before the account is removed
@@ -3892,6 +4294,10 @@ async function deleteAccount(env, body) {
   if (isOwnerRow(me.row)) {
     return fail("Owner account cannot be deleted from the client.", 403, "forbidden");
   }
+  // erasing the account is the most destructive action there is: a stolen
+  // session token alone must not be able to do it
+  const stepUp = await requireStepUp(env, me, body);
+  if (stepUp.error) return stepUp.error;
 
   // yanks and replies first, then messages and friendship edges, then the
   // posts, and finally the row: nothing is left pointing at a deleted id
@@ -3967,7 +4373,10 @@ async function bootstrapOwner(env, body, request) {
     return fail("owner bootstrap is not configured", 403, "forbidden");
   }
   if (request) {
-    const limited = rateLimit(`bootstrap:${clientIp(request)}`, BOOTSTRAP_LIMIT);
+    const limited = rateLimit(
+      `bootstrap:${await clientIp(request, env)}`,
+      BOOTSTRAP_LIMIT,
+    );
     if (!limited.ok) return tooMany(limited, "bootstrap attempts");
   }
 
@@ -3977,6 +4386,16 @@ async function bootstrapOwner(env, body, request) {
   const offered = typeof body.bootstrap === "string" ? body.bootstrap : "";
   if (!offered || !constantTimeEqual(offered, secret)) {
     return fail("invalid bootstrap token", 403, "forbidden");
+  }
+
+  // one owner is the whole point of this door: once a row carries the role the
+  // secret can never promote a second account, so a leaked bootstrap value is
+  // worthless from then on
+  const [owners] = await runBatch(env, [
+    { sql: "SELECT id FROM users WHERE is_owner = 1 LIMIT 1" },
+  ]);
+  if (owners.rows.length && !isOwnerRow(me.row)) {
+    return fail("owner bootstrap is already complete", 409, "conflict");
   }
 
   if (!isOwnerRow(me.row)) {
@@ -4040,12 +4459,18 @@ export default {
 
     // throttled before any work: an attacker gets nowhere without the database
     if (action === "login_or_register") {
-      const limited = rateLimit(`login:${clientIp(request)}`, LOGIN_LIMIT);
+      const limited = rateLimit(
+        `login:${await clientIp(request, env)}`,
+        LOGIN_LIMIT,
+      );
       if (!limited.ok) return tooMany(limited, "sign-in attempts");
     }
     // an appeal is unauthenticated, so the per-IP cap is its only speed bump
     if (action === "submit_appeal") {
-      const limited = rateLimit(`appeal:${clientIp(request)}`, APPEAL_LIMIT);
+      const limited = rateLimit(
+        `appeal:${await clientIp(request, env)}`,
+        APPEAL_LIMIT,
+      );
       if (!limited.ok) return tooMany(limited, "appeals");
     }
 
@@ -4131,6 +4556,7 @@ export {
   base32Decode,
   base32Encode,
   beginTotpSetup,
+  clientIp,
   computeBadges,
   confirmTotpSetup,
   consumeBackupCode,
@@ -4154,6 +4580,7 @@ export {
   bootstrapOwner,
   hasBlockedContent,
   hashPasscode,
+  isMirrorBucket,
   isReservedHandle,
   loginOrRegister,
   logout,

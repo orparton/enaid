@@ -542,6 +542,18 @@ def runnable_post(post: dict[str, Any] | None) -> bool:
     return bool(str(post.get("code_snippet") or "").strip())
 
 
+def sanitize_sandbox_scalar(value: Any, limit: int = 32) -> Any:
+    """A short non-text field from the sandbox: the exit code and the signal.
+
+    Numbers pass through unchanged; anything string-shaped loses escapes and
+    control characters before it is rendered beside the output, so a hostile
+    response cannot smuggle a terminal sequence in through `signal`.
+    """
+    if value is None or isinstance(value, (int, float)):
+        return value
+    return sanitize_text(str(value))[:limit]
+
+
 def sanitize_sandbox_output(value: Any, limit: int = SANDBOX_OUTPUT_LIMIT) -> str:
     """Keep SGR colour, drop every other escape, and cap the text."""
     text = str(value or "")
@@ -652,8 +664,8 @@ async def run_in_sandbox(language: str, code: str) -> dict[str, Any]:
         "ok": True,
         "stdout": sanitize_sandbox_output(run.get("stdout")),
         "stderr": sanitize_sandbox_output(run.get("stderr")),
-        "code": run.get("code"),
-        "signal": run.get("signal"),
+        "code": sanitize_sandbox_scalar(run.get("code")),
+        "signal": sanitize_sandbox_scalar(run.get("signal")),
         "language": data.get("language") or piston,
         "version": data.get("version") or "",
     }
@@ -762,15 +774,30 @@ def search_posts(
     return found
 
 
+FRAMES_FILE_SUFFIXES = (".js", ".txt", ".ansi", ".asc", ".text")
+
+
 def frames_from_file(raw: str) -> tuple[tuple[tuple[str, ...], ...], str]:
-    """Load frames from a typed path. Returns (frames, error message)."""
-    path = raw.strip().strip("\"'")
+    """Load frames from a typed path. Returns (frames, error message).
+
+    The box takes a local .js/.txt file or an http(s) URL and nothing else: a
+    ``file:`` or ``data:`` URL is refused instead of followed, a path carrying
+    control characters is rejected, and ``read_frames`` caps how much text one
+    paste can pull into memory.
+    """
+    path = str(raw or "").strip().strip("\"'")
     if not path:
         return (), "enter a .js or .txt path first"
+    if any(ord(char) < 32 for char in path):
+        return (), "that path carries control characters"
+    if not path.startswith(("http://", "https://")) and not path.lower().endswith(
+        FRAMES_FILE_SUFFIXES
+    ):
+        return (), "frames come from a .js/.txt file or an http(s) URL"
     try:
         frames = read_frames(path)
-    except OSError:
-        return (), f"cannot read {path}"
+    except OSError as exc:
+        return (), f"cannot read {path}: {exc}"
     if not frames:
         return (), f"no frames found in {path}"
     return frames, ""
@@ -1919,14 +1946,21 @@ class GitHubLoginModal(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class DeleteAccountModal(ModalScreen[bool]):
-    """Self-serve erasure needs the exact handle (or DELETE) typed out."""
+class DeleteAccountModal(ModalScreen[dict[str, Any] | None]):
+    """Self-serve erasure needs the exact handle (or DELETE) typed out.
+
+    Typing the handle is the acknowledgement; the current passcode (and the 2fa
+    code when the second factor is on) is the proof the relay requires, because
+    erasing an account is exactly what a stolen session token would be used
+    for.
+    """
 
     BINDINGS = [Binding("escape", "cancel", "cancel", show=False)]
 
-    def __init__(self, username: str) -> None:
+    def __init__(self, username: str, totp_enabled: bool = False) -> None:
         super().__init__()
         self.username = sanitize_text(username)
+        self.totp_enabled = bool(totp_enabled)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="delete-account", classes="modal"):
@@ -1949,6 +1983,25 @@ class DeleteAccountModal(ModalScreen[bool]):
                 classes="compact-input",
             )
             yield Static(
+                Text("current passcode  //  proves this is you"),
+                classes="field-label",
+            )
+            yield Input(
+                placeholder="current passcode",
+                password=True,
+                max_length=128,
+                id="delete-passcode",
+                classes="compact-input",
+            )
+            if self.totp_enabled:
+                yield Static(Text("2fa code"), classes="field-label")
+                yield Input(
+                    placeholder="6-digit code, or a backup code",
+                    max_length=12,
+                    id="delete-totp",
+                    classes="compact-input",
+                )
+            yield Static(
                 Text("enter: delete   esc: keep", style=MUTED),
                 classes="modal-hint",
             )
@@ -1962,15 +2015,29 @@ class DeleteAccountModal(ModalScreen[bool]):
     @on(Input.Submitted, "#delete-confirm")
     def confirm_typed(self, event: Input.Submitted) -> None:
         typed = sanitize_text(event.value).strip().lstrip("@")
-        if typed == "DELETE" or typed.casefold() == self.username.casefold():
-            self.dismiss(True)
+        if not (typed == "DELETE" or typed.casefold() == self.username.casefold()):
+            self.query_one(".modal-hint", Static).update(
+                Text("[!] type your exact username or DELETE", style=TEXT)
+            )
             return
-        self.query_one(".modal-hint", Static).update(
-            Text("[!] type your exact username or DELETE", style=TEXT)
-        )
+        passcode = self.query_one("#delete-passcode", Input).value
+        if not passcode:
+            self.query_one(".modal-hint", Static).update(
+                Text("[!] enter your current passcode", style=TEXT)
+            )
+            return
+        code = ""
+        if self.totp_enabled:
+            code = self.query_one("#delete-totp", Input).value.strip()
+            if not code:
+                self.query_one(".modal-hint", Static).update(
+                    Text("[!] enter your 2fa code", style=TEXT)
+                )
+                return
+        self.dismiss({"passcode": passcode, "totp_code": code or None})
 
     def action_cancel(self) -> None:
-        self.dismiss(False)
+        self.dismiss(None)
 
 
 class ConfirmDeleteModal(ModalScreen[bool]):
@@ -3261,7 +3328,7 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         self,
         user: dict[str, Any],
         on_linked: Callable[[dict[str, Any]], None] | None = None,
-        on_delete: Callable[[], None] | None = None,
+        on_delete: Callable[[str, str | None], None] | None = None,
     ) -> None:
         super().__init__()
         self.user = user
@@ -3336,31 +3403,33 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                     classes="github-toggle",
                 )
             else:
-                # linking a second identity costs the credential this account
-                # already has: the passcode, and the 2fa code on top of it
-                yield Static(
-                    Text("passcode  //  to prove it is you linking github"),
-                    classes="field-label",
-                )
-                yield Input(
-                    placeholder="current passcode",
-                    password=True,
-                    max_length=128,
-                    id="edit-link-passcode",
-                    classes="compact-input",
-                )
-                if self._totp:
-                    yield Static(Text("2fa code"), classes="field-label")
-                    yield Input(
-                        placeholder="6-digit code, or a backup code",
-                        max_length=12,
-                        id="edit-link-code",
-                        classes="compact-input",
-                    )
                 yield ActionLabel(
                     "[ link github ]",
                     widget_id="edit-github",
                     classes="github-button",
+                )
+            # the credential this account already has: linking a second
+            # identity, turning the github-only lock on, starting 2fa and
+            # erasing the account all cost the passcode, and the 2fa code on
+            # top of it when the second factor is on
+            yield Static(
+                Text("passcode  //  proves it is you for security changes"),
+                classes="field-label",
+            )
+            yield Input(
+                placeholder="current passcode",
+                password=True,
+                max_length=128,
+                id="edit-link-passcode",
+                classes="compact-input",
+            )
+            if self._totp:
+                yield Static(Text("2fa code"), classes="field-label")
+                yield Input(
+                    placeholder="6-digit code, or a backup code",
+                    max_length=12,
+                    id="edit-link-code",
+                    classes="compact-input",
                 )
             # optional second factor for passcode sign-in; the setup card owns
             # the secret, this card only flips between enable and disable
@@ -3384,18 +3453,23 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
 
     @on(ActionLabel.Pressed, "#edit-delete")
     def delete_button_pressed(self, event: ActionLabel.Pressed) -> None:
-        """Typing the handle is the second key before anything is erased."""
+        """Typing the handle plus the passcode is the second key."""
         event.stop()
         self.app.push_screen(
-            DeleteAccountModal(str(self.user.get("username") or "")),
+            DeleteAccountModal(
+                str(self.user.get("username") or ""), totp_enabled=self._totp
+            ),
             self._after_delete_confirm,
         )
 
-    def _after_delete_confirm(self, confirmed: bool | None) -> None:
-        if not confirmed:
+    def _after_delete_confirm(self, details: dict[str, Any] | None) -> None:
+        if not details:
             return
         if self.on_delete is not None:
-            self.on_delete()
+            self.on_delete(
+                str(details.get("passcode") or ""),
+                details.get("totp_code") or None,
+            )
         self.dismiss(None)
 
     def on_mount(self) -> None:
@@ -3504,9 +3578,20 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             self.run_worker(self._begin_totp(SetupTotpModal), group="totp")
 
     async def _begin_totp(self, modal: Any) -> None:
-        """Ask the backend for a fresh secret, then show it with its URI."""
+        """Ask the backend for a fresh secret, then show it with its URI.
+
+        Starting 2fa changes how the account opens, so the passcode typed into
+        this card travels with the request; the relay refuses to mint a secret
+        without it.
+        """
+        passcode, code = self._link_code()
+        if not passcode:
+            self._error("enter your current passcode to set up 2fa")
+            return
         try:
-            setup = await self.app.db.begin_totp_setup(int(self.user["id"]))
+            setup = await self.app.db.begin_totp_setup(
+                int(self.user["id"]), passcode=passcode, totp_code=code or None
+            )
         except (EnaidError, sqlite3.Error) as exc:
             self._error(str(exc))
             return
@@ -3516,6 +3601,8 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                 int(self.user["id"]),
                 str(setup.get("secret") or ""),
                 str(setup.get("otpauth_uri") or ""),
+                passcode=passcode,
+                totp_code=code or None,
             ),
             self._after_totp,
         )
@@ -3582,6 +3669,18 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         }
         if self._linked:
             result["github_only"] = 1 if self._github_only else 0
+            was_locked = int(self.user.get("github_only") or 0) == 1
+            if self._github_only and not was_locked:
+                # narrowing how the account opens is a step-up change
+                passcode, code = self._link_code()
+                if not passcode:
+                    self._error(
+                        "enter your current passcode to lock the account to github"
+                    )
+                    return
+                result["passcode"] = passcode
+                if code:
+                    result["totp_code"] = code
         self.dismiss(result)
 
     def action_cancel(self) -> None:

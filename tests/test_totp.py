@@ -414,14 +414,19 @@ class TwoFactorUiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_profile_card_opens_the_setup_with_its_key(self):
         from textual.app import App
+        from textual.widgets import Input
 
         import main
 
         backend = self.backend
 
         class FakeDb:
-            async def begin_totp_setup(self, user_id):
-                return await backend.begin_totp_setup(user_id)
+            async def begin_totp_setup(
+                self, user_id, *, passcode=None, totp_code=None
+            ):
+                return await backend.begin_totp_setup(
+                    user_id, passcode=passcode, totp_code=totp_code
+                )
 
         class ProfileApp(App):
             CSS_PATH = str(Path(__file__).resolve().parent.parent / "enaid.tcss")
@@ -450,6 +455,12 @@ class TwoFactorUiTests(unittest.IsolatedAsyncioTestCase):
 
             from modals import SetupTotpModal
 
+            # starting 2fa is a step-up change: the card asks for the passcode
+            await modal._begin_totp(SetupTotpModal)
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, SetupTotpModal)
+
+            modal.query_one("#edit-link-passcode", Input).value = "secret2"
             await modal._begin_totp(SetupTotpModal)
             await pilot.pause()
 

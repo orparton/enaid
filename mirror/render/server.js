@@ -14,12 +14,22 @@
  * in public/index.html, and `GET /healthz` answers Render's health check so a
  * sleeping instance is woken by the platform rather than by a login.
  *
- * The forward is transparent: the JSON body (action, token, payload) and the
- * caller's X-Forwarded-For go upstream unchanged, and the relay's status and
- * body come back untouched. No secret lives here -- the mirror holds no Turso
- * credentials and cannot read a token beyond passing it through.
+ * Client address: the relay rate-limits per address, but a mirror strips the
+ * caller's one down to its own, so a whole school would share a single bucket.
+ * This service forwards the address it actually saw in `x-mirror-client-ip`,
+ * signed with MIRROR_HMAC_SECRET over `<timestamp>:<address>` and accompanied
+ * by `x-mirror-timestamp`/`x-mirror-sig`. Set the identical secret on the
+ * Worker and here, and every client behind this mirror keeps its own bucket.
+ * Without the secret the address is still forwarded, unsigned, and the relay
+ * puts the room in a separate, wider bucket instead of trusting it.
+ *
+ * The forward is otherwise transparent: the JSON body (action, token, payload)
+ * and the relay's status and body pass through untouched. No database secret
+ * lives here -- the mirror holds no Turso credentials and cannot read a token
+ * beyond passing it through.
  */
 
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
@@ -29,6 +39,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const UPSTREAM = (
   process.env.ENAID_RELAY_UPSTREAM || "https://enaid.orparton.com"
 ).replace(/\/+$/, "");
+const MIRROR_SECRET = String(process.env.MIRROR_HMAC_SECRET || "");
 const PORT = Number(process.env.PORT) || 3000;
 // One action is a login, a post or a page of the feed; anything past this is
 // not the relay's protocol, so the body is refused instead of buffered blindly.
@@ -50,6 +61,31 @@ try {
 function sendJson(response, status, payload, extra = {}) {
   response.writeHead(status, { ...JSON_HEADERS, ...extra });
   response.end(JSON.stringify(payload));
+}
+
+/** The address this request came from: Render's header, then the socket. */
+function clientAddress(request) {
+  const forwarded = String(request.headers["x-forwarded-for"] || "");
+  const first = forwarded.split(",")[0].trim();
+  if (first) return first;
+  return String(request.socket?.remoteAddress || "").trim();
+}
+
+/** Identity headers for the relay: the caller's address, signed when we can. */
+function mirrorHeaders(clientIp) {
+  const headers = { "content-type": "application/json" };
+  if (clientIp) headers["x-forwarded-for"] = clientIp;
+  if (!clientIp) return headers;
+  headers["x-mirror-client-ip"] = clientIp;
+  if (MIRROR_SECRET) {
+    // seconds, not milliseconds: the relay accepts a one-minute window
+    const stamp = String(Math.floor(Date.now() / 1000));
+    headers["x-mirror-timestamp"] = stamp;
+    headers["x-mirror-sig"] = createHmac("sha256", MIRROR_SECRET)
+      .update(`${stamp}:${clientIp}`)
+      .digest("hex");
+  }
+  return headers;
 }
 
 function readBody(request) {
@@ -79,12 +115,7 @@ async function forward(request, response) {
     return;
   }
 
-  const headers = { "content-type": "application/json" };
-  const forwarded =
-    request.headers["x-forwarded-for"] || request.socket.remoteAddress;
-  if (forwarded) {
-    headers["x-forwarded-for"] = forwarded;
-  }
+  const headers = mirrorHeaders(clientAddress(request));
 
   try {
     const upstream = await fetch(UPSTREAM, {

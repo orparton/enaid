@@ -1341,13 +1341,19 @@ class MainScreen(Screen):
             return
         self.run_worker(self._save_profile(result), group="profile")
 
-    def _delete_account(self) -> None:
-        """The [ EDIT PROFILE ] card confirmed: erase this operator for good."""
-        self.run_worker(self._purge_account(), group="profile")
+    def _delete_account(self, passcode: str = "", totp_code: str | None = None) -> None:
+        """The [ EDIT PROFILE ] card confirmed: erase this operator for good.
 
-    async def _purge_account(self) -> None:
+        The passcode (and the 2fa code when one is set) rides along: the relay
+        deletes nothing on a session token alone.
+        """
+        self.run_worker(self._purge_account(passcode, totp_code), group="profile")
+
+    async def _purge_account(self, passcode: str, totp_code: str | None) -> None:
         try:
-            await self.app.db.delete_account(self.app.operator["id"])
+            await self.app.db.delete_account(
+                self.app.operator["id"], passcode=passcode, totp_code=totp_code
+            )
         except (EnaidError, sqlite3.Error) as exc:
             self.flash(f"account not deleted: {exc}")
             return
@@ -1382,6 +1388,11 @@ class MainScreen(Screen):
         }
         if result.get("github_only") is not None:
             fields["github_only"] = result["github_only"]
+        # the proof collected on the card, when the change needed one
+        if result.get("passcode"):
+            fields["passcode"] = result["passcode"]
+        if result.get("totp_code"):
+            fields["totp_code"] = result["totp_code"]
         try:
             await db.update_profile(self.app.operator["id"], **fields)
         except EnaidError as exc:
