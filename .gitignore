@@ -9,3 +9,5 @@ __pycache__/
 !.env.example
 .DS_Store
 relay/.wrangler/
+# screen recordings never belong in the repo
+*.avi

@@ -165,6 +165,11 @@ NEW_OPERATOR_BIO = ""
 # The public relay a fresh clone talks to when nothing is configured: the
 # Cloudflare Worker in relay/, served on the orparton.com custom domain.
 DEFAULT_API_URL = "https://enaid.orparton.com"
+# Optional mirror for networks that block orparton.com or *.workers.dev (many
+# school filters do). Set ENAID_RELAY_FALLBACK_URL to a deployed proxy from
+# mirror/vercel/: the client stays on the primary until a connection or TLS
+# error, then sends the rest of the session to the mirror.
+RELAY_FALLBACK_ENV = "ENAID_RELAY_FALLBACK_URL"
 # The reserved official handle. Matching it never grants [owner]: the amber
 # badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
 # relay's ENAID_OWNER_BOOTSTRAP. A fresh registration of it is refused.
@@ -5314,19 +5319,61 @@ class RelayBackend(StateBackend):
 
     mode = "relay"
 
-    def __init__(self, api_url: str, timeout: float = 12.0) -> None:
+    def __init__(
+        self,
+        api_url: str,
+        timeout: float = 12.0,
+        fallback_url: str | None = None,
+    ) -> None:
         super().__init__()
         if httpx is None:  # pragma: no cover
             raise EnaidError("httpx is required for relay mode: pip install httpx")
         self.api_url = api_url.rstrip("/")
+        # A second relay reached only after the first cannot be connected to:
+        # `ENAID_RELAY_FALLBACK_URL`, or anything passed in directly. The same
+        # URL twice is dropped so a failed POST is never retried against itself.
+        self.fallback_url = (fallback_url or "").strip().rstrip("/") or None
+        if self.fallback_url == self.api_url:
+            self.fallback_url = None
+        self._active_url = self.api_url
         self._state_version: int | None = None
         self._client = _httpx_client(timeout)
 
     @property
+    def using_fallback(self) -> bool:
+        """Whether this session has moved to the mirror after a failed connect."""
+        return self._active_url != self.api_url
+
+    @property
     def label(self) -> str:
         """The login screen shows exactly which relay is receiving the login."""
-        host = urlsplit(self.api_url).hostname or self.api_url
-        return f"relay {host}"
+        host = urlsplit(self._active_url).hostname or self._active_url
+        suffix = " (mirror)" if self.using_fallback else ""
+        return f"relay {host}{suffix}"
+
+    async def _post(self, body: dict[str, Any]) -> Any:
+        """POST one action, trying the mirror only when the primary is blocked.
+
+        A filtered host fails at the connect, DNS or TLS stage, which is what
+        this catches. An error *status* still means the relay answered, so it
+        is handed back untouched and never diverts traffic to the mirror. Once
+        the mirror answers, the rest of the session stays there; if it stops
+        answering, the next call tries the primary again.
+        """
+        targets = [self._active_url]
+        for url in (self.api_url, self.fallback_url):
+            if url and url not in targets:
+                targets.append(url)
+        last_error: Exception | None = None
+        for url in targets:
+            try:
+                response = await self._client.post(url, json=body)
+            except Exception as exc:  # connection, DNS, proxy or TLS failure
+                last_error = exc
+                continue
+            self._active_url = url
+            return response
+        raise EnaidError(f"relay unreachable ({type(last_error).__name__})")
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -5342,10 +5389,7 @@ class RelayBackend(StateBackend):
             body["token"] = self._token
         body.update(payload)
 
-        try:
-            response = await self._client.post(self.api_url, json=body)
-        except Exception as exc:
-            raise EnaidError(f"relay unreachable ({type(exc).__name__})") from exc
+        response = await self._post(body)
 
         try:
             data = response.json()
@@ -6254,10 +6298,13 @@ def configure(
         _OWNER_GITHUB_ID = parsed_owner_id
 
     api_url = (env.get("ENAID_API_URL") or "").strip()
+    fallback_url = (env.get(RELAY_FALLBACK_ENV) or "").strip()
     db_url = (env.get("TURSO_DB_URL") or "").strip()
     token = (env.get("TURSO_AUTH_TOKEN") or "").strip()
     if api_url:
         api_url = _remote_url(api_url, "ENAID_API_URL", ("https", "http"))
+    if fallback_url:
+        fallback_url = _remote_url(fallback_url, RELAY_FALLBACK_ENV, ("https", "http"))
     if db_url:
         db_url = _remote_url(
             db_url, "TURSO_DB_URL", ("libsql", "https", "wss", "http", "ws")
@@ -6272,14 +6319,14 @@ def configure(
     if offline:
         return Database(SQLiteBackend(DB_PATH))
     if api_url:
-        return Database(RelayBackend(api_url))
+        return Database(RelayBackend(api_url, fallback_url=fallback_url))
     if db_url and token:
         return Database(TursoBackend(db_url, token))
     if db_url or token:
         raise EnaidError("set both TURSO_DB_URL and TURSO_AUTH_TOKEN, or neither")
 
     # Nothing configured: a fresh clone joins the shared public network.
-    return Database(RelayBackend(DEFAULT_API_URL))
+    return Database(RelayBackend(DEFAULT_API_URL, fallback_url=fallback_url))
 
 
 # -------------------------------------------------------------------- avatars
