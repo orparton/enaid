@@ -176,6 +176,8 @@ const CHAT_RATE = { max: 20, window: 60 };
 // the screen polls every 2.5s while it is open, so twenty-four reads a minute
 // is normal traffic; the ceiling only stops a flood
 const CHAT_READ_LIMIT = { max: 90, window: 60 };
+// a [mod] only removes a line now and then, so a tight cap costs nothing real
+const CHAT_MOD_LIMIT = { max: 20, window: 60 };
 const CHAT_ACTION = "/me ";
 // A client refreshes last_seen_at at most once per window, so a five-second
 // poll still costs one write every half minute per operator.
@@ -321,6 +323,9 @@ const DM_RATE = { max: 30, window: 300 };
 const MARK_READ_LIMIT = { max: 30, window: 60 };
 const FRIEND_LIMIT = { max: 60, window: 60 };
 const BOOTSTRAP_LIMIT = { max: 5, window: 300 };
+// six profile edits per ten minutes: a save is rare, and every real one makes
+// every other client re-read the feed
+const PROFILE_RATE = { max: 6, window: 600 };
 // a wrong code is an online guess at six digits: ten tries a minute is plenty
 const TWO_FACTOR_LIMIT = { max: 10, window: 60 };
 // a client only needs one read every 10s; 20 a minute still leaves room for
@@ -328,13 +333,10 @@ const TWO_FACTOR_LIMIT = { max: 10, window: 60 };
 const STATE_LIMIT = { max: 20, window: 60 };
 const MAX_RATE_BUCKETS = 4096;
 
-// A classroom or office reaching the relay through a mirror arrives from one
-// address. Until MIRROR_HMAC_SECRET lets the relay verify who is really behind
-// it, those requests share one bucket that is named apart from the plain
-// address and widened, so thirty students do not trip the three-accounts-a-day
-// or twenty-refreshes-a-minute wall meant for one device.
-const MIRROR_BUCKET_MARK = "mirror~";
-const MIRROR_LIMIT_FACTOR = 12;
+// A mirror (a proxy deployment) may forward the address it saw, but only when
+// it signs that address with MIRROR_HMAC_SECRET. Without a valid signature the
+// relay buckets the request under the address Cloudflare reports, so a caller
+// can never choose the bucket its traffic is counted in.
 const MIRROR_HMAC_WINDOW_SECONDS = 60;
 
 // A wrong passcode is counted per handle, not only per address: spreading
@@ -386,9 +388,6 @@ const RESERVED_USERNAME_ERROR = "That username is reserved.";
 // to farm the first [early] slots. Kept in memory like every other relay
 // limit, so each isolate throttles the traffic it sees.
 const REGISTRATIONS_PER_IP = 3;
-// a mirror bucket is a whole room rather than one device, so it gets a
-// classroom-sized allowance instead of a household one
-const MIRROR_REGISTRATIONS_PER_IP = REGISTRATIONS_PER_IP * MIRROR_LIMIT_FACTOR;
 const REGISTRATION_WINDOW = 24 * 60 * 60;
 const REGISTRATION_LIMIT_ERROR =
   "Too many accounts created from this network. Try again tomorrow.";
@@ -697,6 +696,8 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN totp_backup_hashes TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN totp_last_step INTEGER DEFAULT 0`,
   `ALTER TABLE state_meta ADD COLUMN last_chat_id INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN profile_writes INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN profile_window_start INTEGER NOT NULL DEFAULT 0`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -1084,7 +1085,7 @@ async function readToken(env, raw) {
 const rateBuckets = new Map();
 
 function rateLimit(key, limit) {
-  const { max, window } = widenRate(key, limit);
+  const { max, window } = limit;
   const now = nowSeconds();
   let hits = rateBuckets.get(key);
   if (!hits) {
@@ -1129,23 +1130,6 @@ function tooMany(result, what) {
   );
 }
 
-/** Whether this rate-limit key stands for a whole mirror, not one address. */
-function isMirrorBucket(key) {
-  return String(key ?? "").includes(MIRROR_BUCKET_MARK);
-}
-
-/** A mirror bucket holds a room, so its limit is the same one, widened once. */
-function widenRate(key, limit) {
-  if (!isMirrorBucket(key)) return limit;
-  return {
-    max: Math.max(
-      limit.max,
-      Math.round(limit.max * MIRROR_LIMIT_FACTOR),
-    ),
-    window: limit.window,
-  };
-}
-
 async function hmacHex(secret, message) {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -1165,33 +1149,28 @@ async function hmacHex(secret, message) {
 /**
  * The address a request is bucketed under.
  *
- * A mirror that proves itself with MIRROR_HMAC_SECRET forwards the address it
- * actually saw, signed and timestamped, so every client behind it keeps its own
- * bucket. An unsigned `x-mirror-client-ip` is never trusted -- the caller
- * controls it -- but it does tell us the request came through a mirror, which
- * is bucketed apart from the mirror's own address and widened rather than
- * sharing one classroom-sized wall. Everything else falls back to what
- * Cloudflare reports.
+ * Only a mirror that signs the address it saw with MIRROR_HMAC_SECRET may
+ * choose the bucket, and only inside a short timestamp window. Without that
+ * proof the header is a caller-supplied string, so the relay ignores it and
+ * uses the address Cloudflare reports -- otherwise one attacker could pick a
+ * new bucket for every request and never meet a limit.
  */
 async function clientIp(request, env) {
   if (!request || !request.headers) return "unknown";
   const offered = String(request.headers.get("x-mirror-client-ip") || "").trim();
   const secret = String(env?.MIRROR_HMAC_SECRET || "");
-  if (offered) {
+  if (offered && secret) {
     const stamp = String(request.headers.get("x-mirror-timestamp") || "").trim();
     const signature = String(request.headers.get("x-mirror-sig") || "")
       .trim()
       .toLowerCase();
-    if (secret && stamp && signature && /^\d{1,12}$/.test(stamp)) {
+    if (stamp && signature && /^\d{1,12}$/.test(stamp)) {
       const age = Math.abs(nowSeconds() - Number(stamp));
       if (age <= MIRROR_HMAC_WINDOW_SECONDS) {
         const expected = await hmacHex(secret, `${stamp}:${offered}`);
         if (constantTimeEqual(expected, signature)) return offered;
       }
     }
-    // no secret configured yet, or the signature did not verify: keep the room
-    // in its own wider bucket instead of the mirror's single shared address
-    if (!secret) return `${MIRROR_BUCKET_MARK}${offered}`;
   }
   const direct = request.headers.get("cf-connecting-ip");
   if (direct) return direct.trim();
@@ -1209,13 +1188,6 @@ function isReservedHandle(handle) {
       .normalize("NFKC")
       .toLowerCase(),
   );
-}
-
-/** How many accounts this bucket may create in one window. */
-function registrationCap(key) {
-  return isMirrorBucket(key)
-    ? MIRROR_REGISTRATIONS_PER_IP
-    : REGISTRATIONS_PER_IP;
 }
 
 /**
@@ -1239,7 +1211,7 @@ async function registrationWait(env, key) {
     },
   ]);
   const row = found.rows[0] || {};
-  if (badgeCount(row.total) < registrationCap(bucket)) return null;
+  if (badgeCount(row.total) < REGISTRATIONS_PER_IP) return null;
   const oldest = badgeCount(row.oldest) || now;
   const left = Math.min(REGISTRATION_WINDOW, REGISTRATION_WINDOW - (now - oldest));
   return Math.max(1, left);
@@ -1322,10 +1294,21 @@ const chatStamps = new Map();
 function chatCooldown(key) {
   const now = Date.now();
   if (chatStamps.size >= MAX_RATE_BUCKETS) {
+    // drop the aged-out stamps first, then the single oldest one: clearing the
+    // whole map would hand an attacker a clean cooldown for every handle
+    let oldestKey = null;
+    let oldestAt = Infinity;
     for (const [stampKey, at] of chatStamps) {
-      if (now - at >= CHAT_COOLDOWN_MS) chatStamps.delete(stampKey);
+      if (now - at >= CHAT_COOLDOWN_MS) {
+        chatStamps.delete(stampKey);
+      } else if (at < oldestAt) {
+        oldestAt = at;
+        oldestKey = stampKey;
+      }
     }
-    if (chatStamps.size >= MAX_RATE_BUCKETS) chatStamps.clear();
+    if (chatStamps.size >= MAX_RATE_BUCKETS && oldestKey !== null) {
+      chatStamps.delete(oldestKey);
+    }
   }
   const last = chatStamps.get(key) || 0;
   const wait = CHAT_COOLDOWN_MS - (now - last);
@@ -1760,10 +1743,38 @@ function foldLeet(value) {
  * `badword` land on the same compact string. Lossy on purpose: this is the
  * substring tier, whose curated list is chosen to be safe to match anywhere.
  */
+const HOMOGLYPHS = {
+  // cyrillic letters that print like latin ones
+  "\u0430": "a", "\u0432": "b", "\u0435": "e", "\u0451": "e", "\u043a": "k",
+  "\u043c": "m", "\u043d": "h", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+  "\u0442": "t", "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0458": "j",
+  "\u04bb": "h", "\u0501": "d", "\u0261": "g", "\u04cf": "l", "\u0455": "s",
+  // greek letters that print like latin ones
+  "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+  "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u",
+  "\u03c7": "x",
+};
+
+/**
+ * Fold letters that look like latin ones back to latin, so a word spelled with
+ * cyrillic or greek lookalikes matches the same blocked term as plain ascii.
+ */
+function foldHomoglyphs(value) {
+  let mapped = "";
+  for (const character of String(value ?? "")) {
+    mapped += HOMOGLYPHS[character] ?? character;
+  }
+  return mapped;
+}
+
 function normalizeForFilter(value) {
   // NFKC first: fullwidth and compatibility forms of a blocked word are the
-  // same word, and a zero-width split has already been stripped by sanitizing
-  return foldLeet(String(value ?? "").normalize("NFKC")).replace(/[^a-z0-9]+/g, "");
+  // same word, and a zero-width split has already been stripped by sanitizing.
+  // The lookalike fold comes next, before the non-ascii strip, so `rаpe`
+  // cannot pass as a word the filter has never seen.
+  return foldLeet(
+    foldHomoglyphs(String(value ?? "").normalize("NFKC")),
+  ).replace(/[^a-z0-9]+/g, "");
 }
 
 /**
@@ -1772,8 +1783,7 @@ function normalizeForFilter(value) {
  * being read as the letter `i`.
  */
 function tokensForFilter(value) {
-  return String(value ?? "")
-    .toLowerCase()
+  return foldHomoglyphs(String(value ?? "").toLowerCase())
     .split(/[^a-z0-9]+/)
     .map((token) => {
       let mapped = "";
@@ -2534,7 +2544,7 @@ async function loginOrRegister(env, body, request) {
           "#7bd88f",
           ip,
           nowSeconds() - REGISTRATION_WINDOW,
-          registrationCap(ip),
+          REGISTRATIONS_PER_IP,
         ],
       },
     ]);
@@ -2789,7 +2799,7 @@ async function githubLogin(env, body, request) {
             profile.handle,
             ip,
             nowSeconds() - REGISTRATION_WINDOW,
-            registrationCap(ip),
+            REGISTRATIONS_PER_IP,
           ],
         },
       ]);
@@ -3358,6 +3368,12 @@ async function updateProfile(env, body) {
   const suspended = suspensionResponse(me.row);
   if (suspended) return suspended;
 
+  // a profile edit is cheap for the caller and costly for every client that
+  // re-reads the feed, so it is capped in memory here and in the row itself
+  // below: the row outlives one isolate, the map does not
+  const limited = rateLimit(`profile:${me.id}`, PROFILE_RATE);
+  if (!limited.ok) return tooMany(limited, "profile updates");
+
   let bio = null;
   let avatar = null;
   let accent = null;
@@ -3410,6 +3426,26 @@ async function updateProfile(env, body) {
     }
   }
 
+  const now = nowSeconds();
+  const windowStart = badgeCount(me.row.profile_window_start);
+  const openWindow = windowStart > 0 && now - windowStart < PROFILE_RATE.window;
+  if (openWindow && badgeCount(me.row.profile_writes) >= PROFILE_RATE.max) {
+    return tooMany(
+      { retryAfter: Math.max(1, windowStart + PROFILE_RATE.window - now) },
+      "profile updates",
+    );
+  }
+
+  // a save that changes nothing is not a new generation: the row is left
+  // alone, so no client re-reads the whole feed for it
+  const same =
+    (bio === null || bio === String(me.row.bio ?? "")) &&
+    (avatar === null || avatar === String(me.row.ascii_avatar ?? "")) &&
+    (accent === null || accent === String(me.row.accent_color ?? "")) &&
+    (status === null || status === String(me.row.status ?? "")) &&
+    (githubOnly === null || githubOnly === badgeCount(me.row.github_only));
+  if (same) return json({ ok: true, user: privateUser(me.row) });
+
   await runWrite(env, [
     {
       sql: `UPDATE users SET
@@ -3417,9 +3453,20 @@ async function updateProfile(env, body) {
               ascii_avatar = COALESCE(?, ascii_avatar),
               accent_color = COALESCE(?, accent_color),
               status = COALESCE(?, status),
-              github_only = COALESCE(?, github_only)
+              github_only = COALESCE(?, github_only),
+              profile_writes = ?,
+              profile_window_start = ?
             WHERE id = ?`,
-      args: [bio, avatar, accent, status, githubOnly, me.id],
+      args: [
+        bio,
+        avatar,
+        accent,
+        status,
+        githubOnly,
+        openWindow ? badgeCount(me.row.profile_writes) + 1 : 1,
+        openWindow ? windowStart : now,
+        me.id,
+      ],
     },
   ]);
 
@@ -3636,6 +3683,9 @@ async function pinPost(env, body) {
   if (!isModeratorRow(me.row)) {
     return fail("only an [owner] or [mod] can pin a post", 403, "forbidden");
   }
+  // a suspension takes the power away with the voice
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const postId = Number(body.post_id);
   if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
@@ -3664,6 +3714,9 @@ async function pinPost(env, body) {
 async function deletePost(env, body) {
   const me = await currentUser(env, body.token);
   if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  // a suspended [mod] keeps no moderation power until the mute ends
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const postId = Number(body.post_id);
   if (!Number.isInteger(postId) || postId <= 0) return fail("post_id is required");
@@ -3706,6 +3759,8 @@ async function banUser(env, body) {
   if (!isModeratorRow(me.row)) {
     return fail("only an [owner] or [mod] can ban a user", 403, "forbidden");
   }
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const targetId = Number(body.user_id ?? body.target_id);
   if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
@@ -3813,6 +3868,9 @@ async function banUser(env, body) {
                OR post_id IN (SELECT id FROM posts WHERE user_id = ?)`,
       args: [targetId, targetId],
     },
+    // the banned account leaves the room with its lines, so a ban is not
+    // only a lock on the next sign-in
+    { sql: "DELETE FROM chat_messages WHERE user_id = ?", args: [targetId] },
     { sql: "DELETE FROM users WHERE id = ?", args: [targetId] },
   ]);
 
@@ -3828,6 +3886,8 @@ async function unbanUsername(env, body) {
   if (!isModeratorRow(me.row)) {
     return fail("only an [owner] or [mod] can unban a username", 403, "forbidden");
   }
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const handle = text(body.username).replace(/^@/, "").trim().toLowerCase();
   if (!handle) return fail("a username is required");
@@ -4113,6 +4173,8 @@ async function grantBadge(env, body) {
   if (!isOwnerRow(me.row)) {
     return fail("only an [owner] can grant a badge", 403, "forbidden");
   }
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const targetId = Number(body.user_id ?? body.target_id);
   if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
@@ -4174,6 +4236,8 @@ async function setMod(env, body) {
   if (!isOwnerRow(me.row)) {
     return fail("only an [owner] can change moderator status", 403, "forbidden");
   }
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
 
   const targetId = Number(body.user_id ?? body.target_id);
   if (!Number.isInteger(targetId) || targetId <= 0) return fail("user_id is required");
@@ -4303,7 +4367,8 @@ async function sendDm(env, body) {
   if (!limited.ok) return tooMany(limited, "messages");
 
   let recipientId = Number(body.recipient_id);
-  if (!Number.isInteger(recipientId) || recipientId <= 0) {
+  const byId = Number.isInteger(recipientId) && recipientId > 0;
+  if (!byId) {
     const handle = text(body.username).replace(/^@/, "").toLowerCase();
     if (!handle) return fail("a recipient is required");
     const [found] = await runBatch(env, [
@@ -4316,6 +4381,14 @@ async function sendDm(env, body) {
   }
   if (!recipientId) return fail("no such operator", 404);
   if (recipientId === me.id) return fail("you cannot message yourself");
+  if (byId) {
+    // a numeric id proves nothing on its own: it must name a real row, so no
+    // message is ever stored against an id that does not exist
+    const [exists] = await runBatch(env, [
+      { sql: "SELECT id FROM users WHERE id = ?", args: [recipientId] },
+    ]);
+    if (!exists.rows[0]) return fail("no such operator", 404);
+  }
 
   const dmBody = text(body.body);
   if (!dmBody) return fail("a message is required");
@@ -4430,6 +4503,9 @@ async function deleteAccount(env, body) {
       args: [me.id, me.id],
     },
     { sql: "DELETE FROM posts WHERE user_id = ?", args: [me.id] },
+    // a deleted account leaves no chat line behind: the room is public, and
+    // the handle is free to register again
+    { sql: "DELETE FROM chat_messages WHERE user_id = ?", args: [me.id] },
     { sql: "DELETE FROM users WHERE id = ?", args: [me.id] },
   ]);
 
@@ -4706,6 +4782,12 @@ async function deleteChatMessage(env, body = {}) {
       "forbidden",
     );
   }
+  // a suspended [mod] cannot moderate chat until the mute ends
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
+
+  const limited = rateLimit(`chatmod:${me.id}`, CHAT_MOD_LIMIT);
+  if (!limited.ok) return tooMany(limited, "chat removals");
 
   const messageId = Number(body.message_id ?? body.id);
   if (!Number.isInteger(messageId) || messageId <= 0) {
@@ -4916,7 +4998,6 @@ export {
   bootstrapOwner,
   hasBlockedContent,
   hashPasscode,
-  isMirrorBucket,
   isReservedHandle,
   loginOrRegister,
   logout,
