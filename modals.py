@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Any, Callable
 
 from rich.text import Text
@@ -863,3 +864,324 @@ class DisableTotpModal(ModalScreen[dict[str, Any] | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+# ---------------------------------------------------------------------- chat
+#
+# The room polls only while it is the active, focused screen: every poll is a
+# Turso read, and a closed or idle modal must cost nothing. A slow relay cannot
+# stack reads either, because a poll that is still in flight skips its turn.
+
+CHAT_POLL_SECONDS = 2.5
+CHAT_IDLE_SECONDS = 60
+
+
+def chat_poll_delay(idle_for: float) -> float:
+    """Seconds between chat polls, stretched once nobody is typing."""
+    if idle_for >= CHAT_IDLE_SECONDS:
+        return CHAT_POLL_SECONDS * 4
+    return CHAT_POLL_SECONDS
+
+
+def chat_should_poll(active: bool, in_flight: bool) -> bool:
+    """Whether a poll may start: the room is open and no read is in flight."""
+    return bool(active) and not bool(in_flight)
+
+
+class ChatModal(ModalScreen[bool]):
+    """`c`: the retro IRC room, [ CHAT ] #general.
+
+    The log is incremental: the first read takes the newest fifty rows, and
+    every later read sends the newest id it rendered, so a poll reads only the
+    handful of lines nobody has seen instead of the whole table.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "close", show=False),
+        Binding("q", "close", "close", show=False),
+        Binding("pageup", "scroll_up", "up", show=False),
+        Binding("pagedown", "scroll_down", "down", show=False),
+    ]
+
+    def __init__(self, me: dict[str, Any]) -> None:
+        super().__init__()
+        self.me = dict(me or {})
+        self.changed = False
+        self._timer: Any = None
+        self._polling = False
+        self._since = 0
+        self._seen: set[int] = set()
+        self._lines = 0
+        self._online: list[dict[str, Any]] = []
+        self._last_activity = time.monotonic()
+
+    @property
+    def _me_id(self) -> int:
+        return int(self.me.get("id") or 0)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chat-modal", classes="modal"):
+            with Horizontal(id="chat-body"):
+                yield VerticalScroll(id="chat-log")
+                with Vertical(id="chat-side"):
+                    yield Static(
+                        Text("online", style=widgets.MUTED), id="chat-users-head"
+                    )
+                    yield VerticalScroll(id="chat-users")
+            yield Input(
+                placeholder="> message, /me waves, /help",
+                id="chat-input",
+                max_length=284,
+                classes="compact-input",
+            )
+            yield Static(
+                Text(
+                    "enter: send   esc: back to feed   /help: commands",
+                    style=widgets.MUTED,
+                ),
+                id="chat-hint",
+                classes="modal-hint",
+            )
+
+    def on_mount(self) -> None:
+        box = self.query_one("#chat-modal", Vertical)
+        box.border_title = Text("[ CHAT ] #general")
+        box.styles.border_title_color = widgets.ACCENT
+        self.query_one("#chat-input", Input).focus()
+        self._timer = self.set_interval(CHAT_POLL_SECONDS, self._tick)
+        self.run_worker(self._poll(), group="chat")
+
+    def on_unmount(self) -> None:
+        self._pause()
+
+    def _pause(self) -> None:
+        """Stop the timer: nothing polls a room nobody is looking at."""
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def on_screen_suspend(self, event: events.ScreenSuspend) -> None:
+        self._pause()
+
+    def on_screen_resume(self, event: events.ScreenResume) -> None:
+        if self._timer is None:
+            self._timer = self.set_interval(CHAT_POLL_SECONDS, self._tick)
+        self.run_worker(self._poll(), group="chat")
+
+    def _active(self) -> bool:
+        """True only while this room is the screen in front of the user."""
+        try:
+            return bool(self.is_mounted) and self.app.screen is self
+        except Exception:  # pragma: no cover - a shutting-down app
+            return False
+
+    def on_key(self, event: events.Key) -> None:
+        self._last_activity = time.monotonic()
+
+    def _idle_for(self) -> float:
+        return time.monotonic() - self._last_activity
+
+    def _tick(self) -> None:
+        """The 2.5s beat: poll only while open, focused and recently used."""
+        if not chat_should_poll(self._active(), self._polling):
+            return
+        if self._idle_for() >= CHAT_IDLE_SECONDS:
+            return  # open but untouched: no read, no bill
+        self.run_worker(self._poll(), group="chat")
+
+    # ------------------------------------------------------------------- data
+
+    async def _poll(self) -> None:
+        if self._polling or not self.is_mounted:
+            return
+        self._polling = True
+        try:
+            db = self.app.db
+            since = self._since
+            snapshot = await db.chat_snapshot(since or None)
+            messages = self._clean(snapshot.get("messages"))
+            if since and messages and int(messages[0].get("id") or 0) > since + 1:
+                # the window moved past this buffer, so appending would leave a
+                # silent hole where the pruned lines were: start the log again
+                await self._clear_log()
+                snapshot = await db.chat_snapshot(None)
+                messages = self._clean(snapshot.get("messages"))
+            await self._adopt(messages, snapshot.get("online"))
+            newest = int(snapshot.get("last_id") or 0)
+            if newest > self._since:
+                self._since = newest
+        except EnaidError as exc:
+            self._note(str(exc))
+        except Exception:
+            pass  # a dropped poll must never take the room down
+        finally:
+            self._polling = False
+
+    @staticmethod
+    def _clean(rows: Any) -> list[dict[str, Any]]:
+        return [row for row in rows or [] if isinstance(row, dict)]
+
+    async def _adopt(
+        self,
+        messages: list[dict[str, Any]],
+        online: Any = None,
+    ) -> None:
+        """Append the lines this buffer has not shown, then refresh presence."""
+        if online is not None:
+            await self._paint_online(self._clean(online))
+        fresh = [
+            message
+            for message in messages
+            if int(message.get("id") or 0) not in self._seen
+        ]
+        if not fresh:
+            return
+        try:
+            log = self.query_one("#chat-log", VerticalScroll)
+        except Exception:  # pragma: no cover - the room just closed
+            return
+        await log.mount_all(
+            [
+                Static(widgets.chat_line_text(message), classes="chat-line")
+                for message in fresh
+            ]
+        )
+        self._seen.update(int(message.get("id") or 0) for message in fresh)
+        self._since = max(
+            [self._since] + [int(message.get("id") or 0) for message in fresh]
+        )
+        self._lines += len(fresh)
+        await self._trim(log)
+        log.scroll_end(animate=False)
+
+    async def _trim(self, log: VerticalScroll) -> None:
+        """Keep the pane bounded: the room is a window, the buffer is too."""
+        while self._lines > widgets.CHAT_MAX_LINES:
+            children = list(log.children)
+            if not children:
+                self._lines = 0
+                return
+            await children[0].remove()
+            self._lines -= 1
+
+    async def _paint_online(self, online: list[dict[str, Any]]) -> None:
+        self._online = online
+        try:
+            self.query_one("#chat-users-head", Static).update(
+                Text(f"online ({len(online)})", style=widgets.MUTED)
+            )
+            listing = self.query_one("#chat-users", VerticalScroll)
+        except Exception:  # pragma: no cover - the room just closed
+            return
+        await listing.remove_children()
+        if not online:
+            await listing.mount(
+                Static(Text("nobody", style=widgets.MUTED), classes="chat-online")
+            )
+            return
+        await listing.mount_all(
+            [
+                Static(widgets.chat_online_text(entry), classes="chat-online")
+                for entry in online
+            ]
+        )
+
+    async def _clear_log(self) -> None:
+        self._seen = set()
+        self._lines = 0
+        self._since = 0
+        try:
+            await self.query_one("#chat-log", VerticalScroll).remove_children()
+        except Exception:  # pragma: no cover - the room just closed
+            pass
+
+    # ---------------------------------------------------------- input / slash
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        value = str(event.value or "").strip()
+        event.input.value = ""
+        if value:
+            await self._command(value)
+
+    async def _command(self, value: str) -> None:
+        self._last_activity = time.monotonic()
+        lowered = value.lower()
+        if lowered in ("/help", "/?", "?"):
+            for name, what in widgets.CHAT_HELP:
+                await self._append_notice(f"{name}  {what}")
+            return
+        if lowered == "/clear":
+            await self._clear_log()
+            await self._append_notice("chat cleared")
+            return
+        if lowered == "/users":
+            names = ", ".join(f"@{entry['username']}" for entry in self._online)
+            await self._append_notice(names or "nobody is online")
+            return
+        if lowered == "/del" or lowered.startswith("/del "):
+            await self._delete(value[4:].strip())
+            return
+        await self._send(value)
+
+    async def _send(self, value: str) -> None:
+        try:
+            message = await self.app.db.send_chat(self._me_id, value)
+        except EnaidError as exc:
+            await self._append_notice(str(exc))
+            return
+        self.changed = True
+        if message:
+            await self._adopt([message])
+
+    async def _delete(self, argument: str) -> None:
+        """`/del <id>`: the backend decides who may remove a line."""
+        try:
+            message_id = int(argument)
+        except (TypeError, ValueError):
+            await self._append_notice("usage: /del <id>")
+            return
+        if message_id <= 0:
+            await self._append_notice("usage: /del <id>")
+            return
+        try:
+            await self.app.db.delete_chat_message(self._me_id, message_id)
+        except EnaidError as exc:
+            await self._append_notice(str(exc))
+            return
+        self.changed = True
+        await self._append_notice(f"deleted #{message_id}")
+        await self._clear_log()
+        await self._poll()
+
+    # ----------------------------------------------------------------- output
+
+    async def _append_notice(self, message: str) -> None:
+        try:
+            log = self.query_one("#chat-log", VerticalScroll)
+        except Exception:  # pragma: no cover - the room just closed
+            return
+        await log.mount(
+            Static(widgets.chat_notice_text(message), classes="chat-line")
+        )
+        self._lines += 1
+        await self._trim(log)
+        log.scroll_end(animate=False)
+
+    def _note(self, message: str) -> None:
+        try:
+            self.query_one("#chat-hint", Static).update(
+                Text("[!] " + sanitize_text(message), style=widgets.TEXT)
+            )
+        except Exception:  # pragma: no cover - the hint is best effort
+            pass
+
+    def action_scroll_up(self) -> None:
+        self.query_one("#chat-log", VerticalScroll).scroll_page_up(animate=False)
+
+    def action_scroll_down(self) -> None:
+        self.query_one("#chat-log", VerticalScroll).scroll_page_down(animate=False)
+
+    def action_close(self) -> None:
+        self._pause()
+        self.dismiss(self.changed)

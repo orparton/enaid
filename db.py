@@ -174,6 +174,19 @@ _TOTP_RE = re.compile(r"^\d{6}$")
 _two_factor_attempts: dict[str, list[float]] = {}
 REPLY_LIMIT = 2000
 DM_LIMIT = 500
+# [ CHAT ] is one rolling window, not a history: the newest CHAT_KEEP rows
+# survive and every send deletes the rest, so the table cannot grow into a
+# Turso read bill. A cold read takes CHAT_DEFAULT rows, a poll only the ids it
+# has not seen yet, and presence is two minutes wide.
+MAX_CHAT = 280
+CHAT_KEEP = 100
+CHAT_DEFAULT = 50
+CHAT_ONLINE_SECONDS = 120
+CHAT_ONLINE_LIMIT = 100
+# one line every 1.5s and twenty a minute: the numbers the relay enforces
+CHAT_COOLDOWN_SECONDS = 1.5
+CHAT_RATE_MAX = 20
+CHAT_RATE_WINDOW = 60
 
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 DEFAULT_ACCENT = "#7bd88f"
@@ -1187,6 +1200,106 @@ def clean_body(value: Any, limit: int, label: str) -> str:
     if len(body) > limit:
         raise EnaidError(f"a {label} must be under {limit} chars")
     return body
+
+
+# --------------------------------------------------------------------- chat
+
+_chat_cooldown: dict[int, float] = {}
+_chat_hits: dict[int, list[float]] = {}
+
+
+def reset_chat_limits() -> None:
+    """Tests start with no cooldown and no minute window spent."""
+    _chat_cooldown.clear()
+    _chat_hits.clear()
+
+
+def chat_rate_wait(user_id: int, now: float | None = None) -> float:
+    """Seconds this operator must wait: 1.5s between lines, 20 a minute."""
+    moment = time.monotonic() if now is None else float(now)
+    hits = _chat_hits.setdefault(int(user_id), [])
+    while hits and moment - hits[0] >= CHAT_RATE_WINDOW:
+        hits.pop(0)
+    if len(hits) >= CHAT_RATE_MAX:
+        return max(0.0, CHAT_RATE_WINDOW - (moment - hits[0]))
+    struck = _chat_cooldown.get(int(user_id))
+    if struck is not None and moment - struck < CHAT_COOLDOWN_SECONDS:
+        return CHAT_COOLDOWN_SECONDS - (moment - struck)
+    return 0.0
+
+
+def note_chat_send(user_id: int, now: float | None = None) -> None:
+    """Record one accepted line against the cooldown and the minute window."""
+    moment = time.monotonic() if now is None else float(now)
+    _chat_cooldown[int(user_id)] = moment
+    _chat_hits.setdefault(int(user_id), []).append(moment)
+
+
+def chat_role(user: dict[str, Any] | None) -> str:
+    """The `[owner]`/`[mod]` badge a chat line carries, or `user`."""
+    if is_owner(user):
+        return "owner"
+    if user is not None and int(user.get("is_mod") or 0) == 1:
+        return "mod"
+    return "user"
+
+
+def chat_entry(row: Any) -> dict[str, Any]:
+    """One chat row as the client renders it, whatever backend returned it."""
+    if row is None:
+        return {}
+    entry = dict(row)
+    return {
+        "id": int(entry.get("id") or 0),
+        "user_id": int(entry.get("user_id") or 0),
+        "username": sanitize_body(entry.get("username") or ""),
+        "role": str(entry.get("role") or "user"),
+        "body": sanitize_body(entry.get("body") or ""),
+        "is_action": 1 if int(entry.get("is_action") or 0) == 1 else 0,
+        "created_at": str(entry.get("created_at") or ""),
+    }
+
+
+def chat_online_entries(rows: Sequence[Any]) -> list[dict[str, Any]]:
+    """The `●` list: handles whose heartbeat is inside the window."""
+    online: list[dict[str, Any]] = []
+    for row in rows:
+        entry = dict(row)
+        username = sanitize_body(entry.get("username") or "")
+        if not username:
+            continue
+        online.append(
+            {
+                "id": int(entry.get("id") or 0),
+                "username": username,
+                "role": chat_role(entry),
+            }
+        )
+    online.sort(key=lambda item: str(item["username"]).lower())
+    return online
+
+
+def parse_chat_body(value: Any) -> tuple[str, int]:
+    """One chat line: whitespace collapsed, `/me ...` turned into an emote.
+
+    Returns the text and whether it is an action. A leading slash that is not
+    `/me` is a client command, never a message, so it is refused here too.
+    """
+    raw = " ".join(sanitize_body(value).split()).strip()
+    if not raw:
+        raise EnaidError("a message is required")
+    is_action = 0
+    message = raw
+    if raw.lower().startswith("/me "):
+        message = raw[4:].strip()
+        is_action = 1
+        if not message:
+            raise EnaidError("say what you are doing after /me")
+    elif raw.startswith("/"):
+        raise EnaidError("unknown chat command")
+    if len(message) > MAX_CHAT:
+        raise EnaidError(f"a chat message must be under {MAX_CHAT} chars")
+    return message, is_action
 
 
 def _one_line_reason(value: Any, default: str, limit: int = BAN_REASON_LIMIT) -> str:
@@ -2882,6 +2995,123 @@ class SQLiteBackend:
         ).fetchone()
         return int(row[0] if row else 0)
 
+    # ------------------------------------------------------------------ chat
+
+    async def chat_snapshot(
+        self, since_id: int | None = None
+    ) -> dict[str, Any]:
+        """The newest chat lines, or only what is newer, plus who is online."""
+        if since_id and int(since_id) > 0:
+            rows = self.conn.execute(
+                """SELECT * FROM chat_messages WHERE id > ?
+                   ORDER BY id ASC LIMIT ?""",
+                (int(since_id), CHAT_KEEP),
+            ).fetchall()
+        else:
+            rows = list(
+                self.conn.execute(
+                    "SELECT * FROM chat_messages ORDER BY id DESC LIMIT ?",
+                    (CHAT_DEFAULT,),
+                ).fetchall()
+            )
+            rows.reverse()
+        messages = [chat_entry(row) for row in rows]
+        return {
+            "messages": messages,
+            "online": self._chat_online(),
+            "last_id": max((entry["id"] for entry in messages), default=0),
+        }
+
+    def _chat_online(self) -> list[dict[str, Any]]:
+        """Presence is the age of the last heartbeat, never a stored flag."""
+        rows = self.conn.execute(
+            """SELECT id, username, is_owner, is_mod FROM users
+               WHERE last_seen_at >= ?
+                 AND LOWER(COALESCE(status, '')) <> 'offline'
+               ORDER BY username COLLATE NOCASE LIMIT ?""",
+            (int(time.time()) - CHAT_ONLINE_SECONDS, CHAT_ONLINE_LIMIT),
+        ).fetchall()
+        return chat_online_entries(rows)
+
+    async def send_chat(self, user_id: int, body: str) -> dict[str, Any]:
+        """Post one line to [ CHAT ] after the same checks the relay runs."""
+        self._suspend_lock(int(user_id))
+        if chat_rate_wait(int(user_id)) > 0:
+            raise EnaidError(
+                "slow down: one chat message every 1.5s, twenty a minute"
+            )
+        message, is_action = parse_chat_body(body)
+        check_blocked(message)
+        user = self.conn.execute(
+            "SELECT * FROM users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if user is None:
+            raise EnaidError("sign in again")
+        author = dict(user)
+        with self.conn:
+            cursor = self.conn.execute(
+                """INSERT INTO chat_messages
+                     (user_id, username, role, body, is_action, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    int(user_id),
+                    str(author.get("username") or ""),
+                    chat_role(author),
+                    message,
+                    is_action,
+                    _fmt(datetime.now()),
+                ),
+            )
+            # the window is the whole storage policy: one hundred rows survive
+            self.conn.execute(
+                """DELETE FROM chat_messages
+                   WHERE id <= (SELECT MAX(id) - ? FROM chat_messages)""",
+                (CHAT_KEEP,),
+            )
+        note_chat_send(int(user_id))
+        # talking is a heartbeat: the room shows who has said something lately
+        await self.touch_presence(int(user_id), "chatting")
+        saved = self.conn.execute(
+            "SELECT * FROM chat_messages WHERE id = ?",
+            (int(cursor.lastrowid or 0),),
+        ).fetchone()
+        return chat_entry(saved)
+
+    async def delete_chat_message(
+        self, actor_id: int, message_id: int, reason: str = ""
+    ) -> None:
+        """Remove one chat line: a [mod] or [owner], recorded in mod_audit."""
+        actor = self.conn.execute(
+            "SELECT * FROM users WHERE id = ?", (int(actor_id),)
+        ).fetchone()
+        if actor is None:
+            raise EnaidError("sign in again")
+        if not is_moderator(dict(actor)):
+            raise EnaidError(
+                "only a [mod] or an [owner] can delete a chat message"
+            )
+        found = self.conn.execute(
+            "SELECT username FROM chat_messages WHERE id = ?",
+            (int(message_id),),
+        ).fetchone()
+        if found is None:
+            raise EnaidError("that message is already gone")
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM chat_messages WHERE id = ?", (int(message_id),)
+            )
+            self.conn.execute(
+                """INSERT INTO mod_audit
+                     (actor_id, actor_username, action, target, reason)
+                   VALUES (?, ?, 'chat_delete', ?, ?)""",
+                (
+                    int(actor_id),
+                    str(dict(actor).get("username") or ""),
+                    f"#{int(message_id)} @{found['username']}"[:120],
+                    _one_line_reason(reason, "chat moderation"),
+                ),
+            )
+
     async def add_post(
         self, user_id: int, caption: str, code_snippet: str, language: str
     ) -> int | None:
@@ -3670,6 +3900,20 @@ class StateBackend:
         raise NotImplementedError
 
     async def mark_dms_read(self, user_id: int) -> int:
+        raise NotImplementedError
+
+    async def chat_snapshot(
+        self, since_id: int | None = None
+    ) -> dict[str, Any]:
+        """The chat window, or only what is newer, plus who is online."""
+        raise NotImplementedError
+
+    async def send_chat(self, user_id: int, body: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def delete_chat_message(
+        self, actor_id: int, message_id: int, reason: str = ""
+    ) -> None:
         raise NotImplementedError
 
     async def delete_account(
@@ -5065,6 +5309,138 @@ class TursoBackend(StateBackend):
         await self.refresh()
         return max(0, int(result[0]["affected"] or 0))
 
+    # ------------------------------------------------------------------ chat
+
+    async def chat_snapshot(
+        self, since_id: int | None = None
+    ) -> dict[str, Any]:
+        """The newest chat lines, or only what is newer, plus who is online."""
+        incremental = bool(since_id and int(since_id) > 0)
+        window = (
+            (
+                """SELECT * FROM chat_messages WHERE id > ?
+                   ORDER BY id ASC LIMIT ?""",
+                (int(since_id), CHAT_KEEP),
+            )
+            if incremental
+            else (
+                "SELECT * FROM chat_messages ORDER BY id DESC LIMIT ?",
+                (CHAT_DEFAULT,),
+            )
+        )
+        results = await self._batch(
+            [
+                window,
+                (
+                    """SELECT id, username, is_owner, is_mod FROM users
+                       WHERE last_seen_at >= ?
+                         AND LOWER(COALESCE(status, '')) <> 'offline'
+                       ORDER BY username COLLATE NOCASE LIMIT ?""",
+                    (int(time.time()) - CHAT_ONLINE_SECONDS, CHAT_ONLINE_LIMIT),
+                ),
+            ]
+        )
+        rows = list(results[0]["rows"])
+        if not incremental:
+            rows.reverse()
+        messages = [chat_entry(row) for row in rows]
+        return {
+            "messages": messages,
+            "online": chat_online_entries(results[1]["rows"]),
+            "last_id": max((entry["id"] for entry in messages), default=0),
+        }
+
+    async def send_chat(self, user_id: int, body: str) -> dict[str, Any]:
+        """Post one line to [ CHAT ] after the same checks the relay runs."""
+        await self._suspend_lock(int(user_id))
+        if chat_rate_wait(int(user_id)) > 0:
+            raise EnaidError(
+                "slow down: one chat message every 1.5s, twenty a minute"
+            )
+        message, is_action = parse_chat_body(body)
+        check_blocked(message)
+        author = await self.get_user_by_id(int(user_id))
+        if author is None:
+            raise EnaidError("sign in again")
+        inserted = await self._write(
+            [
+                (
+                    """INSERT INTO chat_messages
+                         (user_id, username, role, body, is_action, created_at)
+                       VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))""",
+                    (
+                        int(user_id),
+                        str(author.get("username") or ""),
+                        chat_role(author),
+                        message,
+                        is_action,
+                    ),
+                ),
+                (
+                    """DELETE FROM chat_messages
+                       WHERE id <= (SELECT MAX(id) - ? FROM chat_messages)""",
+                    (CHAT_KEEP,),
+                ),
+            ]
+        )
+        note_chat_send(int(user_id))
+        await self.touch_presence(int(user_id), "chatting")
+        message_id = int(inserted[0].get("last_insert_rowid") or 0)
+        return chat_entry(
+            {
+                "id": message_id,
+                "user_id": int(user_id),
+                "username": str(author.get("username") or ""),
+                "role": chat_role(author),
+                "body": message,
+                "is_action": is_action,
+                "created_at": _fmt(datetime.now()),
+            }
+        )
+
+    async def delete_chat_message(
+        self, actor_id: int, message_id: int, reason: str = ""
+    ) -> None:
+        """Remove one chat line: a [mod] or [owner], recorded in mod_audit."""
+        actor = await self.get_user_by_id(int(actor_id))
+        if actor is None:
+            raise EnaidError("sign in again")
+        if not is_moderator(actor):
+            raise EnaidError(
+                "only a [mod] or an [owner] can delete a chat message"
+            )
+        found = await self._batch(
+            [
+                (
+                    "SELECT username FROM chat_messages WHERE id = ?",
+                    (int(message_id),),
+                )
+            ]
+        )
+        rows = found[0]["rows"]
+        if not rows:
+            raise EnaidError("that message is already gone")
+        await self._write(
+            [
+                (
+                    "DELETE FROM chat_messages WHERE id = ?",
+                    (int(message_id),),
+                ),
+                (
+                    """INSERT INTO mod_audit
+                         (actor_id, actor_username, action, target, reason)
+                       VALUES (?, ?, 'chat_delete', ?, ?)""",
+                    (
+                        int(actor_id),
+                        str(actor.get("username") or ""),
+                        f"#{int(message_id)} @{rows[0].get('username') or ''}"[:120],
+                        _one_line_reason(reason, "chat moderation"),
+                    ),
+                ),
+            ]
+        )
+        await self.refresh()
+
     async def ban_user(
         self,
         actor_id: int,
@@ -6061,6 +6437,49 @@ class RelayBackend(StateBackend):
         except (TypeError, ValueError):
             return 0
 
+    async def chat_snapshot(
+        self, since_id: int | None = None
+    ) -> dict[str, Any]:
+        """The worker answers only the lines newer than ``since_id``."""
+        payload: dict[str, Any] = {}
+        if since_id and int(since_id) > 0:
+            payload["since_id"] = int(since_id)
+        data = await self._call("get_chat", **payload)
+        messages = [
+            chat_entry(row)
+            for row in data.get("messages") or []
+            if isinstance(row, dict)
+        ]
+        online = [
+            {
+                "id": int(entry.get("id") or 0),
+                "username": sanitize_body(entry.get("username") or ""),
+                "role": str(entry.get("role") or "user"),
+            }
+            for entry in data.get("online") or []
+            if isinstance(entry, dict)
+        ]
+        return {
+            "messages": messages,
+            "online": online,
+            "last_id": int(data.get("last_id") or 0),
+        }
+
+    async def send_chat(self, user_id: int, body: str) -> dict[str, Any]:
+        """The worker sanitizes, filters, rate-limits and prunes the line."""
+        self._require_self(user_id)
+        data = await self._call("send_chat", body=body)
+        return chat_entry(data.get("message") or {})
+
+    async def delete_chat_message(
+        self, actor_id: int, message_id: int, reason: str = ""
+    ) -> None:
+        """A [mod] or [owner] removal; the worker writes the audit row."""
+        self._require_self(actor_id)
+        await self._call(
+            "delete_chat_message", message_id=int(message_id), reason=reason
+        )
+
     async def mark_alerts_read(self, user_id: int) -> int:
         """The worker marks only the signed-in operator's own alerts."""
         self._require_self(user_id)
@@ -6390,6 +6809,20 @@ class Database:
 
     async def unread_dm_count(self, user_id: int) -> int:
         return await self.backend.unread_dm_count(user_id)
+
+    # chat
+    async def chat_snapshot(
+        self, since_id: int | None = None
+    ) -> dict[str, Any]:
+        return await self.backend.chat_snapshot(since_id)
+
+    async def send_chat(self, user_id: int, body: str) -> dict[str, Any]:
+        return await self.backend.send_chat(user_id, body)
+
+    async def delete_chat_message(
+        self, actor_id: int, message_id: int, reason: str = ""
+    ) -> None:
+        await self.backend.delete_chat_message(actor_id, message_id, reason)
 
     # presence and alerts
     async def touch_presence(self, user_id: int, activity: str = "") -> bool:

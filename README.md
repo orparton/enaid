@@ -147,6 +147,23 @@ wrap. Press `b` for the full `[ BADGES ]` card: every badge in its color,
 | `[legend]` | 1,000+ yanks received | crimson `#ff4d6d` |
 
 
+## Chat
+
+Press `c` (or click `c:chat` in the footer) for `[ CHAT ] #general`, a live
+IRC-style room shared by everyone on the relay. Lines read
+`[21:07] [owner] @orparton: message`, a `/me waves` action reads
+`[21:07] * @orparton waves`, and the right-hand strip lists who is active
+right now (`●`, two-minute window).
+
+Type in the `>` bar and press `enter`. `esc` (or `q` when the bar is not
+focused) goes back to the feed. Commands: `/me <text>`, `/clear`, `/users`,
+`/del <id>` (a `[mod]` or `[owner]` only), `/help`.
+
+The room is a rolling window, not an archive: only the newest 100 lines are
+stored, and a poll reads the few lines you have not seen yet, every 2.5s, and
+only while the room is open. Closing it, or leaving it untouched for a minute,
+stops the polling, so reading the feed never costs a chat read.
+
 ## Sandbox runner
 
 Select a `[program]` post and the footer offers `v:run`. The `[ SANDBOX RUNNER ]`

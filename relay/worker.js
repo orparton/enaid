@@ -45,6 +45,10 @@
  *   yank_post         {token, post_id}              -> {yanks}, once per user
  *   delete_post       {token, post_id}              author, [mod] or [owner]
  *   pin_post          {token, post_id}              [mod] or [owner]
+ *   get_chat          [token], {since_id?}          -> {messages, online, last_id}
+ *   send_chat         {token, body}                 "/me waves" makes an emote
+ *   delete_chat_message {token, message_id, reason?}
+ *                                                   [mod] or [owner], audited
  *   ban_user          {token, user_id, reason?, on_wall_of_shame?}
  *                                                   [mod] or [owner], never the owner
  *   unban_username    {token, username}             [mod] or [owner]
@@ -101,6 +105,9 @@ const ACTIONS = new Set([
   "set_mod",
   "create_reply",
   "delete_reply",
+  "get_chat",
+  "send_chat",
+  "delete_chat_message",
   "send_dm",
   "mark_dms_read",
   "mark_alerts_read",
@@ -155,6 +162,21 @@ const MAX_REPLY = 500;
 const MAX_DM = 1000;
 const REPLIES_LIMIT = 100;
 const DM_LIMIT = 100;
+// [ CHAT ] is one rolling window, not a history: CHAT_KEEP rows survive and
+// every send deletes the rest, so the table can never grow into a read bill.
+// A cold poll reads the newest CHAT_DEFAULT rows, an incremental poll reads
+// only the ids after the client's stamp, and presence is two minutes wide.
+const MAX_CHAT = 280;
+const CHAT_KEEP = 100;
+const CHAT_DEFAULT = 50;
+const CHAT_ONLINE_SECONDS = 120;
+// A person cannot type faster than this; a bot would, which is the point.
+const CHAT_COOLDOWN_MS = 1500;
+const CHAT_RATE = { max: 20, window: 60 };
+// the screen polls every 2.5s while it is open, so twenty-four reads a minute
+// is normal traffic; the ceiling only stops a flood
+const CHAT_READ_LIMIT = { max: 90, window: 60 };
+const CHAT_ACTION = "/me ";
 // A client refreshes last_seen_at at most once per window, so a five-second
 // poll still costs one write every half minute per operator.
 const HEARTBEAT_SECONDS = 30;
@@ -564,6 +586,18 @@ const SCHEMA = [
      is_read INTEGER NOT NULL DEFAULT 0,
      created_at TEXT NOT NULL
    )`,
+  // the public [ CHAT ] room: a rolling window of the newest CHAT_KEEP rows.
+  // username and role are copied onto the row so rendering never joins users
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     user_id INTEGER NOT NULL,
+     username TEXT NOT NULL,
+     role TEXT DEFAULT 'user',
+     body TEXT NOT NULL,
+     is_action INTEGER DEFAULT 0,
+     created_at TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_messages_id ON chat_messages (id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_github ON users (github_id)
      WHERE github_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_posts_created ON posts (created_at DESC, id DESC)`,
@@ -593,7 +627,9 @@ const SCHEMA = [
      id INTEGER PRIMARY KEY CHECK (id = 1),
      version INTEGER NOT NULL DEFAULT 0,
      pending INTEGER NOT NULL DEFAULT 0,
-     updated_at INTEGER NOT NULL DEFAULT 0
+     updated_at INTEGER NOT NULL DEFAULT 0,
+     -- the newest chat id, so a client can poll only what it has not seen
+     last_chat_id INTEGER NOT NULL DEFAULT 0
    )`,
   `INSERT OR IGNORE INTO state_meta (id, version) VALUES (1, 0)`,
   // one row per handle that keeps losing passcodes: a per-account throttle
@@ -660,6 +696,7 @@ const MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN totp_backup_hashes TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN totp_last_step INTEGER DEFAULT 0`,
+  `ALTER TABLE state_meta ADD COLUMN last_chat_id INTEGER NOT NULL DEFAULT 0`,
 ];
 
 // --------------------------------------------------------------- utilities
@@ -1272,6 +1309,62 @@ async function recordLoginFailure(env, key) {
         },
   ]);
   return Math.max(0, until - now);
+}
+
+/**
+ * Milliseconds a chat client must wait, or 0.
+ *
+ * Chat moves faster than a minute, so this is a plain monotonic stamp rather
+ * than the seconds-based rateLimit bucket: one message per CHAT_COOLDOWN_MS.
+ */
+const chatStamps = new Map();
+
+function chatCooldown(key) {
+  const now = Date.now();
+  if (chatStamps.size >= MAX_RATE_BUCKETS) {
+    for (const [stampKey, at] of chatStamps) {
+      if (now - at >= CHAT_COOLDOWN_MS) chatStamps.delete(stampKey);
+    }
+    if (chatStamps.size >= MAX_RATE_BUCKETS) chatStamps.clear();
+  }
+  const last = chatStamps.get(key) || 0;
+  const wait = CHAT_COOLDOWN_MS - (now - last);
+  if (wait > 0) return wait;
+  chatStamps.set(key, now);
+  return 0;
+}
+
+/** Tests start from a cold room: no cooldown, no minute window spent. */
+function resetChatLimits() {
+  chatStamps.clear();
+  for (const key of [...rateBuckets.keys()]) {
+    if (String(key).startsWith("chat")) rateBuckets.delete(key);
+  }
+}
+
+/** The role a chat row carries, so the client prints the badge it saw. */
+function chatRole(row) {
+  if (isOwnerRow(row)) return "owner";
+  if (isModRow(row)) return "mod";
+  return "user";
+}
+
+/** `YYYY-MM-DD HH:MM` in UTC, the format strftime puts in the column. */
+function chatStamp(at = new Date()) {
+  return at.toISOString().slice(0, 16).replace("T", " ");
+}
+
+/** One chat row, as the client renders it. */
+function chatMessage(row) {
+  return {
+    id: badgeCount(row?.id),
+    user_id: badgeCount(row?.user_id),
+    username: String(row?.username || ""),
+    role: String(row?.role || "user"),
+    body: sanitizeText(row?.body),
+    is_action: Number(row?.is_action || 0) === 1 ? 1 : 0,
+    created_at: String(row?.created_at || ""),
+  };
 }
 
 /** A correct passcode wipes the streak for that handle. */
@@ -4418,6 +4511,240 @@ async function bootstrapOwner(env, body, request) {
   });
 }
 
+// --------------------------------------------------------------------- chat
+
+/**
+ * A chat write in one transaction that never bumps the shared feed version.
+ *
+ * A chat line is not a feed change, so another terminal must not reload the
+ * feed because somebody typed. The chat id lives in its own state_meta column.
+ */
+async function runChatWrite(env, statements) {
+  const results = await runBatch(env, [
+    { sql: "BEGIN" },
+    ...statements,
+    { sql: "COMMIT" },
+  ]);
+  return results.slice(1, 1 + statements.length);
+}
+
+/**
+ * [ CHAT ] read: the newest CHAT_DEFAULT rows, or only what a client has not
+ * seen yet, plus who is online right now.
+ *
+ * The window is bounded on both sides: a cold poll reads at most fifty rows,
+ * an incremental poll reads at most the few ids after the caller's stamp, and
+ * one extra row tells the client where the window now starts.
+ */
+async function getChat(env, body = {}, request = null) {
+  if (request) {
+    const limited = rateLimit(
+      `chatread:${await clientIp(request, env)}`,
+      CHAT_READ_LIMIT,
+    );
+    if (!limited.ok) return tooMany(limited, "chat reads");
+  }
+
+  let sinceId = Number(body?.since_id ?? 0);
+  if (!Number.isSafeInteger(sinceId) || sinceId < 0) sinceId = 0;
+  const incremental = sinceId > 0;
+
+  const [messages, online, window] = await runBatch(env, [
+    incremental
+      ? {
+          sql: `SELECT * FROM chat_messages WHERE id > ?
+                 ORDER BY id ASC LIMIT ${CHAT_KEEP}`,
+          args: [sinceId],
+        }
+      : { sql: `SELECT * FROM chat_messages ORDER BY id DESC LIMIT ${CHAT_DEFAULT}` },
+    {
+      // presence is the age of the last heartbeat, never a stored flag; an
+      // operator who chose `offline` is not in the room even if a stale
+      // heartbeat is still inside the window
+      sql: `SELECT id, username, is_owner, is_mod FROM users
+             WHERE last_seen_at >= unixepoch() - ?
+               AND LOWER(COALESCE(status, '')) <> 'offline'
+             ORDER BY username COLLATE NOCASE LIMIT ${USERS_LIMIT}`,
+      args: [CHAT_ONLINE_SECONDS],
+    },
+    {
+      sql: `SELECT COALESCE(MIN(id), 0) AS oldest,
+                   COALESCE(MAX(id), 0) AS newest
+              FROM chat_messages`,
+    },
+  ]);
+
+  const rows = messages.rows.map(chatMessage);
+  // the cold read came newest-first so the LIMIT kept the newest rows; the
+  // client always renders oldest-to-newest
+  if (!incremental) rows.reverse();
+  const oldest = badgeCount(window.rows[0]?.oldest);
+  const newest = badgeCount(window.rows[0]?.newest);
+
+  return json({
+    ok: true,
+    messages: rows,
+    online: online.rows.map((row) => ({
+      id: badgeCount(row.id),
+      username: String(row.username || ""),
+      role: chatRole(row),
+    })),
+    last_id: newest,
+    oldest_id: oldest,
+    // the caller's stamp fell behind the window, so its buffer has a hole and
+    // the client should reload the last fifty rows instead of appending
+    missed: incremental && oldest > 0 && sinceId + 1 < oldest,
+  });
+}
+
+/**
+ * [ CHAT ] write: one line, sanitized, filtered, cooled down and pruned back to
+ * the newest CHAT_KEEP rows in the same transaction.
+ *
+ * "/me waves" becomes an emote (is_action = 1) with the same checks, so an
+ * action can never carry what a plain line may not.
+ */
+async function sendChat(env, body = {}, request = null) {
+  const me = await currentUser(env, body?.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+
+  const suspended = suspensionResponse(me.row);
+  if (suspended) return suspended;
+
+  const limited = rateLimit(`chat:${me.id}`, CHAT_RATE);
+  if (!limited.ok) return tooMany(limited, "chat messages");
+
+  // newlines and runs of spaces collapse: a chat line is one line
+  const offered = text(body?.body).replace(/\s+/g, " ").trim();
+  if (!offered) return fail("a message is required");
+
+  let isAction = 0;
+  let message = offered;
+  if (/^\/me(\s|$)/i.test(offered)) {
+    message = offered.slice(CHAT_ACTION.length).trim();
+    isAction = 1;
+    if (!message) return fail("say what you are doing after /me");
+  } else if (offered.startsWith("/")) {
+    return fail("unknown chat command");
+  }
+  if (message.length > MAX_CHAT) {
+    return fail(`a chat message must be under ${MAX_CHAT} chars`);
+  }
+
+  const blocked = await blockedSubmission(env, message);
+  if (blocked) return blocked;
+
+  // two cooldowns, checked only once the line is good: a refused line must not
+  // spend the caller's slot. One handle cannot flood, and one address cannot
+  // post as ten accounts at once.
+  const waits = [chatCooldown(`chat:${me.id}`)];
+  const address = request ? await clientIp(request, env) : "";
+  if (address) waits.push(chatCooldown(`chatip:${address}`));
+  const wait = Math.max(...waits);
+  if (wait > 0) {
+    return tooMany(
+      { retryAfter: Math.max(1, Math.ceil(wait / 1000)) },
+      "chat messages",
+    );
+  }
+
+  const [inserted] = await runChatWrite(env, [
+    {
+      sql: `INSERT INTO chat_messages
+              (user_id, username, role, body, is_action, created_at)
+            VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M', 'now'))`,
+      args: [
+        me.id,
+        String(me.row.username || ""),
+        chatRole(me.row),
+        message,
+        isAction,
+      ],
+    },
+    {
+      // the table never grows past the window: everything at or before
+      // max(id) - CHAT_KEEP leaves in the same transaction that added the row
+      sql: `DELETE FROM chat_messages
+             WHERE id <= (SELECT MAX(id) - ? FROM chat_messages)`,
+      args: [CHAT_KEEP],
+    },
+    {
+      sql: `UPDATE state_meta
+               SET last_chat_id = (SELECT COALESCE(MAX(id), 0) FROM chat_messages)
+             WHERE id = 1`,
+    },
+  ]);
+
+  const messageId = badgeCount(inserted.lastInsertRowId);
+  await touchPresence(env, me, "chatting");
+
+  return json({
+    ok: true,
+    message: {
+      id: messageId,
+      user_id: me.id,
+      username: String(me.row.username || ""),
+      role: chatRole(me.row),
+      body: message,
+      is_action: isAction,
+      created_at: chatStamp(),
+    },
+  });
+}
+
+/**
+ * [ CHAT ] moderation: a [mod] or [owner] removes one line, and the removal is
+ * written to mod_audit so the trail outlives the message.
+ */
+async function deleteChatMessage(env, body = {}) {
+  const me = await currentUser(env, body?.token);
+  if (!me) return fail("sign in again: session token rejected", 401, "auth");
+  if (!isModeratorRow(me.row)) {
+    return fail(
+      "only a [mod] or an [owner] can delete a chat message",
+      403,
+      "forbidden",
+    );
+  }
+
+  const messageId = Number(body.message_id ?? body.id);
+  if (!Number.isInteger(messageId) || messageId <= 0) {
+    return fail("message_id is required");
+  }
+
+  const [found] = await runBatch(env, [
+    {
+      sql: "SELECT id, username, body FROM chat_messages WHERE id = ?",
+      args: [messageId],
+    },
+  ]);
+  const message = found.rows[0];
+  if (!message) return fail("that message is already gone", 404);
+
+  const reason = await normalizeModReason(
+    env,
+    text(body.reason).replace(/\s+/g, " ").slice(0, BAN_REASON_MAX),
+    "chat moderation",
+  );
+
+  await runChatWrite(env, [
+    { sql: "DELETE FROM chat_messages WHERE id = ?", args: [messageId] },
+    {
+      sql: `INSERT INTO mod_audit
+              (actor_id, actor_username, action, target, reason)
+            VALUES (?, ?, 'chat_delete', ?, ?)`,
+      args: [
+        me.id,
+        String(me.row.username || ""),
+        `#${messageId} @${String(message.username || "")}`.slice(0, 120),
+        reason,
+      ],
+    },
+  ]);
+
+  return json({ ok: true, deleted: messageId });
+}
+
 // -------------------------------------------------------------------- routes
 
 export default {
@@ -4521,6 +4848,12 @@ export default {
           return await createReply(env, body);
         case "delete_reply":
           return await deleteReply(env, body);
+        case "get_chat":
+          return await getChat(env, body, request);
+        case "send_chat":
+          return await sendChat(env, body, request);
+        case "delete_chat_message":
+          return await deleteChatMessage(env, body);
         case "send_dm":
           return await sendDm(env, body);
         case "mark_dms_read":
@@ -4570,8 +4903,11 @@ export {
   createReply,
   deleteAccount,
   deletePost,
+  deleteChatMessage,
   deleteReply,
   dmConversations,
+  getChat,
+  sendChat,
   getState,
   githubLogin,
   grantBadge,
@@ -4592,6 +4928,7 @@ export {
   normalizeForFilter,
   parseExtraBadges,
   pinPost,
+  resetChatLimits,
   resetStateCache,
   sendDm,
   setMod,

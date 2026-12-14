@@ -542,12 +542,12 @@ class KeybarTests(unittest.TestCase):
         self.assertEqual(
             main.keybar_text().plain,
             "j/k:scroll  tab:filter  /:search  n:post  r:reply  y:yank  "
-            "i:inbox  a:alerts  w:shame  o:settings  q:quit",
+            "i:inbox  c:chat  a:alerts  w:shame  o:settings  q:quit",
         )
 
     def test_the_footer_never_outgrows_a_narrow_terminal(self):
-        # 105 columns for the daily set; only the live counts can widen it
-        self.assertLessEqual(len(main.keybar_text().plain), 105)
+        # 113 columns for the daily set; only the live counts can widen it
+        self.assertLessEqual(len(main.keybar_text().plain), 113)
         self.assertLessEqual(
             len(main.keybar_text(9, 9, 9).plain), main.COMPACT_WIDTH
         )
