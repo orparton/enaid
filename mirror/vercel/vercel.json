@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "rewrites": [
-    { "source": "/", "destination": "/api/relay" }
+  "routes": [
+    { "src": "^/$", "methods": ["POST"], "dest": "/api/relay" },
+    { "handle": "filesystem" }
   ]
 }

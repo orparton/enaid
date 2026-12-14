@@ -1,0 +1,15 @@
+# Backup relay mirror: a static project page at /, and the forwarding function
+# at /api/relay. No build step and no dependencies -- Netlify runs the function
+# as-is on its Node runtime.
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+
+[[redirects]]
+  from = "/api/relay"
+  to = "/.netlify/functions/relay"
+  status = 200
+  force = true

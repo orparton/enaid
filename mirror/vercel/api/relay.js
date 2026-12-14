@@ -12,8 +12,10 @@
  *   ENAID_RELAY_FALLBACK_URL=https://<project>.vercel.app
  *
  * The client uses it only after the primary relay fails to connect, and the
- * session stays on it while it answers. `vercel.json` rewrites `/` to this
- * function, so the mirror URL is a bare host; `/api/relay` works too.
+ * session stays on it while it answers. `vercel.json` sends `POST /` here, so
+ * the mirror URL is a bare host; `/api/relay` works too, for both POST and
+ * anything that probes the endpoint. Every other request, including a browser
+ * GET `/`, is served the static page in `public/index.html`.
  *
  * The forward is transparent: the JSON body (action, token, payload) and the
  * caller's X-Forwarded-For go upstream unchanged, and the relay's status and

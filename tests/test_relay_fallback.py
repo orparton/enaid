@@ -134,7 +134,7 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_mirror_that_matches_the_primary_is_ignored(self):
         backend = self._backend(fallback="https://primary.test/")
-        self.assertIsNone(backend.fallback_url)
+        self.assertEqual(backend.fallback_urls, [])
         client = self._use(backend, db.httpx.ConnectError("blocked"))
 
         with self.assertRaises(db.EnaidError):
@@ -143,7 +143,7 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_filtered_default_relay_reaches_the_built_in_mirror(self):
         backend = db.RelayBackend(
-            db.DEFAULT_API_URL, fallback_url=db.DEFAULT_FALLBACK_URL
+            db.DEFAULT_API_URL, fallback_url=list(db.DEFAULT_FALLBACK_URLS)
         )
         self.addAsyncCleanup(backend.close)
         client = self._use(
@@ -153,9 +153,38 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(await backend._call("ping"), {"ok": True})
-        self.assertEqual(client.urls, [db.DEFAULT_API_URL, db.DEFAULT_FALLBACK_URL])
+        self.assertEqual(
+            client.urls, [db.DEFAULT_API_URL, db.DEFAULT_FALLBACK_URLS[0]]
+        )
         self.assertTrue(backend.using_fallback)
         self.assertEqual(backend.label, "relay enaid-vercel.vercel.app (mirror)")
+
+    async def test_mirrors_are_tried_in_order_and_the_working_one_is_cached(self):
+        primary = "https://primary.test"
+        first = "https://first.test"
+        second = "https://second.test/api/relay"
+        backend = db.RelayBackend(primary, fallback_url=[first, second])
+        self.addAsyncCleanup(backend.close)
+        client = self._use(
+            backend,
+            db.httpx.ConnectError("blocked"),
+            db.httpx.ConnectTimeout("first mirror blocked"),
+            FakeResponse({"ok": True}),
+            FakeResponse({"ok": True}),
+        )
+
+        self.assertEqual(await backend._call("ping"), {"ok": True})
+        self.assertEqual(await backend._call("ping"), {"ok": True})
+        self.assertEqual(client.urls, [primary, first, second, second])
+        self.assertTrue(backend.using_fallback)
+        self.assertEqual(backend.label, "relay second.test (mirror)")
+
+    async def test_a_blocked_host_is_given_up_after_three_seconds(self):
+        backend = self._backend()
+        self.assertEqual(db.RELAY_CONNECT_TIMEOUT, 3.0)
+        self.assertEqual(
+            backend._client.timeout.connect, db.RELAY_CONNECT_TIMEOUT
+        )
 
     async def test_no_mirror_configured_behaves_exactly_as_before(self):
         backend = self._backend(fallback=None)
@@ -181,38 +210,67 @@ class ConfigureFallbackTests(unittest.TestCase):
             }
         )
         self.assertEqual(database.mode, "relay")
-        self.assertEqual(database.backend.fallback_url, "https://mirror.example.test")
+        self.assertEqual(
+            database.backend.fallback_urls, ["https://mirror.example.test"]
+        )
 
     def test_the_fallback_rides_along_with_the_default_relay(self):
         database = self._configure(
             {db.RELAY_FALLBACK_ENV: "https://mirror.example.test"}
         )
         self.assertEqual(database.backend.api_url, db.DEFAULT_API_URL)
-        self.assertEqual(database.backend.fallback_url, "https://mirror.example.test")
+        self.assertEqual(
+            database.backend.fallback_urls, ["https://mirror.example.test"]
+        )
 
-    def test_the_default_relay_carries_the_built_in_mirror(self):
+    def test_the_default_relay_carries_both_built_in_mirrors_in_order(self):
         database = self._configure({})
         self.assertEqual(database.backend.api_url, db.DEFAULT_API_URL)
-        self.assertEqual(database.backend.fallback_url, db.DEFAULT_FALLBACK_URL)
-        built_in = urlsplit(db.DEFAULT_FALLBACK_URL)
-        self.assertEqual(built_in.scheme, "https")
-        self.assertEqual(built_in.netloc, "enaid-vercel.vercel.app")
-        self.assertEqual(built_in.path, "")
+        self.assertEqual(
+            database.backend.fallback_urls, list(db.DEFAULT_FALLBACK_URLS)
+        )
+        vercel, netlify = (urlsplit(url) for url in database.backend.fallback_urls)
+        self.assertEqual((vercel.scheme, vercel.netloc), ("https", "enaid-vercel.vercel.app"))
+        self.assertEqual(vercel.path, "")
+        self.assertEqual((netlify.scheme, netlify.netloc), ("https", "enaid-bbs.netlify.app"))
+        self.assertEqual(netlify.path, "/api/relay")
+
+    def test_a_comma_separated_override_replaces_the_built_in_mirrors(self):
+        database = self._configure(
+            {
+                db.RELAY_FALLBACK_ENV:
+                    "https://first.example.test, https://second.example.test/api/relay,"
+            }
+        )
+        self.assertEqual(
+            database.backend.fallback_urls,
+            ["https://first.example.test", "https://second.example.test/api/relay"],
+        )
 
     def test_a_named_relay_gets_no_mirror_unless_asked(self):
         database = self._configure({"ENAID_API_URL": "https://relay.example.test"})
-        self.assertIsNone(database.backend.fallback_url)
+        self.assertEqual(database.backend.fallback_urls, [])
 
     def test_a_plain_http_mirror_is_refused_off_localhost(self):
         with self.assertRaises(db.EnaidError) as caught:
             db.configure({db.RELAY_FALLBACK_ENV: "http://mirror.example.test"})
         self.assertIn("https://", str(caught.exception))
 
+    def test_one_plain_http_mirror_in_a_list_is_refused(self):
+        with self.assertRaises(db.EnaidError) as caught:
+            db.configure(
+                {
+                    db.RELAY_FALLBACK_ENV:
+                        "https://good.example.test, http://bad.example.test"
+                }
+            )
+        self.assertIn("https://", str(caught.exception))
+
     def test_an_empty_fallback_leaves_the_primary_alone(self):
         database = self._configure(
             {"ENAID_API_URL": "https://relay.example.test", db.RELAY_FALLBACK_ENV: " "}
         )
-        self.assertIsNone(database.backend.fallback_url)
+        self.assertEqual(database.backend.fallback_urls, [])
 
 
 if __name__ == "__main__":
