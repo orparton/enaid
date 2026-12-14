@@ -8,6 +8,7 @@ import worker, {
   banUser,
   bootstrapOwner,
   clearWordListCache,
+  clientIp,
   deleteChatMessage,
   getChat,
   resetChatLimits,
@@ -1302,6 +1303,7 @@ test("delete_account erases only the token owner and never bans the handle", asy
         "notifications",
         "post_bookmarks",
         "posts",
+        "chat_messages",
         "users",
       ],
     );
@@ -5042,6 +5044,187 @@ test("delete_chat_message reports a line that is already gone", async () => {
     });
     assert.equal(response.status, 404);
     assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+// ------------------------------------------------------- audit fixes
+
+test("an unsigned mirror address header never chooses the bucket", async () => {
+  const request = (headers) =>
+    new Request("https://relay.test/", { method: "POST", headers });
+  // the caller controls this header, so without a shared secret it is ignored
+  assert.equal(
+    await clientIp(
+      request({
+        "x-mirror-client-ip": "203.0.113.9",
+        "cf-connecting-ip": "198.51.100.4",
+      }),
+      {},
+    ),
+    "198.51.100.4",
+  );
+  // a signature with no secret configured proves nothing either
+  assert.equal(
+    await clientIp(
+      request({
+        "x-mirror-client-ip": "203.0.113.9",
+        "x-mirror-timestamp": String(Math.floor(Date.now() / 1000)),
+        "x-mirror-sig": "a".repeat(64),
+        "cf-connecting-ip": "198.51.100.4",
+      }),
+      {},
+    ),
+    "198.51.100.4",
+  );
+
+  // a mirror that signs the address it saw still gets per-client buckets
+  const secret = "mirror-secret";
+  const stamp = String(Math.floor(Date.now() / 1000));
+  const sig = createHmac("sha256", secret)
+    .update(`${stamp}:203.0.113.9`)
+    .digest("hex");
+  const signed = (when, signature) =>
+    request({
+      "x-mirror-client-ip": "203.0.113.9",
+      "x-mirror-timestamp": when,
+      "x-mirror-sig": signature,
+      "cf-connecting-ip": "198.51.100.4",
+    });
+  assert.equal(
+    await clientIp(signed(stamp, sig), { MIRROR_HMAC_SECRET: secret }),
+    "203.0.113.9",
+  );
+
+  // an old signature is not replayed into its own bucket
+  const oldStamp = String(Math.floor(Date.now() / 1000) - 3600);
+  const oldSig = createHmac("sha256", secret)
+    .update(`${oldStamp}:203.0.113.9`)
+    .digest("hex");
+  assert.equal(
+    await clientIp(signed(oldStamp, oldSig), { MIRROR_HMAC_SECRET: secret }),
+    "198.51.100.4",
+  );
+});
+
+test("a suspended [mod] loses the moderation powers too", async () => {
+  const stub = stubSuspended({
+    is_owner: 1,
+    is_mod: 1,
+    suspended_until: unixNow() + 3600,
+    suspend_reason: "spam",
+  });
+  try {
+    const token = sessionToken(3);
+    const calls = [
+      pinPost(LINK_ENV, { token, post_id: 1 }),
+      deletePost(LINK_ENV, { token, post_id: 1 }),
+      banUser(LINK_ENV, { token, user_id: 2, reason: "harassment" }),
+      unbanUsername(LINK_ENV, { token, username: "crt_kid" }),
+      grantBadge(LINK_ENV, { token, user_id: 2, badge: "helper" }),
+      setMod(LINK_ENV, { token, user_id: 2, is_mod: 1 }),
+      deleteChatMessage(LINK_ENV, { token, message_id: 5 }),
+    ];
+    for (const response of await Promise.all(calls)) {
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).code, "suspended");
+    }
+    assert.equal(stub.writes.length, 0, "a muted [mod] writes nothing");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("update_profile is capped at six saves per ten minutes", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 77, username: "capcheck" })],
+      };
+    }
+    if (sql.startsWith("UPDATE users SET")) return { write: true };
+    return null;
+  });
+  try {
+    const statuses = [];
+    for (let index = 0; index < 7; index += 1) {
+      const response = await updateProfile(LINK_ENV, {
+        token: sessionToken(77),
+        bio: `bio ${index}`,
+      });
+      statuses.push(response.status);
+    }
+    assert.deepEqual(statuses.slice(0, 6), [200, 200, 200, 200, 200, 200]);
+    assert.equal(statuses[6], 429);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a save that changes nothing leaves the feed generation alone", async () => {
+  const cols = [...USER_COLUMNS, "bio", "ascii_avatar", "accent_color", "status"];
+  const cells = () => [
+    ...userRowCells({ id: 78, username: "steady" }),
+    textCell("old bio"),
+    textCell("art portrait"),
+    textCell("#7bd88f"),
+    textCell("away"),
+  ];
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return { cols, rows: [cells()] };
+    }
+    return null;
+  });
+  try {
+    const response = await updateProfile(LINK_ENV, {
+      token: sessionToken(78),
+      bio: "old bio",
+      ascii_avatar: "art portrait",
+      accent_color: "#7bd88f",
+      status: "away",
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.user.bio, "old bio");
+    assert.equal(stub.writes.length, 0, "no write, so no state bump");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("send_dm refuses a numeric recipient id that names no row", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
+    return null;
+  });
+  try {
+    const response = await sendDm(LINK_ENV, {
+      token: sessionToken(1),
+      recipient_id: 424242,
+      body: "hello",
+    });
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).error, "no such operator");
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("cyrillic and greek lookalikes fold to the latin term", async () => {
+  const stub = stubWordLists({ blanket: ["badword"], standalone: ["rape"] });
+  try {
+    // "bаdword" and "rаpe" carry a cyrillic а, which used to slip past
+    assert.equal(normalizeForFilter("b\u0430dword"), "badword");
+    assert.ok(await hasBlockedContent({}, "you b\u0430dw0rd"));
+    assert.ok(await hasBlockedContent({}, "r\u0430pe"));
+    // a greek alpha reads as an a too
+    assert.ok(await hasBlockedContent({}, "b\u03b1dword"));
+    // an ordinary non-latin sentence stays clean
+    assert.ok(!(await hasBlockedContent({}, "\u0445\u043e\u0440\u043e\u0448\u0438\u0439 \u0434\u0435\u043d\u044c")));
   } finally {
     stub.restore();
   }
