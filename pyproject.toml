@@ -70,5 +70,7 @@ include = [
     "PRIVACY.md",
     "LICENSE",
     "relay",
+    "examples",
+    "mirror",
     "tests",
 ]

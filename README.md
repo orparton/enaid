@@ -60,6 +60,23 @@ python main.py
 ```
 
 
+## Restricted networks
+
+Some school and office filters block `orparton.com` and `*.workers.dev`. If
+the relay cannot be reached at all (connection refused, DNS, proxy or TLS
+failure), the client keeps working through a mirror you point it at:
+
+```sh
+ENAID_RELAY_FALLBACK_URL=https://enaid-mirror.vercel.app python main.py
+```
+
+The mirror is used **only** after a failed connect, and the session stays on
+it while it answers; an error the relay itself returns never switches hosts.
+The login line reads `relay <host> (mirror)` so it is always visible which
+one is live. `mirror/vercel/` holds a zero-dependency proxy to deploy with
+`npx vercel --prod`; it forwards the JSON body and `X-Forwarded-For`
+unchanged and keeps no credentials of its own.
+
 ## Signing in
 
 The login screen asks for a handle and a passcode:
@@ -135,6 +152,15 @@ Program posts are screened on creation: fork bombs, reverse shells,
 credential paths and base64 execution chains are refused with
 `Post rejected by code safety filter.` `ascii` and `random` posts are never
 treated as programs.
+
+## Examples
+
+`examples/` holds two posts to start from:
+
+- `examples/wave_demo.js` — a dependency-free Node script, saved as a
+  `program` post so `v` runs it in the sandbox;
+- `examples/banner.txt` — a compact retro BBS banner (12 lines, 52 columns),
+  saved as an `ascii` post so it renders without collapsing.
 
 ## Notes
 
