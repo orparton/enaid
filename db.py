@@ -165,10 +165,11 @@ NEW_OPERATOR_BIO = ""
 # The public relay a fresh clone talks to when nothing is configured: the
 # Cloudflare Worker in relay/, served on the orparton.com custom domain.
 DEFAULT_API_URL = "https://enaid.orparton.com"
-# Optional mirror for networks that block orparton.com or *.workers.dev (many
-# school filters do). Set ENAID_RELAY_FALLBACK_URL to a deployed proxy from
-# mirror/vercel/: the client stays on the primary until a connection or TLS
-# error, then sends the rest of the session to the mirror.
+# Mirror for networks that block orparton.com or *.workers.dev (many school
+# filters do): the Vercel proxy in mirror/vercel/. A client on the default
+# relay stays on the primary until a connection or TLS error, then sends the
+# rest of the session to the mirror. ENAID_RELAY_FALLBACK_URL overrides it.
+DEFAULT_FALLBACK_URL = "https://enaid-vercel.vercel.app"
 RELAY_FALLBACK_ENV = "ENAID_RELAY_FALLBACK_URL"
 # The reserved official handle. Matching it never grants [owner]: the amber
 # badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
@@ -6305,6 +6306,11 @@ def configure(
         api_url = _remote_url(api_url, "ENAID_API_URL", ("https", "http"))
     if fallback_url:
         fallback_url = _remote_url(fallback_url, RELAY_FALLBACK_ENV, ("https", "http"))
+    elif not api_url:
+        # Nothing configured: the shared public relay comes with its mirror, so
+        # a filtered orparton.com does not strand a fresh clone. A relay named
+        # by ENAID_API_URL is never rerouted unless its operator asks for one.
+        fallback_url = DEFAULT_FALLBACK_URL
     if db_url:
         db_url = _remote_url(
             db_url, "TURSO_DB_URL", ("libsql", "https", "wss", "http", "ws")

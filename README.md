@@ -63,8 +63,16 @@ python main.py
 ## Restricted networks
 
 Some school and office filters block `orparton.com` and `*.workers.dev`. If
-the relay cannot be reached at all (connection refused, DNS, proxy or TLS
-failure), the client keeps working through a mirror you point it at:
+the default relay cannot be reached at all (connection refused, DNS, proxy or
+TLS failure), the client keeps working through a built-in mirror:
+
+```sh
+https://enaid-vercel.vercel.app
+```
+
+No configuration is needed for it. Set `ENAID_RELAY_FALLBACK_URL` to point at
+a different proxy instead; a relay you name with `ENAID_API_URL` uses no
+mirror unless that variable is set.
 
 ```sh
 ENAID_RELAY_FALLBACK_URL=https://enaid-mirror.vercel.app python main.py

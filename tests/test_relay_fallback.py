@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from urllib.parse import urlsplit
 
 import db
 
@@ -140,6 +141,22 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
             await backend._call("ping")
         self.assertEqual(client.urls, ["https://primary.test"])
 
+    async def test_a_filtered_default_relay_reaches_the_built_in_mirror(self):
+        backend = db.RelayBackend(
+            db.DEFAULT_API_URL, fallback_url=db.DEFAULT_FALLBACK_URL
+        )
+        self.addAsyncCleanup(backend.close)
+        client = self._use(
+            backend,
+            db.httpx.ConnectError("blocked"),
+            FakeResponse({"ok": True}),
+        )
+
+        self.assertEqual(await backend._call("ping"), {"ok": True})
+        self.assertEqual(client.urls, [db.DEFAULT_API_URL, db.DEFAULT_FALLBACK_URL])
+        self.assertTrue(backend.using_fallback)
+        self.assertEqual(backend.label, "relay enaid-vercel.vercel.app (mirror)")
+
     async def test_no_mirror_configured_behaves_exactly_as_before(self):
         backend = self._backend(fallback=None)
         client = self._use(backend, db.httpx.ConnectError("blocked"))
@@ -172,6 +189,19 @@ class ConfigureFallbackTests(unittest.TestCase):
         )
         self.assertEqual(database.backend.api_url, db.DEFAULT_API_URL)
         self.assertEqual(database.backend.fallback_url, "https://mirror.example.test")
+
+    def test_the_default_relay_carries_the_built_in_mirror(self):
+        database = self._configure({})
+        self.assertEqual(database.backend.api_url, db.DEFAULT_API_URL)
+        self.assertEqual(database.backend.fallback_url, db.DEFAULT_FALLBACK_URL)
+        built_in = urlsplit(db.DEFAULT_FALLBACK_URL)
+        self.assertEqual(built_in.scheme, "https")
+        self.assertEqual(built_in.netloc, "enaid-vercel.vercel.app")
+        self.assertEqual(built_in.path, "")
+
+    def test_a_named_relay_gets_no_mirror_unless_asked(self):
+        database = self._configure({"ENAID_API_URL": "https://relay.example.test"})
+        self.assertIsNone(database.backend.fallback_url)
 
     def test_a_plain_http_mirror_is_refused_off_localhost(self):
         with self.assertRaises(db.EnaidError) as caught:
