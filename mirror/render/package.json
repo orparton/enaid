@@ -1,0 +1,12 @@
+{
+  "name": "enaid-render-mirror",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency Render web service mirror for the enaid relay",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "GPL-3.0-or-later"
+}
