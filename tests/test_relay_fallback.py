@@ -24,9 +24,11 @@ class FakeClient:
     def __init__(self, replies) -> None:
         self.replies = list(replies)
         self.urls: list[str] = []
+        self.timeouts: list[float | None] = []
 
-    async def post(self, url, json=None):
+    async def post(self, url, json=None, timeout=None):
         self.urls.append(url)
+        self.timeouts.append(None if timeout is None else timeout.connect)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
@@ -186,6 +188,32 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
             backend._client.timeout.connect, db.RELAY_CONNECT_TIMEOUT
         )
 
+    async def test_a_sleeping_mirror_gets_longer_to_wake_than_the_primary(self):
+        backend = db.RelayBackend(
+            db.DEFAULT_API_URL, fallback_url=list(db.DEFAULT_FALLBACK_URLS)
+        )
+        self.addAsyncCleanup(backend.close)
+        client = self._use(
+            backend,
+            db.httpx.ConnectError("blocked"),
+            db.httpx.ConnectTimeout("vercel blocked"),
+            db.httpx.ConnectTimeout("netlify blocked"),
+            FakeResponse({"ok": True}),
+        )
+
+        self.assertEqual(await backend._call("ping"), {"ok": True})
+        self.assertEqual(
+            client.timeouts,
+            [
+                db.RELAY_CONNECT_TIMEOUT,
+                db.RELAY_CONNECT_TIMEOUT,
+                db.RELAY_CONNECT_TIMEOUT,
+                db.RELAY_WAKE_CONNECT_TIMEOUT,
+            ],
+        )
+        self.assertGreater(db.RELAY_WAKE_CONNECT_TIMEOUT, db.RELAY_CONNECT_TIMEOUT)
+        self.assertEqual(backend.label, "relay enaid.onrender.com (mirror)")
+
     async def test_no_mirror_configured_behaves_exactly_as_before(self):
         backend = self._backend(fallback=None)
         client = self._use(backend, db.httpx.ConnectError("blocked"))
@@ -223,17 +251,21 @@ class ConfigureFallbackTests(unittest.TestCase):
             database.backend.fallback_urls, ["https://mirror.example.test"]
         )
 
-    def test_the_default_relay_carries_both_built_in_mirrors_in_order(self):
+    def test_the_default_relay_carries_every_built_in_mirror_in_order(self):
         database = self._configure({})
         self.assertEqual(database.backend.api_url, db.DEFAULT_API_URL)
         self.assertEqual(
             database.backend.fallback_urls, list(db.DEFAULT_FALLBACK_URLS)
         )
-        vercel, netlify = (urlsplit(url) for url in database.backend.fallback_urls)
+        vercel, netlify, render = (
+            urlsplit(url) for url in database.backend.fallback_urls
+        )
         self.assertEqual((vercel.scheme, vercel.netloc), ("https", "enaid-vercel.vercel.app"))
         self.assertEqual(vercel.path, "")
         self.assertEqual((netlify.scheme, netlify.netloc), ("https", "enaid-bbs.netlify.app"))
         self.assertEqual(netlify.path, "/api/relay")
+        self.assertEqual((render.scheme, render.netloc), ("https", "enaid.onrender.com"))
+        self.assertEqual(render.path, "/api/relay")
 
     def test_a_comma_separated_override_replaces_the_built_in_mirrors(self):
         database = self._configure(

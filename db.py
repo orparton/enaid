@@ -171,19 +171,26 @@ NEW_OPERATOR_BIO = ""
 # Cloudflare Worker in relay/, served on the orparton.com custom domain.
 DEFAULT_API_URL = "https://enaid.orparton.com"
 # Mirrors for networks that block orparton.com or *.workers.dev (many school
-# filters do), tried in this order: the Vercel proxy in mirror/vercel/, then
-# the Netlify proxy in mirror/netlify/. A client on the default relay stays on
-# the primary until a connection or TLS error, then sends the rest of the
-# session to the first mirror that answers. ENAID_RELAY_FALLBACK_URL replaces
-# this list (comma-separated) when set.
+# filters do), tried in this order: the Vercel proxy in mirror/vercel/, the
+# Netlify proxy in mirror/netlify/, then the Render service in mirror/render/.
+# A client on the default relay stays on the primary until a connection or TLS
+# error, then sends the rest of the session to the first mirror that answers.
+# ENAID_RELAY_FALLBACK_URL replaces this list (comma-separated) when set.
 DEFAULT_FALLBACK_URLS = (
     "https://enaid-vercel.vercel.app",
     "https://enaid-bbs.netlify.app/api/relay",
+    "https://enaid.onrender.com/api/relay",
 )
 RELAY_FALLBACK_ENV = "ENAID_RELAY_FALLBACK_URL"
 # A blocked host fails at the connect, so the handshake is capped short and the
 # rest of the timeout is left for a relay that actually answered.
 RELAY_CONNECT_TIMEOUT = 3.0
+# A free Render instance sleeps when idle and needs longer than three seconds
+# just to accept a socket, so that host alone gets a longer handshake. The
+# primary keeps the short cap, which is what finds a blocked orparton.com fast
+# instead of hanging the login on a filter that swallows packets.
+RELAY_WAKE_CONNECT_TIMEOUT = 10.0
+RELAY_COLD_START_HOSTS = ("onrender.com",)
 # The reserved official handle. Matching it never grants [owner]: the amber
 # badge comes from an existing is_owner row, ENAID_OWNER_GITHUB_ID, or the
 # relay's ENAID_OWNER_BOOTSTRAP. A fresh registration of it is refused.
@@ -5357,6 +5364,7 @@ class RelayBackend(StateBackend):
             if url and url != self.api_url and url not in self.fallback_urls:
                 self.fallback_urls.append(url)
         self._active_url = self.api_url
+        self._request_timeout = timeout
         self._state_version: int | None = None
         self._client = _httpx_client(timeout, connect=RELAY_CONNECT_TIMEOUT)
 
@@ -5371,6 +5379,21 @@ class RelayBackend(StateBackend):
         host = urlsplit(self._active_url).hostname or self._active_url
         suffix = " (mirror)" if self.using_fallback else ""
         return f"relay {host}{suffix}"
+
+    def _connect_budget(self, url: str) -> Any:
+        """How long one host gets for its TCP/TLS handshake.
+
+        A filtered host fails at the connect, so most mirrors keep the short
+        cap. The free Render instance sleeps when idle and may need several
+        seconds just to accept the socket, so it alone is given the longer one.
+        """
+        host = (urlsplit(url).hostname or "").lower()
+        for suffix in RELAY_COLD_START_HOSTS:
+            if host == suffix or host.endswith("." + suffix):
+                return httpx.Timeout(
+                    self._request_timeout, connect=RELAY_WAKE_CONNECT_TIMEOUT
+                )
+        return httpx.Timeout(self._request_timeout, connect=RELAY_CONNECT_TIMEOUT)
 
     async def _post(self, body: dict[str, Any]) -> Any:
         """POST one action, moving down the mirror list only when blocked.
@@ -5390,7 +5413,9 @@ class RelayBackend(StateBackend):
         last_error: Exception | None = None
         for url in ordered:
             try:
-                response = await self._client.post(url, json=body)
+                response = await self._client.post(
+                    url, json=body, timeout=self._connect_budget(url)
+                )
             except Exception as exc:  # connection, DNS, proxy or TLS failure
                 last_error = exc
                 continue

@@ -69,9 +69,11 @@ TLS failure), the client walks a built-in list of mirrors:
 ```sh
 https://enaid-vercel.vercel.app            # 1st
 https://enaid-bbs.netlify.app/api/relay    # 2nd
+https://enaid.onrender.com/api/relay       # 3rd
 ```
 
-No configuration is needed. Each host gets a 3-second connect timeout, and the
+No configuration is needed. Each host gets a 3-second connect timeout (10
+seconds for the Render mirror, whose free instance sleeps when idle), and the
 first one that answers becomes the active relay for the rest of the session.
 Set `ENAID_RELAY_FALLBACK_URL` to replace the list with your own, comma
 separated; a relay you name with `ENAID_API_URL` uses no mirror unless that
@@ -84,9 +86,10 @@ ENAID_RELAY_FALLBACK_URL=https://first.example,https://second.example/api/relay 
 Mirrors are used **only** after a failed connect, and the session stays on the
 one that answers; an error the relay itself returns never switches hosts. The
 login line reads `relay <host> (mirror)` so it is always visible which one is
-live. `mirror/vercel/` and `mirror/netlify/` each hold a zero-dependency proxy
-with a static project page at `/`; both forward the JSON body and
-`X-Forwarded-For` unchanged and keep no credentials of their own.
+live. `mirror/vercel/`, `mirror/netlify/` and `mirror/render/` each hold a
+zero-dependency proxy with a static project page at `/`; all of them forward
+the JSON body and `X-Forwarded-For` unchanged and keep no credentials of their
+own.
 
 ## Signing in
 
