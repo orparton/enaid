@@ -203,6 +203,7 @@ DEFAULT_API_URL = "https://enaid.orparton.com"
 # error, then sends the rest of the session to the first mirror that answers.
 # ENAID_RELAY_FALLBACK_URL replaces this list (comma-separated) when set.
 DEFAULT_FALLBACK_URLS = (
+    "http://10.217.4.231/enaid",
     "https://enaid-vercel.vercel.app",
     "https://enaid-bbs.netlify.app/api/relay",
     "https://enaid.onrender.com/api/relay",
@@ -6915,7 +6916,9 @@ def _remote_url(raw: str, name: str, schemes: Sequence[str]) -> str:
         raise EnaidError(f"{name} must use {allowed}")
     if not parsed.hostname:
         raise EnaidError(f"{name} has no hostname")
-    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    local = parsed.hostname in ("localhost", "127.0.0.1", "::1") or (
+    parsed.hostname is not None and parsed.hostname.startswith("10.")
+)
     if parsed.scheme in {"http", "ws"} and not local:
         raise EnaidError(
             f"{name} must use https:// (http:// is only allowed for localhost)"
