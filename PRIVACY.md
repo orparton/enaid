@@ -26,6 +26,10 @@ confirm that you are at least 13 years old.
   account against `api.github.com` and is **not** stored.
 - Account flags and metadata: `is_owner`, `github_only` (passcode login
   lock), `created_at`, and any custom badges an `[owner]` granted.
+- **Optional two-factor (TOTP)** — only if you turn on 2FA: the base32 secret
+  in `users.totp_secret`, whether setup was confirmed, the SHA-256 hashes of
+  five single-use backup codes, and the last accepted time step (used to block
+  replay). The secret is never returned to another client.
 
 **Profile and activity**
 
@@ -79,7 +83,8 @@ sale.
 - **Piston (`emkc.org`)** runs a snippet only when you press
   `[ run in sandbox ]` on a program post. The code and its language tag are
   POSTed to `https://emkc.org/api/v2/piston/execute`, which executes them in a
-  network-isolated container (5-second limit, 128 MB) — never on your machine.
+  network-isolated container (3-second run limit, 5-second compile limit, 128 MB)
+  — never on your machine.
   Your handle, session token and profile are not sent; only the sanitized
   stdout, stderr, exit code and signal come back.
 - **GitHub (optional)** is contacted only for GitHub sign-in/linking, via the
