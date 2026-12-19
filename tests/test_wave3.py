@@ -150,6 +150,25 @@ class PresenceTests(unittest.TestCase):
         self.assertIn("\u25cb", line)
         self.assertNotIn("[posting...]", line)
 
+    def test_presence_words_are_never_custom_status_labels(self):
+        now = time.time()
+        for word in ("online", "idle", "offline", "away", "Online"):
+            self.assertEqual(widgets.display_status(word), "")
+            user = {
+                "id": 2,
+                "username": "alice",
+                "status": word,
+                "tag": "[+]",
+                "badges": [],
+                "accent_color": "#7bd88f",
+                "last_seen_at": int(now - 5),
+                "activity": "",
+            }
+            profile = widgets.profile_meta_text(user, 0, "#ffb000").plain.lower()
+            self.assertNotIn(f"[ {word.lower()} ]", profile)
+            row = widgets.peer_line(user).plain.lower()
+            self.assertNotIn(word.lower(), row)
+
     def test_mentions_are_lowercased_deduplicated_and_not_mid_word(self):
         found = db.mention_handles(
             "hey @Alice and @alice, cc @crt_kid",
@@ -158,6 +177,50 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(found, ["alice", "crt_kid"])
         self.assertEqual(db.mention_handles("mail me at bob@alice.dev"), [])
         self.assertEqual(db.mention_handles("no handle here"), [])
+
+
+class LoginPresenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_newest_users_hides_presence_words(self):
+        from textual.app import App
+
+        class FakeDb:
+            async def all_users(self):
+                return [
+                    {
+                        "id": 2,
+                        "username": "alice",
+                        "status": "online",
+                        "accent_color": "#ffb000",
+                        "last_seen_at": int(time.time()),
+                    },
+                    {
+                        "id": 1,
+                        "username": "bob",
+                        "status": "offline",
+                        "accent_color": "#5fafff",
+                        "last_seen_at": 0,
+                    },
+                ]
+
+        class LoginApp(App):
+            CSS_PATH = str(Path(__file__).resolve().parent.parent / "enaid.tcss")
+
+            def __init__(self):
+                super().__init__()
+                self.db = FakeDb()
+                self.startup_error = None
+
+            def on_mount(self):
+                self.push_screen(main.LoginScreen())
+
+        app = LoginApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            text = app.screen.query_one("#login-seeds").content.plain.lower()
+            self.assertIn("@alice", text)
+            self.assertIn("@bob", text)
+            self.assertNotIn("online", text)
+            self.assertNotIn("offline", text)
 
 
 class AlertBase(unittest.IsolatedAsyncioTestCase):

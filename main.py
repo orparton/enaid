@@ -50,6 +50,7 @@ from widgets import (
     MUTED,
     ModerationModal,
     WallOfShameModal,
+    display_status,
     filter_posts,
     post_kind,
     presence_text,
@@ -628,7 +629,7 @@ class LoginScreen(Screen):
         newest = users[:LOGIN_PREVIEW]
         for user in newest:
             accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else TEXT
-            custom = sanitize_text(user["status"])
+            custom = display_status(user["status"])
             seeds.append("\n  ")
             seeds.append_text(presence_text(user))
             seeds.append(f" @{sanitize_text(user['username'])}", style=accent)
