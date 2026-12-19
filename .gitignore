@@ -11,3 +11,8 @@ __pycache__/
 relay/.wrangler/
 # screen recordings never belong in the repo
 *.avi
+# temporary and scratch files
+*_TEMP.md
+*_DRAFT*.md
+scratch/
+tmp/

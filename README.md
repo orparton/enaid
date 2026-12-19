@@ -193,6 +193,21 @@ treated as programs.
 - `examples/banner.txt` — a compact retro BBS banner (12 lines, 52 columns),
   saved as an `ascii` post so it renders without collapsing.
 
+## Importing ANSI art
+
+`import_ansi.py` turns a downloaded `window.frames` ANSI art file into a
+profile portrait or an `ascii` feed post, so long frame arrays never have to
+go through the terminal clipboard:
+
+```sh
+python import_ansi.py ./frames.js --user hexwitch
+python import_ansi.py https://example.test/frames.js --post
+python import_ansi.py frames.js --out frames.en.txt
+```
+
+It accepts `window.frames = [ ... ]` files, bare arrays of ANSI strings, and
+`---FRAME---` separated text. Use `--db PATH` to choose a database file.
+
 ## Notes
 
 - A permanent ban is **quiet** unless the moderator ticks `[ ] include on
@@ -213,6 +228,10 @@ treated as programs.
 
 What `enaid` stores, which providers run it, and how to delete your data:
 [PRIVACY.md](PRIVACY.md).
+
+## Contributing
+
+Branching strategy and Pull Request rules: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
