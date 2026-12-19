@@ -235,9 +235,20 @@ def display_bio(bio: str | None) -> str:
     return "" if text == LEGACY_BIO else text
 
 
+# The stored status column once held a presence flag; those words are not
+# custom statuses and must never be printed beside a handle.
+PRESENCE_WORDS = frozenset({"online", "idle", "offline", "away"})
+
+
+def display_status(status: Any) -> str:
+    """A custom status as the UI shows it: presence words read as blank."""
+    text = " ".join(sanitize_text(str(status or "")).split())
+    return "" if text.casefold() in PRESENCE_WORDS else text
+
+
 def short_status(status: str, limit: int = PEER_STATUS_MAX) -> str:
     """Collapse a status to one line, elided if it exceeds the row budget."""
-    text = " ".join(sanitize_text(status).split())
+    text = display_status(status)
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "\u2026"
@@ -1438,7 +1449,7 @@ def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
 CHAT_HELP = (
     ("/me <text>", "emote an action"),
     ("/clear", "empty this pane"),
-    ("/users", "list who is online"),
+    ("/users", "list who is active"),
     ("/del <id>", "remove a line ([mod] or [owner])"),
     ("/help", "this list"),
 )
@@ -3425,8 +3436,8 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             )
             yield Static(Text("status"), classes="field-label")
             yield Input(
-                value=self.user["status"],
-                placeholder="online / away / offline",
+                value=display_status(self.user["status"]),
+                placeholder="what are you working on?",
                 max_length=24,
                 id="edit-status",
                 classes="compact-input",

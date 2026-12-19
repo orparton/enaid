@@ -925,7 +925,7 @@ class ChatModal(ModalScreen[bool]):
                 yield VerticalScroll(id="chat-log")
                 with Vertical(id="chat-side"):
                     yield Static(
-                        Text("online", style=widgets.MUTED), id="chat-users-head"
+                        Text("active", style=widgets.MUTED), id="chat-users-head"
                     )
                     yield VerticalScroll(id="chat-users")
             yield Input(
@@ -1068,7 +1068,7 @@ class ChatModal(ModalScreen[bool]):
         self._online = online
         try:
             self.query_one("#chat-users-head", Static).update(
-                Text(f"online ({len(online)})", style=widgets.MUTED)
+                Text(f"active ({len(online)})", style=widgets.MUTED)
             )
             listing = self.query_one("#chat-users", VerticalScroll)
         except Exception:  # pragma: no cover - the room just closed
@@ -1117,7 +1117,7 @@ class ChatModal(ModalScreen[bool]):
             return
         if lowered == "/users":
             names = ", ".join(f"@{entry['username']}" for entry in self._online)
-            await self._append_notice(names or "nobody is online")
+            await self._append_notice(names or "nobody is active")
             return
         if lowered == "/del" or lowered.startswith("/del "):
             await self._delete(value[4:].strip())

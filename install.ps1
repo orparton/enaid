@@ -121,10 +121,22 @@ if ($LASTEXITCODE -ne 0) { Stop-Install 'pip could not install requirements.txt'
 
 # ------------------------------------------------------------------- launcher
 
-$Wrapper = Join-Path $InstallDir 'enaid.cmd'
+$BinDir = Join-Path $InstallDir 'bin'
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$Wrapper = Join-Path $BinDir 'enaid.cmd'
 $wrapperLines = "@echo off`r`n`"$VenvPython`" `"$(Join-Path $InstallDir 'main.py')`" %*`r`n"
 [System.IO.File]::WriteAllText($Wrapper, $wrapperLines, [System.Text.Encoding]::ASCII)
 Write-Step "installed $Wrapper"
+
+# Put the launcher on the user PATH so typing `enaid` works in a new terminal.
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (-not $userPath) { $userPath = '' }
+$pathEntries = @($userPath -split ';' | Where-Object { $_ })
+if ($pathEntries -notcontains $BinDir) {
+    $newPath = (@($pathEntries) + $BinDir) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    Write-Step "added $BinDir to PATH (open a new terminal to use enaid)"
+}
 
 # ----------------------------------------------------------------------- icon
 #
@@ -223,7 +235,7 @@ if ($env:ENAID_NO_DESKTOP -ne '1') {
     }
 }
 
-Write-Step 'done -- start it from the enaid shortcut or run enaid.cmd'
+Write-Step 'done -- start it from the enaid shortcut or type enaid in a new terminal'
 
 # ---------------------------------------------------------------------- launch
 

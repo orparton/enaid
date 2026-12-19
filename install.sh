@@ -94,7 +94,15 @@ say "installed $LAUNCHER"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *)
-        say "note: $BIN_DIR is not on your PATH; add it, or run $LAUNCHER directly"
+        # make `enaid` work in the next terminal without manual setup
+        say "adding $BIN_DIR to PATH"
+        for rc in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
+            [ -f "$rc" ] || [ "$rc" = "$HOME/.profile" ] || continue
+            grep -Fq '# enaid launcher' "$rc" 2>/dev/null && continue
+            printf '\n# enaid launcher\ncase ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH" ;; esac\n' \
+                "$BIN_DIR" "$BIN_DIR" >>"$rc"
+        done
+        say "open a new terminal, or run: export PATH=\"$BIN_DIR:\$PATH\""
         ;;
 esac
 

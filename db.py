@@ -203,7 +203,6 @@ DEFAULT_API_URL = "https://enaid.orparton.com"
 # error, then sends the rest of the session to the first mirror that answers.
 # ENAID_RELAY_FALLBACK_URL replaces this list (comma-separated) when set.
 DEFAULT_FALLBACK_URLS = (
-    "http://10.217.4.231/enaid",
     "https://enaid-vercel.vercel.app",
     "https://enaid-bbs.netlify.app/api/relay",
     "https://enaid.onrender.com/api/relay",
@@ -5850,19 +5849,26 @@ class RelayBackend(StateBackend):
         super().__init__()
         if httpx is None:  # pragma: no cover
             raise EnaidError("httpx is required for relay mode: pip install httpx")
-        self.api_url = api_url.rstrip("/")
+        self.api_url = _remote_url(
+            api_url.rstrip("/"), "relay url", ("https", "http")
+        )
         # Mirrors reached only after the one before cannot be connected to:
         # the built-in Vercel and Netlify proxies, or a list supplied through
         # `ENAID_RELAY_FALLBACK_URL`. Duplicates and the primary itself are
         # dropped so a failed POST is never retried against the same host.
+        # Every mirror must be TLS: a plain HTTP relay would expose passcodes
+        # and session tokens to anyone on the network.
         if isinstance(fallback_url, str):
             candidates: Sequence[str] = (fallback_url,)
         else:
             candidates = fallback_url or ()
         self.fallback_urls: list[str] = []
         for candidate in candidates:
-            url = (candidate or "").strip().rstrip("/")
-            if url and url != self.api_url and url not in self.fallback_urls:
+            raw_url = (candidate or "").strip().rstrip("/")
+            if not raw_url:
+                continue
+            url = _remote_url(raw_url, "mirror url", ("https", "http"))
+            if url != self.api_url and url not in self.fallback_urls:
                 self.fallback_urls.append(url)
         self._active_url = self.api_url
         self._request_timeout = timeout
@@ -6916,9 +6922,7 @@ def _remote_url(raw: str, name: str, schemes: Sequence[str]) -> str:
         raise EnaidError(f"{name} must use {allowed}")
     if not parsed.hostname:
         raise EnaidError(f"{name} has no hostname")
-    local = parsed.hostname in ("localhost", "127.0.0.1", "::1") or (
-    parsed.hostname is not None and parsed.hostname.startswith("10.")
-)
+    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
     if parsed.scheme in {"http", "ws"} and not local:
         raise EnaidError(
             f"{name} must use https:// (http:// is only allowed for localhost)"

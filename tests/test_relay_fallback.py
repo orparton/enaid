@@ -283,6 +283,15 @@ class ConfigureFallbackTests(unittest.TestCase):
         database = self._configure({"ENAID_API_URL": "https://relay.example.test"})
         self.assertEqual(database.backend.fallback_urls, [])
 
+    def test_no_built_in_mirror_uses_plain_http(self):
+        for url in db.DEFAULT_FALLBACK_URLS:
+            self.assertEqual(urlsplit(url).scheme, "https", url)
+
+    def test_a_private_ip_plain_http_mirror_is_refused(self):
+        with self.assertRaises(db.EnaidError) as caught:
+            db.configure({db.RELAY_FALLBACK_ENV: "http://10.217.4.231/enaid"})
+        self.assertIn("https://", str(caught.exception))
+
     def test_a_plain_http_mirror_is_refused_off_localhost(self):
         with self.assertRaises(db.EnaidError) as caught:
             db.configure({db.RELAY_FALLBACK_ENV: "http://mirror.example.test"})
