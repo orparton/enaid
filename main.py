@@ -1,3 +1,19 @@
+# enaid - a terminal code-sharing social app.
+# Copyright (C) 2026 Pronotra Entertainment
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """enaid - a terminal code-sharing social app."""
 
 from __future__ import annotations
@@ -619,6 +635,7 @@ class LoginScreen(Screen):
         """Preview the newest registrations; the directory has the full list."""
         seeds = Text()
         seeds.append("newest users", style=MUTED)
+        seeds.append("  //  (C) 2026 Pronotra Entertainment", style=MUTED)
         try:
             users = await self.app.db.all_users()
         except EnaidError as exc:
@@ -1994,6 +2011,11 @@ class EnaidApp(App[None]):
 def main(argv: list[str] | None = None) -> None:
     """Run the app; ``--env-file`` is the only file a login may be read from."""
     parser = argparse.ArgumentParser(prog="enaid", add_help=True)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"enaid v{APP_VERSION} (C) 2026 Pronotra Entertainment",
+    )
     parser.add_argument(
         "--env-file",
         metavar="PATH",
