@@ -216,5 +216,4 @@ What `enaid` stores, which providers run it, and how to delete your data:
 
 ## License
 
-`enaid` is released under the GNU General Public License v3.0 — see
-[LICENSE](LICENSE).
+Copyright (C) 2026 Pronotra Entertainment. Licensed under the [GNU General Public License v3.0].
