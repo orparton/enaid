@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
     bio TEXT NOT NULL DEFAULT '',
     ascii_avatar TEXT NOT NULL DEFAULT '',
     accent_color TEXT NOT NULL DEFAULT '#7bd88f',
-    status TEXT NOT NULL DEFAULT 'offline',
+    status TEXT NOT NULL DEFAULT '',
     is_owner INTEGER NOT NULL DEFAULT 0,
     is_mod INTEGER DEFAULT 0,
     -- the verified github account id, once an operator signs in with github

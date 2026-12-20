@@ -184,7 +184,7 @@ class ContentFilterTests(ModerationBase):
         # nothing was written
         stored = await self.backend.get_user_by_id(self.member["id"])
         self.assertEqual(stored["bio"], "")
-        self.assertEqual(stored["status"], "online")
+        self.assertEqual(stored["status"], "")
 
     async def test_blocked_posts_are_refused(self):
         with self.assertRaises(db.EnaidError) as caught:

@@ -1263,7 +1263,8 @@ class MainScreen(Screen):
             user = await db.get_user_by_id(post["user_id"])
 
         if user is not None:
-            self.profile.show(user, await db.friend_count(user["id"]))
+            stats = await db.profile_stats(user["id"])
+            self.profile.show(user, stats)
 
     @on(FeedPanel.SelectionChanged)
     async def feed_selection_changed(self, event: FeedPanel.SelectionChanged) -> None:

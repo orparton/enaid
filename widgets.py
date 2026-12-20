@@ -329,17 +329,11 @@ def github_status_text(user: dict[str, Any]) -> Text:
 
 
 def two_factor_status_text(user: dict[str, Any]) -> Text:
-    """The `2fa on/off` line under the [ EDIT PROFILE ] card's buttons."""
+    """The concise `2fa on/off` label beside the [ EDIT PROFILE ] button."""
     on = int(user.get("totp_enabled") or 0) == 1
     body = Text()
     body.append("2fa ", style=MUTED)
     body.append("on" if on else "off", style=ACCENT if on else TEXT)
-    body.append(
-        "  //  one-time codes from an authenticator app"
-        if on
-        else "  //  optional second factor for passcode sign-in",
-        style=MUTED,
-    )
     return body
 
 
@@ -1274,45 +1268,418 @@ class SandboxRunnerModal(ModalScreen[None]):
         self.dismiss(None)
 
 
-def profile_meta_text(
-    user: dict[str, Any], friend_count: int, accent: str
-) -> Text:
-    """The identity card under the portrait: handle, presence, status, friends.
+# ----------------------------------------------------------------- profile
+# The two-column profile header: a compact emblem on the left, and on the right
+# the username banner, badge showcase and key-value metadata rows.
 
-    The custom status is bracketed only when there is one, so an account with
-    no status renders `● • 0 friends` instead of an empty `[  ]` slot.
+# A crisp 21x8 retro terminal skull; the fallback emblem when no avatar is set.
+DEFAULT_EMBLEM: tuple[str, ...] = (
+    "     .------------.",
+    "    /  .--------.  \\",
+    "   /  /         \\  \\",
+    "  |  |  .--.--.  |  |",
+    "  |  |  |  ||  | |  |",
+    "  |  |  '--''--' |  |",
+    "   \\  \\         /  /",
+    "    '--'--------'--'",
+)
+
+# The emblem's column count, measured from its widest row, never cropped.
+PROFILE_ART_WIDTH = max(len(row) for row in DEFAULT_EMBLEM)
+PROFILE_ART_MIN_WIDTH = PROFILE_ART_WIDTH
+PROFILE_ART_MAX_WIDTH = 28
+PROFILE_ART_PAD_RIGHT = 2
+PROFILE_ART_HEIGHT = 8
+PROFILE_KEY_WIDTH = 8
+# The tall primary banner: 4x8 dot-matrix glyphs drawn with half-blocks so
+# two pixel rows share one terminal row: a 4-row-tall banner, 5 columns per
+# character (4 glyph columns + 1 gap).
+DOT_FONT_ROWS = 8
+DOT_FONT_WIDTH = 4
+DOT_FONT: dict[str, tuple[str, ...]] = {
+    "A": (".##.", "#..#", "#..#", "####", "#..#", "#..#", "#..#", "...."),
+    "B": ("###.", "#..#", "#..#", "###.", "#..#", "#..#", "###.", "...."),
+    "C": (".##.", "#..#", "#...", "#...", "#...", "#..#", ".##.", "...."),
+    "D": ("###.", "#..#", "#..#", "#..#", "#..#", "#..#", "###.", "...."),
+    "E": ("####", "#...", "#...", "###.", "#...", "#...", "####", "...."),
+    "F": ("####", "#...", "#...", "###.", "#...", "#...", "#...", "...."),
+    "G": (".##.", "#..#", "#...", "#.##", "#..#", "#..#", ".###", "...."),
+    "H": ("#..#", "#..#", "#..#", "####", "#..#", "#..#", "#..#", "...."),
+    "I": ("###.", ".#..", ".#..", ".#..", ".#..", ".#..", "###.", "...."),
+    "J": ("..##", "...#", "...#", "...#", "#..#", "#..#", ".##.", "...."),
+    "K": ("#..#", "#.#.", "##..", "##..", "#.#.", "#..#", "#..#", "...."),
+    "L": ("#...", "#...", "#...", "#...", "#...", "#...", "####", "...."),
+    "M": ("#..#", "####", "####", "#..#", "#..#", "#..#", "#..#", "...."),
+    "N": ("#..#", "##.#", "##.#", "#.##", "#.##", "#..#", "#..#", "...."),
+    "O": (".##.", "#..#", "#..#", "#..#", "#..#", "#..#", ".##.", "...."),
+    "P": ("###.", "#..#", "#..#", "###.", "#...", "#...", "#...", "...."),
+    "Q": (".##.", "#..#", "#..#", "#..#", "#.##", "#.#.", ".##.", "...."),
+    "R": ("###.", "#..#", "#..#", "###.", "#.#.", "#..#", "#..#", "...."),
+    "S": (".##.", "#..#", "#...", ".##.", "...#", "#..#", ".##.", "...."),
+    "T": ("####", ".#..", ".#..", ".#..", ".#..", ".#..", ".#..", "...."),
+    "U": ("#..#", "#..#", "#..#", "#..#", "#..#", "#..#", ".##.", "...."),
+    "V": ("#..#", "#..#", "#..#", "#..#", "#..#", ".##.", ".##.", "...."),
+    "W": ("#..#", "#..#", "#..#", "#..#", "####", "####", "#..#", "...."),
+    "X": ("#..#", "#..#", ".##.", ".##.", "#..#", "#..#", "#..#", "...."),
+    "Y": ("#..#", "#..#", ".##.", ".##.", ".#..", ".#..", ".#..", "...."),
+    "Z": ("####", "...#", "..#.", "..#.", ".#..", ".#..", "####", "...."),
+    "a": ("....", "....", ".##.", "...#", ".###", "#..#", ".###", "...."),
+    "b": ("#...", "#...", "###.", "#..#", "#..#", "#..#", "###.", "...."),
+    "c": ("....", "....", ".##.", "#..#", "#...", "#..#", ".##.", "...."),
+    "d": ("...#", "...#", ".###", "#..#", "#..#", "#..#", ".###", "...."),
+    "e": ("....", "....", ".##.", "#..#", "####", "#...", ".##.", "...."),
+    "f": (".##.", ".#..", "###.", ".#..", ".#..", ".#..", ".#..", "...."),
+    "g": ("....", "....", ".###", "#..#", "#..#", ".###", "...#", ".##."),
+    "h": ("#...", "#...", "###.", "#..#", "#..#", "#..#", "#..#", "...."),
+    "i": (".#..", "....", ".#..", ".#..", ".#..", ".#..", ".#..", "...."),
+    "j": ("..#.", "....", "..#.", "..#.", "..#.", "..#.", "#.#.", ".#.."),
+    "k": ("#...", "#...", "#.#.", "##..", "##..", "#.#.", "#..#", "...."),
+    "l": (".#..", ".#..", ".#..", ".#..", ".#..", ".#..", ".##.", "...."),
+    "m": ("....", "....", "####", "#..#", "#..#", "#..#", "#..#", "...."),
+    "n": ("....", "....", "###.", "#..#", "#..#", "#..#", "#..#", "...."),
+    "o": ("....", "....", ".##.", "#..#", "#..#", "#..#", ".##.", "...."),
+    "p": ("....", "....", "###.", "#..#", "#..#", "###.", "#...", "#..."),
+    "q": ("....", "....", ".###", "#..#", "#..#", ".###", "...#", "...#"),
+    "r": ("....", "....", "#.##", "##..", "#...", "#...", "#...", "...."),
+    "s": ("....", "....", ".###", "#...", ".##.", "...#", "###.", "...."),
+    "t": (".#..", ".#..", "###.", ".#..", ".#..", ".#..", ".##.", "...."),
+    "u": ("....", "....", "#..#", "#..#", "#..#", "#..#", ".###", "...."),
+    "v": ("....", "....", "#..#", "#..#", "#..#", ".##.", ".##.", "...."),
+    "w": ("....", "....", "#..#", "#..#", "#..#", "####", "#..#", "...."),
+    "x": ("....", "....", "#..#", ".##.", ".##.", "#..#", "#..#", "...."),
+    "y": ("....", "....", "#..#", "#..#", "#..#", ".###", "...#", ".##."),
+    "z": ("....", "....", "####", "..#.", "..#.", ".#..", "####", "...."),
+    "0": (".##.", "#..#", "#.##", "#.##", "#..#", "#..#", ".##.", "...."),
+    "1": (".#..", "##..", ".#..", ".#..", ".#..", ".#..", "###.", "...."),
+    "2": (".##.", "#..#", "...#", "..#.", ".#..", "#...", "####", "...."),
+    "3": ("###.", "...#", "...#", ".##.", "...#", "...#", "###.", "...."),
+    "4": ("#..#", "#..#", "#..#", "####", "...#", "...#", "...#", "...."),
+    "5": ("####", "#...", "###.", "...#", "...#", "#..#", ".##.", "...."),
+    "6": (".##.", "#...", "#...", "###.", "#..#", "#..#", ".##.", "...."),
+    "7": ("####", "...#", "..#.", "..#.", ".#..", ".#..", ".#..", "...."),
+    "8": (".##.", "#..#", "#..#", ".##.", "#..#", "#..#", ".##.", "...."),
+    "9": (".##.", "#..#", "#..#", ".###", "...#", "...#", ".##.", "...."),
+    "@": (".##.", "#..#", "#.##", "#.##", "#...", "#..#", ".##.", "...."),
+    "_": ("....", "....", "....", "....", "....", "....", "....", "####"),
+    "-": ("....", "....", "....", "####", "....", "....", "....", "...."),
+    ".": ("....", "....", "....", "....", "....", "....", ".##.", "...."),
+    " ": ("....", "....", "....", "....", "....", "....", "....", "...."),
+}
+
+# The compact fallback: 3x5 glyphs, a 3-row-tall banner, 4 columns per char.
+DOT_COMPACT_ROWS = 5
+DOT_COMPACT_WIDTH = 3
+DOT_COMPACT_FONT: dict[str, tuple[str, ...]] = {
+    "A": (".#.", "#.#", "###", "#.#", "#.#"),
+    "B": ("##.", "#.#", "##.", "#.#", "##."),
+    "C": (".##", "#..", "#..", "#..", ".##"),
+    "D": ("##.", "#.#", "#.#", "#.#", "##."),
+    "E": ("###", "#..", "##.", "#..", "###"),
+    "F": ("###", "#..", "##.", "#..", "#.."),
+    "G": (".##", "#..", "#.#", "#.#", ".##"),
+    "H": ("#.#", "#.#", "###", "#.#", "#.#"),
+    "I": ("###", ".#.", ".#.", ".#.", "###"),
+    "J": ("..#", "..#", "..#", "#.#", ".#."),
+    "K": ("#.#", "#.#", "##.", "#.#", "#.#"),
+    "L": ("#..", "#..", "#..", "#..", "###"),
+    "M": ("#.#", "###", "###", "#.#", "#.#"),
+    "N": ("#.#", "##.", "#.#", "#.#", "#.#"),
+    "O": (".#.", "#.#", "#.#", "#.#", ".#."),
+    "P": ("##.", "#.#", "##.", "#..", "#.."),
+    "Q": (".#.", "#.#", "#.#", "###", ".##"),
+    "R": ("##.", "#.#", "##.", "#.#", "#.#"),
+    "S": (".##", "#..", ".#.", "..#", "##."),
+    "T": ("###", ".#.", ".#.", ".#.", ".#."),
+    "U": ("#.#", "#.#", "#.#", "#.#", "###"),
+    "V": ("#.#", "#.#", "#.#", "#.#", ".#."),
+    "W": ("#.#", "#.#", "###", "###", "#.#"),
+    "X": ("#.#", "#.#", ".#.", "#.#", "#.#"),
+    "Y": ("#.#", "#.#", ".#.", ".#.", ".#."),
+    "Z": ("###", "..#", ".#.", "#..", "###"),
+    "a": ("...", "...", "###", "#.#", ".##"),
+    "b": ("#..", "#..", "##.", "#.#", "##."),
+    "c": ("...", "...", ".##", "#..", ".##"),
+    "d": ("..#", "..#", ".##", "#.#", ".##"),
+    "e": ("...", ".##", "#.#", "###", "#.."),
+    "f": (".##", "#..", "##.", "#..", "#.."),
+    "g": ("...", ".##", "#.#", ".##", "..#"),
+    "h": ("#..", "#..", "##.", "#.#", "#.#"),
+    "i": (".#.", "...", ".#.", ".#.", ".#."),
+    "j": ("..#", "...", "..#", "..#", ".#."),
+    "k": ("#..", "#..", "#.#", "##.", "#.#"),
+    "l": (".#.", ".#.", ".#.", ".#.", ".#."),
+    "m": ("...", "...", "###", "#.#", "#.#"),
+    "n": ("...", "...", "##.", "#.#", "#.#"),
+    "o": ("...", "...", ".#.", "#.#", ".#."),
+    "p": ("...", "##.", "#.#", "##.", "#.."),
+    "q": ("...", ".##", "#.#", ".##", "..#"),
+    "r": ("...", "...", "##.", "#..", "#.."),
+    "s": ("...", "...", ".##", ".#.", "##."),
+    "t": ("#..", "###", "#..", "#..", ".#."),
+    "u": ("...", "...", "#.#", "#.#", ".##"),
+    "v": ("...", "...", "#.#", "#.#", ".#."),
+    "w": ("...", "...", "#.#", "###", "#.#"),
+    "x": ("...", "...", "#.#", ".#.", "#.#"),
+    "y": ("...", "#.#", "#.#", ".##", "..#"),
+    "z": ("...", "...", "###", ".#.", "###"),
+    "0": ("###", "#.#", "#.#", "#.#", "###"),
+    "1": (".#.", "##.", ".#.", ".#.", "###"),
+    "2": ("##.", "..#", ".#.", "#..", "###"),
+    "3": ("##.", "..#", ".#.", "..#", "##."),
+    "4": ("#.#", "#.#", "###", "..#", "..#"),
+    "5": ("###", "#..", "##.", "..#", "##."),
+    "6": (".##", "#..", "###", "#.#", "###"),
+    "7": ("###", "..#", ".#.", ".#.", ".#."),
+    "8": ("###", "#.#", "###", "#.#", "###"),
+    "9": ("###", "#.#", "###", "..#", "##."),
+    "@": (".##", "#.#", "###", "#..", ".##"),
+    "_": ("...", "...", "...", "...", "###"),
+    "-": ("...", "...", "###", "...", "..."),
+    ".": ("...", "...", "...", "...", ".#."),
+    " ": ("...", "...", "...", "...", "..."),
+}
+
+
+def _half_block(top: str, bottom: str) -> str:
+    """Two pixel rows as one row of full/half blocks."""
+    out: list[str] = []
+    for high, low in zip(top, bottom):
+        above = high == "#"
+        below = low == "#"
+        if above and below:
+            out.append("\u2588")
+        elif above:
+            out.append("\u2580")
+        elif below:
+            out.append("\u2584")
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
+def _render_dot_rows(
+    text: str,
+    font: dict[str, tuple[str, ...]],
+    pixel_rows: int,
+    pixel_width: int,
+) -> list[str] | None:
+    """Render ``text`` as half-block rows, or None when a glyph is missing."""
+    glyphs: list[tuple[str, ...]] = []
+    for char in text:
+        glyph = font.get(char)
+        if glyph is None:
+            return None
+        glyphs.append(glyph)
+    if not glyphs:
+        return []
+    blank = "." * pixel_width
+    rows: list[str] = []
+    for top_row in range(0, pixel_rows, 2):
+        cells: list[str] = []
+        for glyph in glyphs:
+            top = glyph[top_row]
+            bottom = (
+                glyph[top_row + 1]
+                if top_row + 1 < pixel_rows
+                else blank
+            )
+            cells.append(_half_block(top, bottom))
+        rows.append(" ".join(cells))
+    return rows
+
+
+def dot_matrix_rows(text: str) -> list[str] | None:
+    """Render ``text`` as 4 tall half-block rows (the primary banner)."""
+    return _render_dot_rows(text, DOT_FONT, DOT_FONT_ROWS, DOT_FONT_WIDTH)
+
+
+def compact_dot_matrix_rows(text: str) -> list[str] | None:
+    """Render ``text`` as 3 compact half-block rows (the fallback banner)."""
+    return _render_dot_rows(
+        text, DOT_COMPACT_FONT, DOT_COMPACT_ROWS, DOT_COMPACT_WIDTH
+    )
+
+
+def dot_matrix_width(text: str) -> int:
+    """Columns the tall banner needs, including the glyph gaps."""
+    return max(0, len(text) * (DOT_FONT_WIDTH + 1) - 1)
+
+
+def compact_dot_matrix_width(text: str) -> int:
+    """Columns the compact banner needs, including the glyph gaps."""
+    return max(0, len(text) * (DOT_COMPACT_WIDTH + 1) - 1)
+
+
+def visible_cell_width(lines: Any) -> int:
+    """Widest visible row in cells, with ANSI escape codes stripped."""
+    widest = 0
+    for line in lines or ():
+        clean = sanitize_ansi(str(line))
+        clean = _CSI_RE.sub("", clean)
+        clean = _OSC_RE.sub("", clean)
+        clean = _ESC_RE.sub("", clean)
+        width = Text(clean).cell_len
+        if width > widest:
+            widest = width
+    return widest
+
+
+def profile_art_width(
+    frames: Any, cap: int = PROFILE_ART_MAX_WIDTH
+) -> int:
+    """Exact cell width of rendered art, capped so one emblem stays sane."""
+    widest = 0
+    for frame in frames or ():
+        widest = max(widest, visible_cell_width(frame))
+    if widest <= 0:
+        return PROFILE_ART_WIDTH
+    return min(int(cap), widest)
+
+
+def profile_art_box_width(
+    frames: Any, cap: int = PROFILE_ART_MAX_WIDTH
+) -> int:
+    """Box width for #profile-art: visible cells plus the right padding."""
+    return profile_art_width(frames, cap) + PROFILE_ART_PAD_RIGHT
+
+
+def username_banner(username: str, accent: str, width: int | None = None) -> Text:
+    """The handle banner: tall dot-matrix, compact dots, then styled text."""
+    handle = sanitize_text(username)
+    # a caller with no measured width (tests, first paint) gets the tall banner
+    unmeasured = width is None or width <= 0
+    rows = dot_matrix_rows(handle)
+    if rows is not None and (
+        unmeasured or dot_matrix_width(handle) <= width
+    ):
+        return Text("\n".join(rows), style=f"bold {accent}")
+    compact = compact_dot_matrix_rows(handle)
+    if compact is not None and (
+        unmeasured or compact_dot_matrix_width(handle) <= width
+    ):
+        return Text("\n".join(compact), style=f"bold {accent}")
+    return Text(handle, style=f"bold {accent}")
+
+
+def profile_badges_text(user: dict[str, Any] | None) -> Text:
+    """Every badge in its tier colour, separated by mid-dots.
+
+    An operator with no badges gets a clean dotted divider instead.
     """
-    handle = sanitize_text(user["username"])
+    names = badge_names(user)
+    out = Text()
+    if not names:
+        out.append(" \u00b7 " * 10, style=MUTED)
+        return out
+    for index, name in enumerate(names):
+        if index:
+            out.append(" \u00b7 ", style=MUTED)
+        out.append_text(badge_text(name))
+    return out
+
+
+def profile_role(user: dict[str, Any]) -> str:
+    """The operator role shown in the metadata rows."""
+    badges = set(badge_names(user))
+    if "owner" in badges or int(user.get("is_owner") or 0) == 1:
+        return "owner"
+    if "mod" in badges or int(user.get("is_mod") or 0) == 1:
+        return "mod"
+    return "operator"
+
+
+def _meta_row(key: str, value: str, style: str = TEXT) -> Text:
+    row = Text()
+    row.append(f"{key.upper():<{PROFILE_KEY_WIDTH}}", style=MUTED)
+    row.append(value, style=style)
+    return row
+
+
+def normalize_profile_stats(
+    stats: dict[str, Any] | None,
+) -> dict[str, int]:
+    """Safe POSTS / FOLLOWERS / FOLLOWING counters for the profile footer."""
+    raw = stats if isinstance(stats, dict) else {}
+    out: dict[str, int] = {}
+    for key in ("posts", "followers", "following"):
+        try:
+            out[key] = max(0, int(raw.get(key) or 0))
+        except (TypeError, ValueError):
+            out[key] = 0
+    return out
+
+
+def profile_meta_text(
+    user: dict[str, Any],
+    stats: dict[str, Any] | None,
+    accent: str,
+) -> Text:
+    """Stat bar plus custom STATUS / BIO rows under the badge showcase."""
+    counts = normalize_profile_stats(stats)
     meta = Text()
-    meta.append(f"@{handle}", style=f"bold {accent}")
-    meta.append("\n")
-    meta.append_text(presence_text(user))
-    activity = activity_label(user)
-    if activity:
-        meta.append(" ")
-        meta.append(activity, style=PRIMARY)
-    custom = short_status(sanitize_text(user.get("status")), limit=24)
+    for index, key in enumerate(("POSTS", "FOLLOWERS", "FOLLOWING")):
+        if index:
+            meta.append("   ", style=MUTED)
+        meta.append(f"{key} ", style=MUTED)
+        meta.append(str(counts[key.lower()]), style=TEXT)
+    custom = short_status(sanitize_text(user.get("status")), limit=36)
     if custom:
-        meta.append(f" [ {custom} ]", style=MUTED)
-    meta.append(f" \u2022 {friend_count} friends", style=TEXT)
-    meta.append("\n")
-    if badge_names(user):
-        # every earned badge, in full, each in its own tier colour
-        meta.append_text(badges_text(user))
         meta.append("\n")
-    meta.append(display_bio(user.get("bio")), style=TEXT)
+        meta.append_text(_meta_row("status", f"[ {custom} ]", accent))
+    bio = display_bio(user.get("bio"))
+    if bio:
+        meta.append("\n")
+        meta.append_text(_meta_row("bio", bio, TEXT))
     return meta
 
 
+def profile_avatar_animation(user: dict[str, Any]) -> AsciiAnimation:
+    """The avatar preview: the stored art, or the default Braille emblem."""
+    spec = user.get("ascii_avatar") or ""
+    if not spec.strip():
+        return AsciiAnimation(
+            "flipbook", "emblem", frames=(DEFAULT_EMBLEM,)
+        )
+    animation = parse_animation(spec)
+    if animation is not None:
+        return animation
+    # unknown placeholder: show the stored text, sanitized on build
+    rows = tuple(spec.splitlines())
+    return AsciiAnimation("flipbook", "static", frames=(rows,))
+
+
+def profile_rule_text() -> Text:
+    """A full-width horizontal divider under the identity block."""
+    return Text("\u2500" * 200, style=MUTED)
+
+
+class _ProfileColumn(Vertical):
+    """A vertical box that takes its child widgets at construction."""
+
+    def __init__(self, children: list[Any] = (), **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._children = list(children)
+
+    def compose(self) -> ComposeResult:
+        yield from self._children
+
+
+class _ProfileRow(Horizontal):
+    """A horizontal box that takes its child widgets at construction."""
+
+    def __init__(self, children: list[Any] = (), **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._children = list(children)
+
+    def compose(self) -> ComposeResult:
+        yield from self._children
+
+
 class ProfilePanel(VerticalScroll):
-    """Large ASCII portrait + identity card for the inspected operator.
-
-    The portrait is sized to the visible box so the whole artwork stays inside
-    the border; a long bio still scrolls instead of being cropped.
+    """The ID card profile: banner and badges on the left, portrait on the
+    right, then the metadata across the footer under a full-width divider.
+    The portrait always keeps its full unclipped cell width.
     """
-
-    # handle line, status line, badge line, bio line, and the gap above them
-    META_ROWS = 5
 
     def __init__(self) -> None:
         super().__init__(id="profile")
@@ -1321,37 +1688,68 @@ class ProfilePanel(VerticalScroll):
         self._animated = False
         self._animation: AsciiAnimation | None = None
         self._user: dict[str, Any] | None = None
-        self._friends = 0
+        self._stats = normalize_profile_stats(None)
+        self._art_width = PROFILE_ART_WIDTH + PROFILE_ART_PAD_RIGHT
+        self._art = AnimatedArtView(
+            widget_id="profile-art",
+            classes="profile-art",
+            rows=PROFILE_ART_HEIGHT,
+        )
+        self._name = Static("", id="profile-name")
+        self._badges = Static("", id="profile-badges")
+        self._meta = Static("", id="profile-meta")
+        self._rule = Static(
+            profile_rule_text(), id="profile-rule", classes="profile-rule"
+        )
+
+    def _card_root(self) -> Any:
+        top = _ProfileRow(
+            [
+                _ProfileColumn(
+                    [self._name, self._badges], id="profile-info"
+                ),
+                Static("\u2502", id="profile-sep"),
+                self._art,
+            ],
+            id="profile-top",
+        )
+        return _ProfileColumn(
+            [top, self._rule, self._meta], id="profile-header"
+        )
 
     def compose(self) -> ComposeResult:
-        yield AnimatedArtView(widget_id="profile-art", classes="profile-art", rows=14)
-        yield Static("", id="profile-meta")
+        yield self._card_root()
 
     def on_mount(self) -> None:
         self.border_title = Text("[ PROFILE ]")
 
-    def show(self, user: dict[str, Any], friend_count: int) -> None:
+    def show(
+        self, user: dict[str, Any], stats: dict[str, Any] | None = None
+    ) -> None:
         self._user = user
-        self._friends = int(friend_count)
+        self._stats = normalize_profile_stats(stats)
         accent = user["accent_color"] if HEX_RE.match(user["accent_color"]) else MUTED
         handle = sanitize_text(user["username"])
         title = Text(f"[ PROFILE // @{handle} ]")
-        title.append_text(badges_text(user, limit=COMPACT_BADGES))
         self.border_title = title
 
-        art = self.query_one("#profile-art", AnimatedArtView)
-        animation = parse_animation(user["ascii_avatar"])
-        if animation is None:
-            # unknown placeholder: show the stored text, sanitized on build
-            rows = tuple((user["ascii_avatar"] or "").splitlines())
-            animation = AsciiAnimation("flipbook", "static", frames=(rows,))
+        animation = profile_avatar_animation(user)
         self._animation = animation
-        art.set_animation(animation, rows=self._art_rows(animation), accent=accent)
+        art = self._art
+        art_width = profile_art_box_width(animation.frames)
+        self._art_width = art_width
+        art.styles.width = art_width
+        art.styles.min_width = art_width
+        art.set_animation(
+            animation, rows=self._art_rows(animation), accent=accent
+        )
         self._sync_timer(animation)
 
-        self.query_one("#profile-meta", Static).update(
-            profile_meta_text(user, friend_count, accent)
+        self._name.update(
+            username_banner(handle, accent, self._name_width())
         )
+        self._badges.update(profile_badges_text(user))
+        self._meta.update(profile_meta_text(user, self._stats, accent))
         self.scroll_home(animate=False)
 
     def refresh_theme(self) -> None:
@@ -1359,38 +1757,47 @@ class ProfilePanel(VerticalScroll):
         if self._user is None:
             self.refresh(repaint=True)
             return
-        self.show(self._user, self._friends)
+        self.show(self._user, self._stats)
 
     # ----------------------------------------------------------- animation
 
-    def _art_rows(self, animation: AsciiAnimation) -> int:
-        """Rows the portrait may use: the whole box, minus the identity card.
+    def _info_width(self) -> int:
+        """Columns beside the portrait: the ID card left column."""
+        width = self.content_size.width
+        if width <= 0:
+            return 40
+        return max(8, width - self._art_width)
 
-        Keeping the viewport inside the card is what stops an oversized
-        portrait from being cut off at the bottom border.
-        """
-        natural = min(24, animation.rows)
+    def _name_width(self) -> int:
+        """Banner width: the ID card left column."""
+        return self._info_width()
+
+    def _art_rows(self, animation: AsciiAnimation) -> int:
+        """Row budget for the compact portrait column."""
+        natural = min(PROFILE_ART_HEIGHT, animation.rows)
         content = self.content_size.height
         if content <= 0:
             return natural
-        meta = self.META_ROWS
-        try:
-            measured = self.query_one("#profile-meta", Static).outer_size.height
-        except NoMatches:
-            measured = 0
-        if measured > 0:
-            meta = measured
-        return max(6, min(natural, content - meta))
+        return max(4, min(natural, content))
 
     def on_resize(self) -> None:
         animation = self._animation
         if animation is None:
             return
-        try:
-            art = self.query_one("#profile-art", AnimatedArtView)
-        except NoMatches:
-            return
-        art.set_rows(self._art_rows(animation))
+        self._art.set_rows(self._art_rows(animation))
+        if self._user is not None:
+            accent = (
+                self._user["accent_color"]
+                if HEX_RE.match(self._user["accent_color"])
+                else MUTED
+            )
+            self._name.update(
+                username_banner(
+                    sanitize_text(self._user["username"]),
+                    accent,
+                    self._name_width(),
+                )
+            )
 
     def _sync_timer(self, animation: AsciiAnimation) -> None:
         running = animation.animated and ANIMATION_ENABLED
@@ -1406,10 +1813,8 @@ class ProfilePanel(VerticalScroll):
     def _tick(self) -> None:
         if self._paused or not (self.display and self.visible):
             return
-        try:
-            self.query_one("#profile-art", AnimatedArtView).advance()
-        except NoMatches:
-            pass
+        if self._art.is_mounted:
+            self._art.advance()
 
     def pause_animation(self) -> None:
         self._paused = True
@@ -1428,10 +1833,8 @@ class ProfilePanel(VerticalScroll):
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
-        try:
-            self.query_one("#profile-art", AnimatedArtView).show_static()
-        except NoMatches:
-            pass
+        if self._art.is_mounted:
+            self._art.show_static()
 
 
 def peer_line(peer: dict[str, Any], selected: bool = False) -> Text:
@@ -3444,34 +3847,10 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         with VerticalScroll(id="edit-profile", classes="modal"):
             yield Static(Text("portrait"), classes="field-label")
             yield ChoiceRow(
-                [("custom art", "custom")]
+                [("custom", "custom")]
                 + [(name, name) for name in PRESETS],
                 self.preset,
                 widget_id="edit-preset",
-            )
-            yield Static(Text("status"), classes="field-label")
-            yield Input(
-                value=display_status(self.user["status"]),
-                placeholder="what are you working on?",
-                max_length=24,
-                id="edit-status",
-                classes="compact-input",
-            )
-            yield Static(Text("accent"), classes="field-label")
-            yield Input(
-                value=self.user["accent_color"],
-                placeholder="#rrggbb",
-                max_length=7,
-                id="edit-accent",
-                classes="compact-input",
-            )
-            yield Static(Text("bio"), classes="field-label")
-            yield Input(
-                value=display_bio(self.user["bio"]),
-                placeholder="short bio",
-                max_length=140,
-                id="edit-bio",
-                classes="compact-input",
             )
             yield Input(
                 placeholder=FRAMES_PLACEHOLDER,
@@ -3482,30 +3861,71 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             yield Static(
                 Text("ascii avatar  //  @3d:knot or ANSI ---FRAME--- frames"),
                 classes="field-label",
+                id="edit-avatar-label",
             )
             yield make_editor(self.user["ascii_avatar"], widget_id="edit-avatar")
+            with Horizontal(id="edit-identity-row"):
+                with Vertical(id="edit-status-col"):
+                    yield Static(
+                        Text("Custom status (optional, max 80 chars)"),
+                        classes="field-label",
+                    )
+                    yield Input(
+                        value=display_status(self.user["status"]),
+                        placeholder="working on something? (max 80 chars)",
+                        max_length=80,
+                        id="edit-status",
+                        classes="compact-input",
+                    )
+                with Vertical(id="edit-accent-col"):
+                    yield Static(Text("accent (#hex)"), classes="field-label")
+                    yield Input(
+                        value=self.user["accent_color"],
+                        placeholder="#rrggbb",
+                        max_length=7,
+                        id="edit-accent",
+                        classes="compact-input",
+                    )
+            yield Static(Text("bio"), classes="field-label")
+            yield Input(
+                value=display_bio(self.user["bio"]),
+                placeholder="short bio",
+                max_length=140,
+                id="edit-bio",
+                classes="compact-input",
+            )
+            yield Static(
+                Text("── SECURITY ──"),
+                id="edit-security-head",
+                classes="section-divider",
+            )
             if self._linked:
                 # a linked account shows its verified status, never the button
                 yield Static(github_status_text(self.user), id="edit-github-status")
-                yield ActionLabel(
-                    self._lock_label(),
-                    widget_id="edit-github-only",
-                    classes="github-toggle",
-                )
             else:
                 yield ActionLabel(
                     "[ link github ]",
                     widget_id="edit-github",
                     classes="github-button",
                 )
+            with Horizontal(id="edit-security-row"):
+                if self._linked:
+                    yield ActionLabel(
+                        self._lock_label(),
+                        widget_id="edit-github-only",
+                        classes="github-toggle",
+                    )
+                yield Static(two_factor_status_text(self.user), id="edit-totp-status")
+                yield ActionLabel(
+                    two_factor_button_label(self._totp),
+                    widget_id="edit-totp",
+                    classes="github-button",
+                )
             # the credential this account already has: linking a second
             # identity, turning the github-only lock on, starting 2fa and
             # erasing the account all cost the passcode, and the 2fa code on
             # top of it when the second factor is on
-            yield Static(
-                Text("passcode  //  proves it is you for security changes"),
-                classes="field-label",
-            )
+            yield Static(Text("passcode"), classes="field-label")
             yield Input(
                 placeholder="current passcode",
                 password=True,
@@ -3521,16 +3941,8 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                     id="edit-link-code",
                     classes="compact-input",
                 )
-            # optional second factor for passcode sign-in; the setup card owns
-            # the secret, this card only flips between enable and disable
-            yield Static(two_factor_status_text(self.user), id="edit-totp-status")
-            yield ActionLabel(
-                two_factor_button_label(self._totp),
-                widget_id="edit-totp",
-                classes="github-button",
-            )
             yield Static(
-                Text("ctrl+s: save   esc: cancel   enter in frames: load"),
+                Text(self._hint_text(self.preset == "custom")),
                 classes="modal-hint",
             )
             if not is_owner(self.user):
@@ -3567,6 +3979,31 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             "[ EDIT PROFILE ]"
         )
         self.query_one("#edit-status", Input).focus()
+        self._sync_preset(self.query_one("#edit-preset", ChoiceRow).value)
+
+    def _hint_text(self, custom: bool) -> str:
+        text = "ctrl+s: save   esc: cancel"
+        if custom:
+            text += "   enter in frames: load"
+        return text
+
+    def _sync_preset(self, preset: str) -> None:
+        """Show the raw ascii fields only while custom artwork is selected."""
+        custom = preset == "custom"
+        for selector, cls in (
+            ("#edit-frames-file", Input),
+            ("#edit-avatar-label", Static),
+            ("#edit-avatar", TextArea),
+        ):
+            self.query_one(selector, cls).display = custom
+        self.query_one(".modal-hint", Static).update(
+            Text(self._hint_text(custom), style=MUTED)
+        )
+
+    @on(ChoiceRow.Changed)
+    def preset_changed(self, event: ChoiceRow.Changed) -> None:
+        # the portrait picker is the only ChoiceRow in this modal
+        self._sync_preset(event.value)
 
     def _error(self, message: str) -> None:
         self.query_one(".modal-hint", Static).update(Text(f"[!] {message}", style=TEXT))
@@ -3636,11 +4073,10 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
             self.query_one("#edit-github", ActionLabel).display = False
         except NoMatches:
             pass
-        hint = self.query_one(".modal-hint", Static)
         if not self.query("#edit-github-status"):
             await self.mount(
                 Static(github_status_text(self.user), id="edit-github-status"),
-                before=hint,
+                before=self.query_one("#edit-security-row", Horizontal),
             )
         if not self.query("#edit-github-only"):
             await self.mount(
@@ -3649,7 +4085,7 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
                     widget_id="edit-github-only",
                     classes="github-toggle",
                 ),
-                before=hint,
+                before=self.query_one("#edit-totp-status", Static),
             )
 
     @on(ActionLabel.Pressed, "#edit-totp")
@@ -3728,7 +4164,12 @@ class EditProfileModal(ModalScreen[dict[str, Any] | None]):
         button.refresh()
 
     def action_save(self) -> None:
-        status = sanitize_text(self.query_one("#edit-status", Input).value).strip() or "offline"
+        status = " ".join(
+            sanitize_text(self.query_one("#edit-status", Input).value).split()
+        )
+        if len(status) > 80:
+            self._error("status must be under 80 chars")
+            return
         accent = sanitize_text(self.query_one("#edit-accent", Input).value).strip()
         bio = sanitize_text(self.query_one("#edit-bio", Input).value).strip()
         avatar = sanitize_ansi(self.query_one("#edit-avatar", TextArea).text).strip("\n")

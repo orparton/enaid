@@ -102,9 +102,18 @@ class PresenceTests(unittest.TestCase):
             "last_seen_at": int(time.time()),
             "activity": "",
         }
-        line = widgets.profile_meta_text(user, 0, "#ffb000").plain
-        self.assertNotIn("[", line)
-        self.assertIn("\u2022 0 friends", line)
+        line = widgets.profile_meta_text(
+            user,
+            {"posts": 0, "followers": 0, "following": 0},
+            "#ffb000",
+        ).plain
+        self.assertNotIn("[ ", line)
+        self.assertIn("POSTS 0", line)
+        self.assertIn("FOLLOWERS 0", line)
+        self.assertIn("FOLLOWING 0", line)
+        self.assertNotIn("FRIENDS", line)
+        self.assertNotIn("ROLE", line)
+        self.assertNotIn("RELAY", line)
 
     def test_profile_meta_brackets_a_real_status(self):
         user = {
@@ -115,9 +124,17 @@ class PresenceTests(unittest.TestCase):
             "last_seen_at": int(time.time()),
             "activity": "",
         }
-        line = widgets.profile_meta_text(user, 3, "#ffb000").plain
+        line = widgets.profile_meta_text(
+            user,
+            {"posts": 2, "followers": 3, "following": 4},
+            "#ffb000",
+        ).plain
         self.assertIn("[ building a bucket ]", line)
-        self.assertIn("\u2022 3 friends", line)
+        self.assertIn("POSTS 2", line)
+        self.assertIn("FOLLOWERS 3", line)
+        self.assertIn("FOLLOWING 4", line)
+        self.assertNotIn("FRIENDS", line)
+        self.assertNotIn("ROLE", line)
 
     def test_peer_row_shows_presence_activity_and_custom_status(self):
         now = time.time()
@@ -164,7 +181,11 @@ class PresenceTests(unittest.TestCase):
                 "last_seen_at": int(now - 5),
                 "activity": "",
             }
-            profile = widgets.profile_meta_text(user, 0, "#ffb000").plain.lower()
+            profile = widgets.profile_meta_text(
+                user,
+                {"posts": 0, "followers": 0, "following": 0},
+                "#ffb000",
+            ).plain.lower()
             self.assertNotIn(f"[ {word.lower()} ]", profile)
             row = widgets.peer_line(user).plain.lower()
             self.assertNotIn(word.lower(), row)
