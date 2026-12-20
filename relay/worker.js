@@ -37,6 +37,7 @@
  *   get_state         [token]                       -> {users, posts, friendships}
  *                                                    plus alerts + unread counts
  *                                                    and this caller's heartbeat
+ *   profile_stats     {user_id}                     -> {posts, followers, following}
  *   mark_alerts_read  {token}                       -> {marked}, own alerts only
  *   create_post       {token, caption, code_snippet, language}
  *   update_profile    {token, bio?, ascii_avatar?, accent_color?, status?}
@@ -87,6 +88,7 @@ const ACTIONS = new Set([
   "github_login",
   "link_github",
   "get_state",
+  "profile_stats",
   "create_post",
   "update_profile",
   "delete_account",
@@ -122,7 +124,6 @@ const HANDLE_RE = /^[a-z0-9_-]{3,16}$/;
 const HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -";
 const ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
 const LANGUAGE_RE = /^[a-z0-9_+-]{1,20}$/;
-const STATUSES = new Set(["online", "away", "offline"]);
 
 // Hard ceilings, all enforced before a statement is built, so an oversized or
 // malformed field can never reach Turso.
@@ -137,7 +138,7 @@ const MAX_CAPTION = 200;
 const MAX_PROGRAM_CODE = 16000;
 const MAX_RANDOM_CODE = 2000;
 const MAX_BIO = 240;
-const MAX_STATUS = 40;
+const MAX_STATUS = 80;
 const MAX_AVATAR = 25000;
 
 // Optional RFC 6238 two-factor: 30-second steps, six digits, one step of
@@ -498,7 +499,7 @@ const SCHEMA = [
      bio TEXT NOT NULL DEFAULT '',
      ascii_avatar TEXT NOT NULL DEFAULT '',
      accent_color TEXT NOT NULL DEFAULT '#7bd88f',
-     status TEXT NOT NULL DEFAULT 'offline',
+     status TEXT NOT NULL DEFAULT '',
      is_owner INTEGER NOT NULL DEFAULT 0,
      is_mod INTEGER DEFAULT 0,
      github_id INTEGER,
@@ -760,6 +761,11 @@ function sanitizeText(value) {
 /** Trimmed text with escapes and control characters gone. */
 function text(value) {
   return sanitizeText(value).trim();
+}
+
+/** A custom status: one line of plain text, empty clears it. */
+function normalizeStatus(value) {
+  return sanitizeText(value).replace(/\s+/g, " ").trim();
 }
 
 function hex(bytes) {
@@ -2533,7 +2539,7 @@ async function loginOrRegister(env, body, request) {
     const [inserted] = await runWrite(env, [
       {
         sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status)
-              SELECT ?, ?, ?, ?, ?, 'online'
+              SELECT ?, ?, ?, ?, ?, ''
                WHERE (SELECT COUNT(*) FROM registration_log
                        WHERE ip = ? AND created_at > ?) < ?`,
         args: [
@@ -2601,9 +2607,7 @@ async function loginOrRegister(env, body, request) {
 
   if (!row) return fail("could not open that operator", 500);
 
-  const writes = [
-    { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
-  ];
+  const writes = [];
 
   if (badgeCount(row.totp_enabled) === 1) {
     // the passcode was right, but it is only the first factor: no session is
@@ -2624,7 +2628,6 @@ async function loginOrRegister(env, body, request) {
   await runWrite(env, writes);
   // a correct passcode wipes the streak for this handle
   await clearLoginFailures(env, failureKey);
-  row.status = "online";
 
   return json({
     ok: true,
@@ -2783,7 +2786,7 @@ async function githubLogin(env, body, request) {
       const [inserted] = await runWrite(env, [
         {
           sql: `INSERT INTO users (username, passcode_hash, bio, ascii_avatar, accent_color, status, is_owner, github_id, github_login)
-                SELECT ?, ?, ?, ?, ?, 'online', ?, ?, ?
+                SELECT ?, ?, ?, ?, ?, '', ?, ?, ?
                  WHERE (SELECT COUNT(*) FROM registration_log
                          WHERE ip = ? AND created_at > ?) < ?`,
           // a github account is never claimable by passcode: the stored hash is
@@ -2831,9 +2834,7 @@ async function githubLogin(env, body, request) {
   const ownerMatches =
     ownerGithubId(env) > 0 && profile.id === ownerGithubId(env);
   const official = isOwnerRow(row) || ownerMatches;
-  const writes = [
-    { sql: "UPDATE users SET status = 'online' WHERE id = ?", args: [row.id] },
-  ];
+  const writes = [];
   if (ownerMatches && !isOwnerRow(row)) {
     writes.push({ sql: "UPDATE users SET is_owner = 1 WHERE id = ?", args: [row.id] });
     row.is_owner = 1;
@@ -2852,7 +2853,6 @@ async function githubLogin(env, body, request) {
     row.github_login = profile.handle;
   }
   await runWrite(env, writes);
-  row.status = "online";
 
   return json({
     ok: true,
@@ -2972,6 +2972,31 @@ function dmConversations(messages, meId, users) {
   return [...threads.values()].sort((left, right) =>
     String(right.last_at).localeCompare(String(left.last_at)),
   );
+}
+
+async function profileStats(env, body) {
+  const target = Number(body.user_id);
+  if (!Number.isInteger(target) || target <= 0) {
+    return fail("user_id is required");
+  }
+  const [counts] = await runBatch(env, [
+    {
+      sql: `SELECT
+              (SELECT COUNT(*) FROM posts WHERE user_id = ?) AS posts,
+              (SELECT COUNT(*) FROM friendships
+                WHERE friend_id = ? AND status = 'accepted') AS followers,
+              (SELECT COUNT(*) FROM friendships
+                WHERE user_id = ? AND status = 'accepted') AS following`,
+      args: [target, target, target],
+    },
+  ]);
+  const row = counts.rows[0] || {};
+  return json({
+    ok: true,
+    posts: badgeCount(row.posts),
+    followers: badgeCount(row.followers),
+    following: badgeCount(row.following),
+  });
 }
 
 // --------------------------------------------------------- shared feed cache
@@ -3398,13 +3423,10 @@ async function updateProfile(env, body) {
     }
   }
   if (body.status !== undefined) {
-    const rawStatus = sanitizeText(body.status);
-    if (rawStatus.includes("\n")) return fail("status must be a single line");
-    status = rawStatus.trim().toLowerCase();
+    status = normalizeStatus(body.status);
     if (status.length > MAX_STATUS) {
       return fail(`status must be under ${MAX_STATUS} chars`);
     }
-    if (!STATUSES.has(status)) return fail("status must be online, away or offline");
   }
   const blocked = await blockedSubmission(env, bio || "", status || "");
   if (blocked) return blocked;
@@ -4894,6 +4916,8 @@ export default {
           return await linkGithub(env, body);
         case "get_state":
           return await getState(env, body, request);
+        case "profile_stats":
+          return await profileStats(env, body);
         case "create_post":
           return await createPost(env, body);
         case "update_profile":
@@ -4991,6 +5015,7 @@ export {
   getChat,
   sendChat,
   getState,
+  profileStats,
   githubLogin,
   grantBadge,
   linkGithub,

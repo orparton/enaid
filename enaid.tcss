@@ -44,12 +44,14 @@ Screen {
 }
 
 #left {
-    width: 36%;
+    /* wide enough for a full-width emblem and its dot-matrix banner */
+    width: 42%;
+    min-width: 56;
     height: 1fr;
 }
 
 #right {
-    width: 64%;
+    width: 1fr;
     height: 1fr;
 }
 
@@ -73,11 +75,63 @@ Screen {
     scrollbar-color-active: $accent;
 }
 
-#profile-art {
+#profile-header {
     width: 1fr;
-    height: 14;
+    height: auto;
+}
+
+#profile-top {
+    width: 1fr;
+    height: auto;
+}
+
+#profile-rule {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+    color: $panel;
+    text-wrap: nowrap;
+    overflow: hidden;
+}
+
+#profile-sep {
+    width: 1;
+    height: 8;
+    color: $panel;
+}
+
+#profile-art {
+    /* width and min-width are set per animation to exact cells + 2 */
+    width: 23;
+    min-width: 23;
+    height: 8;
+    padding-right: 2;
     color: $foreground;
     text-wrap: nowrap;
+    overflow: hidden;
+}
+
+#profile-info {
+    width: 1fr;
+    min-width: 0;
+    height: auto;
+}
+
+#profile-name {
+    width: 1fr;
+    height: auto;
+    color: $foreground;
+    text-wrap: nowrap;
+    overflow-x: hidden;
+}
+
+#profile-badges {
+    width: 1fr;
+    height: auto;
+    margin-top: 1;
+    color: $foreground;
+    text-wrap: nowrap;
+    overflow-x: hidden;
 }
 
 #profile-meta {
@@ -85,6 +139,7 @@ Screen {
     height: auto;
     margin-top: 1;
     color: $foreground;
+    text-wrap: wrap;
 }
 
 /* ------------------------------------------------------------------ peers */
@@ -124,7 +179,7 @@ Screen {
 /* compact: the portrait needs ~34 content columns, so the left column is
    pinned wide enough to hold it whole instead of letting it wrap. */
 #body.compact #left {
-    width: 40;
+    width: 56;
 }
 
 #body.compact #right {
@@ -550,6 +605,41 @@ TextArea:focus {
 
 #edit-avatar {
     height: 9;
+}
+
+#edit-identity-row {
+    width: 1fr;
+    height: auto;
+}
+
+#edit-status-col {
+    width: 1fr;
+    height: auto;
+    margin-right: 1;
+}
+
+#edit-accent-col {
+    width: 16;
+    height: auto;
+}
+
+.section-divider {
+    width: 1fr;
+    height: 1;
+    margin-top: 1;
+    color: $panel;
+}
+
+#edit-security-row {
+    width: 1fr;
+    height: 1;
+}
+
+#edit-security-row Static,
+#edit-security-row ActionLabel {
+    width: auto;
+    height: 1;
+    margin-right: 1;
 }
 
 .modal-hint {
