@@ -106,7 +106,8 @@ SCHEMA_PATH = PACKAGE_DIR / "schema.sql"
 HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,16}$")
 HANDLE_RULE = "handle must be 3-16 chars: a-z, 0-9, _ or -"
 ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-STATUSES = ("online", "away", "offline")
+# A custom status is free text, one line. Empty clears it.
+MAX_STATUS = 80
 # Live presence is derived from the heartbeat above, never stored as a flag: a
 # row is online for 45s after last_seen_at, idle until five minutes, offline
 # after that. The client refreshes last_seen_at at most once per 30s, so a
@@ -1207,6 +1208,19 @@ def sanitize_body(value: Any) -> str:
     return _UNSAFE_BODY.sub("", str(value or "")).strip()
 
 
+def normalize_status(value: Any) -> str:
+    """One line of plain text: escapes, control characters and newlines gone."""
+    return " ".join(sanitize_body(value).split())
+
+
+def validate_status(value: Any) -> str:
+    """A custom status: free text up to MAX_STATUS chars, or '' to clear."""
+    status = normalize_status(value)
+    if len(status) > MAX_STATUS:
+        raise EnaidError(f"status must be under {MAX_STATUS} chars")
+    return status
+
+
 def clean_body(value: Any, limit: int, label: str) -> str:
     """Sanitize one reply/message body and enforce its length ceiling."""
     body = sanitize_body(value)
@@ -2192,7 +2206,7 @@ class SQLiteBackend:
                     """INSERT INTO users
                          (username, passcode_hash, bio, ascii_avatar, accent_color,
                           status)
-                       VALUES (?, ?, ?, ?, ?, 'online')""",
+                       VALUES (?, ?, ?, ?, ?, '')""",
                     (
                         username,
                         hash_passcode(passcode),
@@ -2231,11 +2245,6 @@ class SQLiteBackend:
             if self._second_factor(dict(row), totp_code) is None:
                 return {"requires_2fa": True}
 
-        with self.conn:
-            self.conn.execute(
-                "UPDATE users SET status = 'online' WHERE username = ? COLLATE NOCASE",
-                (username,),
-            )
         # matching the official handle never grants is_owner: the role is only
         # kept by a row that already stored it, or granted by github id/bootstrap
         user = await self.get_user(username, private=True)
@@ -2490,7 +2499,7 @@ class SQLiteBackend:
                              (username, passcode_hash, bio, ascii_avatar,
                               accent_color, status, is_owner, github_id,
                               github_login)
-                           VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)""",
+                           VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)""",
                         (
                             handle,
                             # a github account is never claimable by passcode
@@ -2520,9 +2529,6 @@ class SQLiteBackend:
         owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
         official = is_owner(dict(row)) or owner_matches
         with self.conn:
-            self.conn.execute(
-                "UPDATE users SET status = 'online' WHERE id = ?", (user_id,)
-            )
             if owner_matches and not is_owner(dict(row)):
                 self.conn.execute(
                     "UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,)
@@ -2594,10 +2600,11 @@ class SQLiteBackend:
         bio: str,
         ascii_avatar: str,
         accent_color: str,
-        status: str = "online",
+        status: str = "",
         passcode: str | None = None,
     ) -> dict[str, Any]:
         handle = username.strip().lstrip("@")
+        status = validate_status(status)
         with self.conn:
             self.conn.execute(
                 """INSERT INTO users
@@ -2632,6 +2639,7 @@ class SQLiteBackend:
         totp_code: str | None = None,
     ) -> None:
         self._suspend_lock(int(user_id))
+        status = validate_status(status)
         check_blocked(bio, status)
         accent_color = sanitize_body(accent_color).strip().lower()
         if not ACCENT_RE.fullmatch(accent_color):
@@ -2664,6 +2672,7 @@ class SQLiteBackend:
             )
 
     async def set_status(self, user_id: int, status: str) -> None:
+        status = validate_status(status)
         with self.conn:
             self.conn.execute(
                 "UPDATE users SET status = ? WHERE id = ?", (status, user_id)
@@ -3574,6 +3583,28 @@ class SQLiteBackend:
         ).fetchone()
         return int(row[0])
 
+    async def profile_stats(self, user_id: int) -> dict[str, int]:
+        """The public POSTS / FOLLOWERS / FOLLOWING counters for one profile."""
+        uid = int(user_id)
+        posts = self.conn.execute(
+            "SELECT COUNT(*) FROM posts WHERE user_id = ?", (uid,)
+        ).fetchone()
+        followers = self.conn.execute(
+            """SELECT COUNT(*) FROM friendships
+               WHERE friend_id = ? AND status = 'accepted'""",
+            (uid,),
+        ).fetchone()
+        following = self.conn.execute(
+            """SELECT COUNT(*) FROM friendships
+               WHERE user_id = ? AND status = 'accepted'""",
+            (uid,),
+        ).fetchone()
+        return {
+            "posts": int(posts[0] or 0),
+            "followers": int(followers[0] or 0),
+            "following": int(following[0] or 0),
+        }
+
     async def list_users(self, me_id: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """SELECT u.*,
@@ -3866,6 +3897,25 @@ class StateBackend:
             for (owner, _friend), status in self._links.items()
             if owner == int(user_id) and status == "accepted"
         )
+
+    async def profile_stats(self, user_id: int) -> dict[str, int]:
+        await self._ensure()
+        uid = int(user_id)
+        followers = 0
+        following = 0
+        for (owner, friend), status in self._links.items():
+            if status != "accepted":
+                continue
+            if friend == uid:
+                followers += 1
+            if owner == uid:
+                following += 1
+        posts = sum(
+            1
+            for post in self._posts
+            if int(post.get("user_id") or 0) == uid
+        )
+        return {"posts": posts, "followers": followers, "following": following}
 
     async def list_users(self, me_id: int) -> list[dict[str, Any]]:
         await self._ensure()
@@ -4435,7 +4485,7 @@ class TursoBackend(StateBackend):
                         """INSERT INTO users
                              (username, passcode_hash, bio, ascii_avatar, accent_color,
                               status)
-                           VALUES (?, ?, ?, ?, ?, 'online')""",
+                           VALUES (?, ?, ?, ?, ?, '')""",
                         (
                             username,
                             hash_passcode(passcode),
@@ -4488,9 +4538,7 @@ class TursoBackend(StateBackend):
 
         # matching the official handle never grants is_owner: the role is only
         # kept by a row that already stored it, or granted by github id/bootstrap
-        updates: list[tuple[str, Sequence[Any]]] = [
-            ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
-        ]
+        updates: list[tuple[str, Sequence[Any]]] = []
         await self._write(updates)
         self._me_id = int(user_id)
         await self.refresh()
@@ -4785,7 +4833,7 @@ class TursoBackend(StateBackend):
                                  (username, passcode_hash, bio, ascii_avatar,
                                   accent_color, status, is_owner, github_id,
                                   github_login)
-                               VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?)""",
+                               VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)""",
                             (
                                 handle,
                                 # a github account is never claimable by passcode
@@ -4817,9 +4865,7 @@ class TursoBackend(StateBackend):
 
         owner_matches = owner_github_id() > 0 and int(github_id) == owner_github_id()
         official = is_owner(dict(row)) or owner_matches
-        updates: list[tuple[str, Sequence[Any]]] = [
-            ("UPDATE users SET status = 'online' WHERE id = ?", (user_id,))
-        ]
+        updates: list[tuple[str, Sequence[Any]]] = []
         if owner_matches and not is_owner(dict(row)):
             updates.append(
                 ("UPDATE users SET is_owner = 1 WHERE id = ?", (user_id,))
@@ -4983,6 +5029,7 @@ class TursoBackend(StateBackend):
         totp_code: str | None = None,
     ) -> None:
         await self._suspend_lock(int(user_id))
+        status = validate_status(status)
         check_blocked(bio, status)
         accent_color = sanitize_body(accent_color).strip().lower()
         if not ACCENT_RE.fullmatch(accent_color):
@@ -5019,6 +5066,7 @@ class TursoBackend(StateBackend):
         await self.refresh()
 
     async def set_status(self, user_id: int, status: str) -> None:
+        status = validate_status(status)
         await self._write(
             [("UPDATE users SET status = ? WHERE id = ?", (status, int(user_id)))]
         )
@@ -6063,6 +6111,31 @@ class RelayBackend(StateBackend):
             banned_users=data.get("banned_users") or [],
         )
 
+    async def profile_stats(self, user_id: int) -> dict[str, int]:
+        """Ask the relay for exact counters; fall back to the local snapshot."""
+        uid = int(user_id)
+        data: dict[str, Any] = {}
+        try:
+            data = await self._call("profile_stats", user_id=uid)
+        except EnaidError:
+            data = {}
+        local: dict[str, int] | None = None
+        out: dict[str, int] = {}
+        for key in ("posts", "followers", "following"):
+            raw = data.get(key) if isinstance(data, dict) else None
+            if raw is None or isinstance(raw, bool):
+                if local is None:
+                    local = await super().profile_stats(uid)
+                out[key] = local[key]
+                continue
+            try:
+                out[key] = max(0, int(raw))
+            except (TypeError, ValueError):
+                if local is None:
+                    local = await super().profile_stats(uid)
+                out[key] = local[key]
+        return out
+
     async def login_or_register(
         self,
         username: str,
@@ -6238,6 +6311,7 @@ class RelayBackend(StateBackend):
     ) -> None:
         # The worker scopes this to the token owner; check it on this side too.
         self._require_self(user_id)
+        status = validate_status(status)
         payload: dict[str, Any] = {
             "bio": bio,
             "ascii_avatar": ascii_avatar,
@@ -6862,6 +6936,12 @@ class Database:
     # friendships
     async def friend_count(self, user_id: int) -> int:
         return await self.backend.friend_count(user_id)
+
+    async def profile_stats(self, user_id: int) -> dict[str, int]:
+        method = getattr(self.backend, "profile_stats", None)
+        if method is None:
+            return {"posts": 0, "followers": 0, "following": 0}
+        return await method(user_id)
 
     async def list_users(self, me_id: int) -> list[dict[str, Any]]:
         return await self.backend.list_users(me_id)

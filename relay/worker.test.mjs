@@ -5195,6 +5195,36 @@ test("a save that changes nothing leaves the feed generation alone", async () =>
   }
 });
 
+test("a custom status is saved as free text and capped at 80 chars", async () => {
+  const stub = tursoStub((sql) => {
+    if (sql === "SELECT * FROM users WHERE id = ?") {
+      return {
+        cols: USER_COLUMNS,
+        rows: [userRowCells({ id: 79, username: "statuscheck" })],
+      };
+    }
+    if (sql.startsWith("UPDATE users SET")) return { write: true };
+    return null;
+  });
+  try {
+    const long = await updateProfile(LINK_ENV, {
+      token: sessionToken(79),
+      status: "x".repeat(81),
+    });
+    assert.equal(long.status, 400);
+    assert.match((await long.json()).error, /status must be under 80 chars/);
+    assert.equal(stub.writes.length, 0);
+    const saved = await updateProfile(LINK_ENV, {
+      token: sessionToken(79),
+      status: "  shipping\nfixes  ",
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(stub.writes.at(-1).args[3], "shipping fixes");
+  } finally {
+    stub.restore();
+  }
+});
+
 test("send_dm refuses a numeric recipient id that names no row", async () => {
   const stub = tursoStub((sql) => {
     if (sql === "SELECT * FROM users WHERE id = ?") return meRow();
